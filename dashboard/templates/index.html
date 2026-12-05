@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SRE Dashboard</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap">
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="#/" aria-label="Overview"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2.5l8.2 4.75v9.5L12 21.5l-8.2-4.75v-9.5z"/><path d="M12 8v8M8.5 10l7 4M15.5 10l-7 4"/></svg></a>
+  <form class="cmd" id="cmd" autocomplete="off">
+    <label class="ctx" for="cmd-input"><span id="ctx-cluster">all clusters</span><span class="sep">/</span><span id="ctx-ns">all namespaces</span></label>
+    <span class="prompt" aria-hidden="true">:</span>
+    <input id="cmd-input" spellcheck="false" placeholder="workloads, logs checkout, runbook dns, ctx staging" aria-label="Command">
+    <ul class="suggest" id="suggest" role="listbox" hidden></ul>
+  </form>
+  <button class="icon-btn" id="theme" type="button" aria-label="Toggle light and dark theme" title="Theme"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a9 9 0 1 0 9 9 7 7 0 0 1-9-9z"/></svg></button>
+  <button class="icon-btn" id="help-btn" type="button" aria-label="Keyboard shortcuts" title="Shortcuts (?)">?</button>
+</header>
+<nav class="rail" aria-label="Sections">
+  <a href="#/" data-nav="overview"><kbd>0</kbd>Overview</a>
+  <a href="#/workloads" data-nav="workloads"><kbd>1</kbd>Workloads</a>
+  <a href="#/cost" data-nav="cost"><kbd>2</kbd>Cost</a>
+  <a href="#/security" data-nav="security"><kbd>3</kbd>Security</a>
+  <a href="#/pipelines" data-nav="pipelines"><kbd>4</kbd>Pipelines</a>
+  <a href="#/status" data-nav="status"><kbd>5</kbd>Status</a>
+  <a href="#/runbooks" data-nav="runbooks"><kbd>6</kbd>Runbooks</a>
+  {% if demo %}<p class="demo-note">Demo data</p>{% endif %}
+</nav>
+<main id="view" tabindex="-1"></main>
+<dialog id="help">
+  <h2>Keyboard</h2>
+  <dl>
+    <dt><kbd>:</kbd></dt><dd>Command line</dd>
+    <dt><kbd>/</kbd></dt><dd>Filter the current table</dd>
+    <dt><kbd>0</kbd>–<kbd>6</kbd></dt><dd>Jump to a section</dd>
+    <dt><kbd>j</kbd> <kbd>k</kbd></dt><dd>Move through rows</dd>
+    <dt><kbd>Enter</kbd></dt><dd>Open the selected row</dd>
+    <dt><kbd>l</kbd></dt><dd>Logs for the selected workload or pod</dd>
+    <dt><kbd>Esc</kbd></dt><dd>Back out</dd>
+  </dl>
+  <h2>Commands</h2>
+  <dl>
+    <dt><code>wl [text]</code></dt><dd>Workloads, filtered</dd>
+    <dt><code>logs &lt;pod or workload&gt;</code></dt><dd>Open logs</dd>
+    <dt><code>rb &lt;query&gt;</code></dt><dd>Search runbooks</dd>
+    <dt><code>ctx &lt;cluster|all&gt;</code></dt><dd>Switch cluster</dd>
+    <dt><code>ns &lt;namespace|all&gt;</code></dt><dd>Switch namespace</dd>
+    <dt><code>cost</code> <code>sec</code> <code>pipe</code> <code>status</code></dt><dd>Sections</dd>
+  </dl>
+  <form method="dialog"><button>Close</button></form>
+</dialog>
+<script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>

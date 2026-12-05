@@ -1,0 +1,167 @@
+"""SRE dashboard: one JSON API over every cluster, plus a single-page UI. Run with DEMO=1 to try it without a cluster."""
+import json
+import os
+from concurrent.futures import ThreadPoolExecutor
+
+from flask import Flask, Response, abort, jsonify, render_template, request
+
+from dashboard import cost, kube, pipelines, runbooks, status, vulns, workloads
+
+app = Flask(__name__)
+pool = ThreadPoolExecutor(max_workers=16)
+
+
+def per_cluster(fn, cluster=None):
+    """Run fn(cluster) for one or every cluster in parallel -> (merged list, {cluster: error})."""
+    names = [cluster] if cluster else kube.clusters()
+    out, errors = [], {}
+    for name, fut in [(n, pool.submit(fn, n)) for n in names]:
+        try:
+            out.extend(fut.result())
+        except Exception as e:  # one unreachable cluster mustn't blank the whole page
+            errors[name] = f"{type(e).__name__}: {e}"[:300]
+    return out, errors
+
+
+def enriched(cluster):
+    """Workloads with their cost and vulnerability summary attached."""
+    reports = vulns.reports(cluster)
+    rows = []
+    for w in workloads.workloads(cluster):
+        rows.append({**{k: v for k, v in w.items() if k != "pods"}, "pod_count": len(w["pods"]),
+                     "pods_brief": [{k: p[k] for k in ("name", "status", "containers")} for p in w["pods"]],
+                     "cost": cost.workload_cost(w),
+                     "vulns": vulns.summary(reports.get((w["namespace"], w["kind"], w["name"]), []))})
+    return rows
+
+
+@app.get("/healthz")
+def healthz():
+    return "ok"
+
+
+@app.get("/")
+def index():
+    return render_template("index.html", demo=kube.DEMO)
+
+
+@app.get("/api/clusters")
+def api_clusters():
+    rows, errors = per_cluster(enriched)
+    out = []
+    for c in kube.clusters():
+        ws = [w for w in rows if w["cluster"] == c]
+        out.append({"name": c, "error": errors.get(c), "workloads": len(ws),
+                    "healthy": sum(w["health"] == "healthy" for w in ws),
+                    "degraded": sum(w["health"] == "degraded" for w in ws),
+                    "down": sum(w["health"] == "down" for w in ws),
+                    "pods": sum(w["pod_count"] for w in ws), "restarts": sum(w["restarts"] for w in ws),
+                    "cpu": sum(w["cpu"] for w in ws), "cpu_request": sum(w["cpu_request"] for w in ws),
+                    "memory": sum(w["memory"] for w in ws), "mem_request": sum(w["mem_request"] for w in ws),
+                    "monthly": sum(w["cost"]["monthly"] for w in ws),
+                    "critical": sum(w["vulns"]["counts"]["CRITICAL"] for w in ws),
+                    "high": sum(w["vulns"]["counts"]["HIGH"] for w in ws)})
+    return jsonify(out)
+
+
+@app.get("/api/workloads")
+def api_workloads():
+    rows, errors = per_cluster(enriched, request.args.get("cluster"))
+    return jsonify({"workloads": rows, "errors": errors})
+
+
+@app.get("/api/workloads/<cluster>/<namespace>/<kind>/<name>")
+def api_workload(cluster, namespace, kind, name):
+    w = workloads.find(cluster, namespace, kind, name)
+    if not w:
+        abort(404)
+    reports = vulns.reports(cluster).get((namespace, kind, name), [])
+    app_name = w["argo_app"]
+    argo = next((a for a in pipelines.apps(cluster) if a["name"] == app_name), None) if app_name else None
+    c = cost.workload_cost(w)
+    states = {p["status"] for p in w["pods"]} | {p["last_termination"] for p in w["pods"] if p["last_termination"]}
+    return jsonify({**w, "cost": c, "recommendation": cost.recommendation(w, c),
+                    "vuln_summary": vulns.summary(reports), "vuln_reports": reports,
+                    "events": workloads.events(cluster, namespace, name),
+                    "pipeline": pipelines.pipeline(argo) if argo else None,
+                    "runbooks": runbooks.related([name], states)})
+
+
+@app.get("/api/cost")
+def api_cost():
+    rows, errors = per_cluster(workloads.workloads, request.args.get("cluster"))
+    return jsonify({**cost.summarize(rows), "errors": errors})
+
+
+@app.get("/api/vulns")
+def api_vulns():
+    def rows(cluster):
+        return [{"cluster": cluster, "namespace": ns, "kind": kind, "name": name, **vulns.summary(rs),
+                 "images": [r["image"] for r in rs], "top_fix": next((r["remediation"][0] for r in rs if r["remediation"]), None)}
+                for (ns, kind, name), rs in vulns.reports(cluster).items()]
+    out, errors = per_cluster(rows, request.args.get("cluster"))
+    cves = {}
+    for cluster in ([request.args["cluster"]] if request.args.get("cluster") else kube.clusters()):
+        if cluster in errors:
+            continue
+        for (ns, kind, name), rs in vulns.reports(cluster).items():
+            for r in rs:
+                for v in r["vulnerabilities"]:
+                    e = cves.setdefault(v["vulnerabilityID"], {**v, "workloads": set()})
+                    e["workloads"].add(f"{cluster}/{ns}/{name}")
+    top = sorted(cves.values(), key=lambda v: (vulns.SEVERITIES.index(v["severity"] or "UNKNOWN"), -len(v["workloads"])))
+    totals = {s: sum(w["counts"][s] for w in out) for s in vulns.SEVERITIES}
+    return jsonify({"workloads": sorted(out, key=lambda w: -w["risk"]), "totals": totals, "errors": errors,
+                    "cves": [{**v, "workloads": sorted(v["workloads"])} for v in top[:100]]})
+
+
+@app.get("/api/pipelines")
+def api_pipelines():
+    out, errors = per_cluster(lambda c: [pipelines.pipeline(a) for a in pipelines.apps(c)], request.args.get("cluster"))
+    return jsonify({"apps": out, "errors": errors, "github_token": bool(pipelines.GITHUB_TOKEN) or kube.DEMO})
+
+
+@app.get("/api/status")
+def api_status():
+    try:
+        s = status.status()
+    except Exception as e:
+        return jsonify({"configured": True, "error": f"Splunk API error: {e}"}), 502
+    if s.get("configured"):
+        for cluster, services in s["clusters"].items():
+            for name, svc in services.items():
+                svc["runbooks"] = [rb["slug"] for rb in runbooks.related([name])]
+    return jsonify(s)
+
+
+@app.get("/api/runbooks")
+def api_runbooks():
+    return jsonify(runbooks.search(request.args.get("q", "")))
+
+
+@app.get("/api/runbooks/<slug>")
+def api_runbook(slug):
+    return jsonify(runbooks.get(slug) or abort(404))
+
+
+@app.get("/api/logs/<cluster>/<namespace>/<pod>")
+def api_logs(cluster, namespace, pod):
+    """Server-sent events, one log line per `data:` message. follow=1 keeps the stream open."""
+    args = request.args
+    lines = kube.log_lines(cluster, namespace, pod, container=args.get("container") or None,
+                           tail=int(args.get("tail", 500)), follow=args.get("follow") == "1",
+                           previous=args.get("previous") == "1")
+
+    def stream():
+        try:
+            for line in lines:
+                yield f"data: {json.dumps(line)}\n\n"
+        except Exception as e:
+            yield f"event: error\ndata: {json.dumps(str(e)[:500])}\n\n"
+        yield "event: end\ndata: \"\"\n\n"
+
+    return Response(stream(), mimetype="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+if __name__ == "__main__":  # pragma: no cover  (local dev; the container runs gunicorn)
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "8080")), threaded=True)

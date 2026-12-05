@@ -1,0 +1,380 @@
+"""DEMO=1: a fake platform on three clusters, served as raw Kubernetes/GitHub/Splunk-shaped JSON so every parser
+runs exactly as it does live. Seeded, so it's the same on every run (timestamps are relative to now).
+
+Scenarios baked in: checkout is crash-looping (OOMKilled) in prod-us-east-1, notifications is stuck in
+ImagePullBackOff in prod-eu-west-1 after a failed CI run was deployed anyway, search is heavily over-provisioned."""
+import hashlib
+import random
+import time
+from datetime import datetime, timedelta, timezone
+from functools import lru_cache
+
+CLUSTERS = ["prod-us-east-1", "prod-eu-west-1", "staging"]
+NODES = {"prod-us-east-1": 6, "prod-eu-west-1": 5, "staging": 3}
+
+# (namespace, name, kind, prod replicas, cpu request, memory request Mi, stack)
+CATALOG = [
+    ("shop", "web-frontend", "Deployment", 4, "250m", 256, "node"),
+    ("shop", "api-gateway", "Deployment", 3, "500m", 512, "go"),
+    ("shop", "checkout", "Deployment", 3, "500m", 768, "java"),
+    ("shop", "payments", "Deployment", 2, "1", 1024, "java"),
+    ("shop", "catalog", "Deployment", 3, "250m", 512, "python"),
+    ("shop", "search", "Deployment", 2, "2", 4096, "java"),
+    ("shop", "notifications", "Deployment", 2, "100m", 128, "python-old"),
+    ("shop", "auth", "Deployment", 2, "250m", 256, "go"),
+    ("data", "postgres", "StatefulSet", 3, "2", 8192, "postgres"),
+    ("data", "redis", "StatefulSet", 3, "500m", 2048, "redis"),
+    ("data", "kafka", "StatefulSet", 3, "2", 6144, "java"),
+    ("kube-system", "coredns", "Deployment", 2, "100m", 70, "coredns"),
+    ("kube-system", "cilium", "DaemonSet", 0, "100m", 512, "cilium"),
+    ("kube-system", "cilium-operator", "Deployment", 1, "100m", 128, "cilium"),
+    ("argocd", "argocd-server", "Deployment", 2, "250m", 256, "argocd"),
+    ("argocd", "argocd-repo-server", "Deployment", 2, "500m", 512, "argocd"),
+    ("argocd", "argocd-application-controller", "StatefulSet", 1, "1", 2048, "argocd"),
+    ("observability", "splunk-otel-collector-agent", "DaemonSet", 0, "200m", 500, "otel"),
+    ("observability", "k8s-health-agent", "Deployment", 3, "50m", 64, "python"),
+]
+APP_NAMESPACES = {"shop", "data"}
+IMAGES = {
+    "coredns": "registry.k8s.io/coredns/coredns:v1.11.1", "cilium": "quay.io/cilium/cilium:v1.15.3",
+    "argocd": "quay.io/argoproj/argocd:v2.10.4", "otel": "quay.io/signalfx/splunk-otel-collector:0.96.0",
+    "postgres": "ghcr.io/cloudnative-pg/postgresql:16.2", "redis": "docker.io/library/redis:7.2.4-alpine",
+}
+
+# (id, severity, package, installed, fixed, class, title, score)
+VULNS = {
+    "node": ("alpine", "3.18.4", [
+        ("CVE-2024-37890", "HIGH", "ws", "8.11.0", "8.17.1", "lang-pkgs", "ws: denial of service when handling a request with many HTTP headers", 7.5),
+        ("CVE-2024-4068", "HIGH", "braces", "3.0.2", "3.0.3", "lang-pkgs", "braces: fails to limit the number of characters it can handle", 7.5),
+        ("CVE-2024-29041", "MEDIUM", "express", "4.18.2", "4.19.2", "lang-pkgs", "express: cause malformed URLs to be evaluated", 6.1),
+        ("CVE-2023-5363", "HIGH", "libcrypto3", "3.1.3-r0", "3.1.4-r0", "os-pkgs", "openssl: incorrect cipher key and IV length processing", 7.5),
+        ("CVE-2023-5678", "MEDIUM", "libssl3", "3.1.3-r0", "3.1.4-r1", "os-pkgs", "openssl: generating excessively long X9.42 DH keys may be slow", 5.3)]),
+    "java": ("debian", "12.2", [
+        ("CVE-2023-45853", "CRITICAL", "zlib1g", "1:1.2.13.dfsg-1", "", "os-pkgs", "zlib: integer overflow and heap overflow in minizip", 9.8),
+        ("CVE-2023-4911", "HIGH", "libc6", "2.36-9+deb12u1", "2.36-9+deb12u3", "os-pkgs", "glibc: buffer overflow in ld.so leading to privilege escalation", 7.8),
+        ("CVE-2024-22243", "HIGH", "org.springframework:spring-web", "6.0.13", "6.1.4, 6.0.17", "lang-pkgs", "spring-web: open redirect or SSRF via UriComponentsBuilder", 8.1),
+        ("CVE-2023-6378", "HIGH", "ch.qos.logback:logback-classic", "1.4.11", "1.4.12", "lang-pkgs", "logback: serialization vulnerability in logback receiver", 7.5),
+        ("CVE-2024-29025", "MEDIUM", "io.netty:netty-codec-http", "4.1.100.Final", "4.1.108.Final", "lang-pkgs", "netty: unbounded accumulation of HttpPostRequestDecoder data", 5.3),
+        ("CVE-2023-50495", "MEDIUM", "libncursesw6", "6.4-4", "", "os-pkgs", "ncurses: segmentation fault via _nc_wrap_entry()", 6.5),
+        ("CVE-2024-28182", "MEDIUM", "libnghttp2-14", "1.52.0-1", "1.52.0-1+deb12u1", "os-pkgs", "nghttp2: CONTINUATION frames DoS", 5.3)]),
+    "python": ("debian", "12.4", [
+        ("CVE-2024-26130", "HIGH", "cryptography", "41.0.7", "42.0.4", "lang-pkgs", "cryptography: NULL pointer dereference with pkcs12.serialize_key_and_certificates", 7.5),
+        ("CVE-2024-35195", "MEDIUM", "requests", "2.31.0", "2.32.0", "lang-pkgs", "requests: subsequent requests to the same host ignore cert verification", 5.6),
+        ("CVE-2024-37891", "MEDIUM", "urllib3", "2.0.7", "2.2.2", "lang-pkgs", "urllib3: proxy-authorization request header isn't stripped during cross-origin redirects", 4.4),
+        ("CVE-2024-22195", "MEDIUM", "jinja2", "3.1.2", "3.1.3", "lang-pkgs", "jinja2: HTML attribute injection when passing user input as keys to xmlattr filter", 5.4),
+        ("CVE-2023-45853", "CRITICAL", "zlib1g", "1:1.2.13.dfsg-1", "", "os-pkgs", "zlib: integer overflow and heap overflow in minizip", 9.8)]),
+    "python-old": ("debian", "10.13", [
+        ("CVE-2023-38545", "CRITICAL", "curl", "7.64.0-4+deb10u6", "7.64.0-4+deb10u7", "os-pkgs", "curl: heap based buffer overflow in the SOCKS5 proxy handshake", 9.8),
+        ("CVE-2023-4911", "HIGH", "libc6", "2.28-10+deb10u2", "", "os-pkgs", "glibc: buffer overflow in ld.so leading to privilege escalation", 7.8),
+        ("CVE-2024-26130", "HIGH", "cryptography", "39.0.0", "42.0.4", "lang-pkgs", "cryptography: NULL pointer dereference with pkcs12.serialize_key_and_certificates", 7.5),
+        ("CVE-2023-0286", "HIGH", "openssl", "1.1.1n-0+deb10u4", "1.1.1n-0+deb10u5", "os-pkgs", "openssl: X.400 address type confusion in X.509 GeneralName", 7.4),
+        ("CVE-2024-35195", "MEDIUM", "requests", "2.28.1", "2.32.0", "lang-pkgs", "requests: subsequent requests to the same host ignore cert verification", 5.6)]),
+    "go": ("", "", [
+        ("CVE-2024-24790", "CRITICAL", "stdlib", "v1.21.5", "1.21.11, 1.22.4", "lang-pkgs", "golang: net/netip: unexpected behavior from Is methods for IPv4-mapped IPv6 addresses", 9.8),
+        ("CVE-2023-45288", "HIGH", "golang.org/x/net", "v0.19.0", "0.23.0", "lang-pkgs", "golang: net/http, x/net/http2: unlimited CONTINUATION frames causing DoS", 7.5),
+        ("CVE-2023-44487", "HIGH", "google.golang.org/grpc", "v1.58.2", "1.58.3, 1.57.1", "lang-pkgs", "HTTP/2: multiple HTTP/2 enabled web servers are vulnerable to a DDoS attack (Rapid Reset)", 7.5)]),
+    "postgres": ("debian", "12.5", [
+        ("CVE-2024-0985", "HIGH", "postgresql-16", "16.1-1.pgdg120+1", "16.2-1.pgdg120+1", "os-pkgs", "postgresql: non-owner REFRESH MATERIALIZED VIEW CONCURRENTLY executes arbitrary SQL", 8.0),
+        ("CVE-2023-50495", "MEDIUM", "libncursesw6", "6.4-4", "", "os-pkgs", "ncurses: segmentation fault via _nc_wrap_entry()", 6.5)]),
+    "redis": ("alpine", "3.19.1", [("CVE-2024-2511", "LOW", "libssl3", "3.1.4-r5", "3.1.4-r6", "os-pkgs", "openssl: unbounded memory growth with session handling in TLSv1.3", 3.7)]),
+    "coredns": ("", "", [("CVE-2023-45288", "HIGH", "golang.org/x/net", "v0.17.0", "0.23.0", "lang-pkgs", "golang: net/http, x/net/http2: unlimited CONTINUATION frames causing DoS", 7.5)]),
+    "cilium": ("ubuntu", "22.04", [("CVE-2024-28182", "MEDIUM", "libnghttp2-14", "1.43.0-1build3", "1.43.0-1ubuntu0.2", "os-pkgs", "nghttp2: CONTINUATION frames DoS", 5.3)]),
+    "argocd": ("ubuntu", "22.04", [
+        ("CVE-2024-31989", "CRITICAL", "github.com/argoproj/argo-cd/v2", "v2.10.4", "2.10.10", "lang-pkgs", "argo-cd: use of unsecured Redis allows privilege escalation", 9.1),
+        ("CVE-2023-45288", "HIGH", "golang.org/x/net", "v0.21.0", "0.23.0", "lang-pkgs", "golang: net/http, x/net/http2: unlimited CONTINUATION frames causing DoS", 7.5)]),
+    "otel": ("", "", []),
+}
+
+
+def _rng(*key):
+    return random.Random(hashlib.sha256("/".join(map(str, key)).encode()).digest())
+
+
+def _sha(*key):
+    return hashlib.sha1("/".join(map(str, key)).encode()).hexdigest()
+
+
+def _ts(seconds_ago):
+    return (datetime.now(timezone.utc) - timedelta(seconds=seconds_ago)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _image(cluster, name, stack):
+    if stack in IMAGES:
+        return IMAGES[stack]
+    return f"ghcr.io/acme/{name}:{_sha('commit', name, _deployed_build(cluster, name))[:7]}"
+
+
+def _deployed_build(cluster, name):
+    """Which CI build (0 = newest) is running: staging runs the newest, prod lags by one."""
+    return 0 if cluster == "staging" or (cluster, name) == ("prod-eu-west-1", "notifications") else 1
+
+
+def _replicas(cluster, kind, n):
+    if kind == "DaemonSet":
+        return NODES[cluster]
+    return max(1, n // 2) if cluster == "staging" else n
+
+
+def _broken(cluster, name):
+    return {("prod-us-east-1", "checkout"): "crash", ("prod-eu-west-1", "notifications"): "pull",
+            ("prod-us-east-1", "search"): "unready"}.get((cluster, name))
+
+
+@lru_cache(maxsize=None)
+def _world(cluster):
+    w = {k: [] for k in ("deployments", "statefulsets", "daemonsets", "pods", "metrics", "vulns", "apps")}
+    plural = {"Deployment": "deployments", "StatefulSet": "statefulsets", "DaemonSet": "daemonsets"}
+    for ns, name, kind, n, cpu, mem, stack in CATALOG:
+        if cluster == "staging" and name in ("payments",):
+            continue
+        r = _rng(cluster, name)
+        replicas, image, broken = _replicas(cluster, kind, n), _image(cluster, name, stack), _broken(cluster, name)
+        pod_hash = _sha(cluster, name, image)[:10]
+        labels = {"app.kubernetes.io/name": name}
+        if ns in APP_NAMESPACES:
+            labels["app.kubernetes.io/instance"] = name
+        created = r.randint(20, 400) * 86400
+        bad = {"crash": 1, "pull": replicas, "unready": 1}.get(broken, 0)
+        if (cluster, name) == ("staging", "kafka"):
+            replicas = 0
+        ready = replicas - bad
+        obj = {"metadata": {"name": name, "namespace": ns, "labels": labels, "creationTimestamp": _ts(created)},
+               "spec": {"replicas": replicas, "template": {"spec": {"containers": [{
+                   "name": name, "image": image,
+                   "resources": {"requests": {"cpu": cpu, "memory": f"{mem}Mi"},
+                                 "limits": {"memory": f"{mem}Mi"} if stack in ("java", "python", "go") else {}}}]}}},
+               "status": {"readyReplicas": ready, "replicas": replicas, "availableReplicas": ready}}
+        if kind == "DaemonSet":
+            obj["status"] = {"desiredNumberScheduled": replicas, "numberReady": ready, "currentNumberScheduled": replicas}
+        if kind == "Deployment":
+            obj["status"]["conditions"] = [
+                {"type": "Available", "status": "True" if ready else "False",
+                 "message": "Deployment has minimum availability." if ready else "Deployment does not have minimum availability."},
+                {"type": "Progressing", "status": "True", "message": f'ReplicaSet "{name}-{pod_hash}" has successfully progressed.'}]
+        w[plural[kind]].append(obj)
+        cpu_req = float(cpu[:-1]) / 1000 if cpu.endswith("m") else float(cpu)
+        for i in range(replicas):
+            suffix = str(i) if kind == "StatefulSet" else "".join(r.choice("bcdfghjklmnpqrstvwxz2456789") for _ in range(5))
+            pname = f"{name}-{pod_hash}-{suffix}" if kind == "Deployment" else f"{name}-{suffix}"
+            owner = {"kind": "ReplicaSet", "name": f"{name}-{pod_hash}"} if kind == "Deployment" else {"kind": kind, "name": name}
+            state, last, restarts, cs_ready = {"running": {"startedAt": _ts(r.randint(3600, 9 * 86400))}}, {}, r.choice([0, 0, 0, 1]), True
+            if broken == "crash" and i == 0:
+                state = {"waiting": {"reason": "CrashLoopBackOff", "message": f"back-off 5m0s restarting failed container={name}"}}
+                last, restarts, cs_ready = {"terminated": {"reason": "OOMKilled", "exitCode": 137}}, 47, False
+            elif broken == "pull":
+                state = {"waiting": {"reason": "ImagePullBackOff", "message": f'Back-off pulling image "{image}"'}}
+                restarts, cs_ready = 0, False
+            elif broken == "unready" and i == 0:
+                cs_ready = False
+            w["pods"].append({
+                "metadata": {"name": pname, "namespace": ns, "labels": {**labels, "pod-template-hash": pod_hash},
+                             "ownerReferences": [owner], "creationTimestamp": _ts(r.randint(3600, 9 * 86400))},
+                "spec": {"nodeName": f"ip-10-{r.randint(0, 3)}-{r.randint(1, 250)}-{r.randint(1, 250)}.ec2.internal",
+                         "containers": [{"name": name, "image": image}]},
+                "status": {"phase": "Running" if broken != "pull" else "Pending", "podIP": f"10.{r.randint(0, 3)}.{r.randint(0, 255)}.{r.randint(2, 254)}",
+                           "containerStatuses": [{"name": name, "ready": cs_ready, "restartCount": restarts,
+                                                  "state": state, "lastState": last, "image": image}]}})
+            if broken != "pull":
+                load = 0.12 if name == "search" else 0.95 if broken == "crash" else r.uniform(0.25, 0.85)
+                w["metrics"].append({"metadata": {"name": pname, "namespace": ns}, "containers": [{
+                    "name": name, "usage": {"cpu": f"{int(cpu_req * load * r.uniform(0.7, 1.2) * 1e9)}n",
+                                            "memory": f"{int(mem * min(load * r.uniform(0.9, 1.3), 0.99) * 1024)}Ki"}}]})
+        w["vulns"].append(_vuln_report(cluster, ns, name, kind, pod_hash, image, stack))
+        if ns in APP_NAMESPACES:
+            w["apps"].append(_argo_app(cluster, ns, name, image, broken))
+    return w
+
+
+def _vuln_report(cluster, ns, name, kind, pod_hash, image, stack):
+    family, os_name, vulns = VULNS[stack]
+    r = _rng("vuln", name)
+    picked = [v for v in vulns if r.random() < 0.85] or vulns[:1]
+    repo, _, tag = image.partition("/")[2].rpartition(":")
+    return {"metadata": {"name": f"{kind.lower()}-{name}", "namespace": ns, "creationTimestamp": _ts(r.randint(3600, 86400)),
+                         "labels": {"trivy-operator.resource.kind": "ReplicaSet" if kind == "Deployment" else kind,
+                                    "trivy-operator.resource.name": f"{name}-{pod_hash}" if kind == "Deployment" else name,
+                                    "trivy-operator.resource.namespace": ns, "trivy-operator.container.name": name}},
+            "report": {"registry": {"server": image.split("/")[0]}, "artifact": {"repository": repo, "tag": tag},
+                       "os": {"family": family, "name": os_name, "eosl": stack == "python-old"} if family else {},
+                       "updateTimestamp": _ts(r.randint(3600, 86400)),
+                       "vulnerabilities": [{"vulnerabilityID": i, "severity": s, "resource": p, "installedVersion": iv,
+                                            "fixedVersion": fv, "class": c, "title": t, "score": sc,
+                                            "target": "" if c == "os-pkgs" else ("app.jar" if stack == "java" else "requirements.txt" if "python" in stack else "package-lock.json" if stack == "node" else "app"),
+                                            "primaryLink": f"https://avd.aquasec.com/nvd/{i.lower()}"}
+                                           for i, s, p, iv, fv, c, t, sc in picked]}}
+
+
+def _argo_app(cluster, ns, name, image, broken):
+    r = _rng("argo", cluster, name)
+    gitops_rev = _sha("gitops", cluster, name, _deployed_build(cluster, name))
+    history = []
+    t = r.randint(2, 30) * 3600
+    for i in range(r.randint(3, 7)):
+        history.append({"id": 10 - i, "revision": _sha("gitops", cluster, name, i + _deployed_build(cluster, name)), "deployedAt": _ts(t)})
+        t += r.randint(8, 60) * 3600
+    health = {"crash": "Degraded", "pull": "Degraded", "unready": "Progressing"}.get(broken, "Healthy")
+    if name == "kafka" and cluster == "staging":
+        health = "Suspended"
+    return {"metadata": {"name": name, "namespace": "argocd", "annotations": {"sre-dashboard/ci-repo": f"acme/{name}"}},
+            "spec": {"project": "platform" if ns == "data" else "shop",
+                     "source": {"repoURL": "https://github.com/acme/gitops.git", "path": f"apps/{name}/overlays/{cluster}", "targetRevision": "main"},
+                     "destination": {"server": "https://kubernetes.default.svc", "namespace": ns},
+                     "syncPolicy": {"automated": {"prune": True, "selfHeal": True}} if cluster == "staging" or ns == "shop" else {}},
+            "status": {"sync": {"status": "OutOfSync" if (cluster, name) == ("prod-us-east-1", "postgres") else "Synced", "revision": gitops_rev},
+                       "health": {"status": health},
+                       "summary": {"images": [image]},
+                       "operationState": {"phase": "Succeeded", "message": "successfully synced (all tasks run)",
+                                          "startedAt": history[0]["deployedAt"], "finishedAt": history[0]["deployedAt"]},
+                       "history": list(reversed(history))}}
+
+
+def get(cluster, path, **query):
+    if cluster not in CLUSTERS:
+        raise KeyError(cluster)
+    w = _world(cluster)
+    if path.startswith("/apis/apps/v1/"):
+        return {"items": w[path.rsplit("/", 1)[1]]}
+    if path == "/api/v1/pods":
+        return {"items": w["pods"]}
+    if path == "/apis/metrics.k8s.io/v1beta1/pods":
+        return {"items": w["metrics"]}
+    if path.endswith("/vulnerabilityreports"):
+        return {"items": w["vulns"]}
+    if path.endswith("/applications"):
+        return {"items": w["apps"]}
+    if path.endswith("/events"):
+        return {"items": _events(cluster, path.split("/")[4])}
+    return {}
+
+
+def _events(cluster, ns):
+    out = []
+    for p in _world(cluster)["pods"]:
+        if p["metadata"]["namespace"] != ns:
+            continue
+        cs = p["status"]["containerStatuses"][0]
+        reason = (cs["state"].get("waiting") or {}).get("reason")
+        obj = {"kind": "Pod", "name": p["metadata"]["name"]}
+        ev = lambda t, rsn, msg, n, ago: out.append({"type": t, "reason": rsn, "message": msg, "count": n,
+                                                      "involvedObject": obj, "lastTimestamp": _ts(ago), "metadata": {}})
+        if reason == "CrashLoopBackOff":
+            ev("Warning", "BackOff", "Back-off restarting failed container in pod", 212, 40)
+            ev("Warning", "OOMKilling", "Memory cgroup out of memory: Killed process 1 (java) total-vm:3214332kB, anon-rss:786432kB", 47, 95)
+            ev("Normal", "Pulled", f"Container image \"{cs['image']}\" already present on machine", 48, 95)
+        elif reason == "ImagePullBackOff":
+            ev("Warning", "Failed", f"Failed to pull image \"{cs['image']}\": rpc error: code = NotFound desc = failed to pull and unpack image: not found", 31, 25)
+            ev("Normal", "BackOff", f"Back-off pulling image \"{cs['image']}\"", 118, 12)
+        elif not cs["ready"]:
+            ev("Warning", "Unhealthy", "Readiness probe failed: HTTP probe failed with statuscode: 503", 64, 30)
+    return out
+
+
+def github(path):
+    repo = path.split("/")[2] + "/" + path.split("/")[3]
+    name = repo.split("/")[1]
+    r = _rng("gh", repo)
+    runs, t = [], r.randint(600, 7200)
+    for i in range(14):
+        is_main = i % 3 != 2
+        sha = _sha("pr", name, i)  # main runs get their build's commit below
+        conclusion = "failure" if (name == "notifications" and i == 0) or r.random() < 0.08 else "success"
+        status = "in_progress" if i == 0 and name == "web-frontend" else "completed"
+        dur = r.randint(180, 720)
+        runs.append({"id": 9_000_000_000 + i + r.randint(0, 10_000) * 100, "name": "build-and-push" if is_main else "pull-request",
+                     "display_title": r.choice(["Bump dependencies", "Fix retry on timeout", "Add tracing to handler", "Tune pool sizes",
+                                                "Refactor config loading", "Handle empty cart", "Upgrade base image", "Add metrics endpoint"]),
+                     "status": status, "conclusion": None if status != "completed" else conclusion,
+                     "head_branch": "main" if is_main else f"feature/{r.choice(['retry', 'tracing', 'perf', 'deps'])}",
+                     "head_sha": sha, "event": "push" if is_main else "pull_request",
+                     "html_url": f"https://github.com/{repo}/actions/runs/{9_000_000_000 + i}",
+                     "actor": {"login": r.choice(["mchen", "priya-sre", "dlopez", "renovate[bot]", "akim"])},
+                     "created_at": _ts(t + dur), "run_started_at": _ts(t + dur), "updated_at": _ts(t)})
+        t += r.randint(3, 30) * 3600
+    # main builds are numbered by order among main runs, matching _deployed_build/_image
+    main = [x for x in runs if x["event"] == "push"]
+    for n, x in enumerate(main):
+        x["head_sha"] = _sha("commit", name, n)
+    return {"workflow_runs": runs}
+
+
+def status():
+    now = int(time.time() * 1000)
+    day = 86_400_000
+    days = [now // day * day - i * day for i in reversed(range(30))]
+    services = {"kubernetes": [], "coredns": [], "cilium": [], "argocd": [], "prometheus": [], "external-secrets": []}
+    clusters = {}
+    for c in CLUSTERS:
+        clusters[c] = {}
+        for s in services:
+            r = _rng("status", c, s)
+            hist = [1.0 if r.random() > 0.06 else round(r.uniform(0.985, 0.9995), 4) for _ in days]
+            state = "up"
+            checks = [{"check": "workloads/ready", "state": "up", "last_ms": now - 20_000}]
+            if (c, s) == ("prod-eu-west-1", "argocd"):
+                hist[-1], state = 0.97, "down"
+                checks.append({"check": "metrics/argocd-application-controller/workqueue_depth", "state": "down", "last_ms": now - 30_000})
+            if (c, s) == ("staging", "external-secrets"):
+                state = "stale"
+                checks = [{"check": "clustersecretstores/ready", "state": "stale", "last_ms": now - 900_000}]
+            known = [h for h in hist if h is not None]
+            clusters[c][s] = {"state": state, "checks": checks, "history": hist, "uptime": sum(known) / len(known)}
+    return {"configured": True, "demo": True, "generated_ms": now, "interval": 60, "stale_after": 180,
+            "overall": "down", "headline": "1 service down", "days": days, "clusters": clusters,
+            "incidents": [
+                {"detector": "k8s-health core services", "rule": "argocd work queue over 100", "severity": "Major",
+                 "active": True, "started_ms": now - 47 * 60_000, "updated_ms": now - 5 * 60_000, "url": "#"},
+                {"detector": "k8s-health core services", "rule": "coredns is down", "severity": "Critical",
+                 "active": False, "started_ms": now - 3 * day, "updated_ms": now - 3 * day + 14 * 60_000, "url": "#"},
+                {"detector": "k8s-health agent deadman", "rule": "Agent silent for 5 minutes", "severity": "Critical",
+                 "active": False, "started_ms": now - 6 * day, "updated_ms": now - 6 * day + 7 * 60_000, "url": "#"}]}
+
+
+LOG_TEMPLATES = {
+    "java": ['{ts} INFO  [http-nio-8080-exec-{n}] c.a.{svc}.OrderController : POST /api/orders 201 {ms}ms',
+             '{ts} INFO  [http-nio-8080-exec-{n}] c.a.{svc}.CartService : cart {id} priced items={n} total={ms}.99',
+             '{ts} WARN  [pool-2-thread-{n}] c.a.{svc}.InventoryClient : inventory lookup retried once, took {ms}ms',
+             '{ts} DEBUG [kafka-producer-network-thread] o.a.k.c.p.KafkaProducer : sent record to orders-{n}'],
+    "go": ['{ts} level=info msg="request" method=GET path=/v1/products/{id} status=200 duration={ms}ms',
+           '{ts} level=info msg="request" method=POST path=/v1/session status=200 duration={ms}ms',
+           '{ts} level=warn msg="upstream slow" upstream=catalog duration={ms}ms',
+           '{ts} level=debug msg="token validated" sub=user-{id}'],
+    "default": ['{ts} INFO GET /healthz 200 {ms}ms', '{ts} INFO processed job id={id} in {ms}ms',
+                '{ts} WARN retrying request to downstream (attempt {n}/3)', '{ts} INFO GET /api/items?page={n} 200 {ms}ms'],
+}
+OOM = ["{ts} WARN  [main] c.a.checkout.CacheWarmer : warming price cache: 2,400,000 entries",
+       "{ts} ERROR [main] o.s.boot.SpringApplication : Application run failed",
+       "java.lang.OutOfMemoryError: Java heap space",
+       "\tat java.base/java.util.HashMap.resize(HashMap.java:702)",
+       "\tat com.acme.checkout.cache.PriceCache.warm(PriceCache.java:88)",
+       "\tat com.acme.checkout.CheckoutApplication.main(CheckoutApplication.java:21)",
+       "{ts} INFO  [main] Terminating due to java.lang.OutOfMemoryError (-XX:+ExitOnOutOfMemoryError)"]
+
+
+def log_lines(cluster, namespace, pod, container=None, tail=500, follow=False):
+    stack = next((s for ns, n, *_, s in CATALOG if pod.startswith(n + "-") and ns == namespace), "default")
+    svc = pod.split("-")[0]
+    p = next((p for p in _world(cluster)["pods"] if p["metadata"]["name"] == pod), None)
+    if p and (p["status"]["containerStatuses"][0]["state"].get("waiting") or {}).get("reason") == "ImagePullBackOff":
+        yield f'Error from server (BadRequest): container "{svc}" in pod "{pod}" is waiting to start: trying and failing to pull image'
+        return
+    crash = p and (p["status"]["containerStatuses"][0]["state"].get("waiting") or {}).get("reason") == "CrashLoopBackOff"
+    r = _rng("logs", pod)
+    templates = LOG_TEMPLATES.get(stack, LOG_TEMPLATES["default"])
+    line = lambda t, ts: t.format(ts=ts.strftime("%Y-%m-%dT%H:%M:%S.") + f"{ts.microsecond // 1000:03d}Z", svc=svc,
+                                  n=r.randint(1, 12), ms=r.randint(3, 900 if r.random() < 0.1 else 120), id=r.randint(1000, 99999))
+    now = datetime.now(timezone.utc)
+    count = min(int(tail or 500), 2000)
+    gaps = [r.uniform(0.2, 3) for _ in range(count)]
+    for i in range(count):
+        ts = now - timedelta(seconds=sum(gaps[i:]))
+        if r.random() < 0.02:
+            yield line("{ts} ERROR request failed: upstream connect error or disconnect/reset before headers (id={id})", ts)
+        else:
+            yield line(r.choice(templates), ts)
+    if crash:
+        for t in OOM:
+            yield line(t, now)
+        return
+    while follow:
+        time.sleep(r.uniform(0.3, 1.5))
+        yield line(r.choice(templates) if r.random() > 0.03 else "{ts} ERROR timeout after {ms}ms calling payments", datetime.now(timezone.utc))

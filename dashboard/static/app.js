@@ -1,0 +1,735 @@
+"use strict";
+// SRE dashboard UI: hash router, `:` command line, k9s-style keys, one render function per view. No build step.
+
+const $ = (s, el = document) => el.querySelector(s);
+const $$ = (s, el = document) => [...el.querySelectorAll(s)];
+const view = $("#view");
+
+// ---------- html templating: interpolations are escaped unless wrapped in raw() ----------
+class Raw { constructor(s) { this.s = s; } }
+const raw = (s) => new Raw(s);
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+const out = (v) => v instanceof Raw ? v.s : Array.isArray(v) ? v.map(out).join("") : v == null || v === false ? "" : esc(v);
+const html = (strs, ...vals) => raw(strs.reduce((a, s, i) => a + s + (i < vals.length ? out(vals[i]) : ""), ""));
+const draw = (el, h) => { el.innerHTML = h.s; };
+
+// ---------- formatting ----------
+const fmtCpu = (c) => c == null ? "–" : c < 1 ? `${Math.round(c * 1000)}m` : `${+c.toFixed(c < 10 ? 2 : 1)}`;
+const fmtMem = (b) => b == null ? "–" : b < 2 ** 30 ? `${Math.round(b / 2 ** 20)}Mi` : `${+(b / 2 ** 30).toFixed(1)}Gi`;
+const money = (n) => n == null ? "–" : n >= 1000 ? `$${Math.round(n).toLocaleString()}` : `$${n.toFixed(n < 10 ? 2 : 0)}`;
+const dur = (s) => s == null ? "–" : s < 60 ? `${s}s` : s < 3600 ? `${Math.round(s / 60)}m` : s < 172800 ? `${Math.round(s / 3600)}h` : `${Math.round(s / 86400)}d`;
+const since = (iso) => iso ? dur(Math.max(0, Math.round((Date.now() - Date.parse(iso)) / 1000))) : "–";
+const pct = (f) => f == null ? "–" : `${Math.round(f * 100)}%`;
+const uptime = (u) => u == null ? "no data" : `${(Math.floor(u * 10000) / 100).toFixed(2).replace(/\.?0+$/, "")}%`;
+const short = (sha) => sha ? sha.slice(0, 7) : "–";
+const plural = (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`;
+
+// ---------- persisted per-viewer preferences ----------
+const store = {
+  get(k, d) { try { return localStorage.getItem(k) ?? d; } catch { return d; } },
+  set(k, v) { try { localStorage.setItem(k, v); } catch { /* private mode */ } },
+};
+const state = { cluster: store.get("cluster", ""), ns: store.get("ns", ""), filters: {}, sel: null };
+const cache = { workloads: null, clusters: null };
+
+async function api(path) {
+  const r = await fetch(path);
+  if (!r.ok) throw new Error(`${r.status}: ${(await r.text()).replace(/<[^>]+>/g, " ").trim().slice(0, 300)}`);
+  return r.json();
+}
+const scoped = (path) => state.cluster ? `${path}${path.includes("?") ? "&" : "?"}cluster=${encodeURIComponent(state.cluster)}` : path;
+const inNs = (r) => !state.ns || r.namespace === state.ns;
+
+function setContext(cluster, ns) {
+  if (cluster !== undefined) { state.cluster = cluster; store.set("cluster", cluster); }
+  if (ns !== undefined) { state.ns = ns; store.set("ns", ns); }
+  $("#ctx-cluster").textContent = state.cluster || "all clusters";
+  $("#ctx-ns").textContent = state.ns || "all namespaces";
+}
+
+async function loadWorkloads() {
+  const d = await api("/api/workloads");
+  cache.workloads = d.workloads;
+  return d;
+}
+
+// ---------- shared marks ----------
+const st = (s, label) => html`<span class="st ${s}">${label ?? s}</span>`;
+const sev = (c) => html`<span class="sev" title="${c.CRITICAL} critical, ${c.HIGH} high, ${c.MEDIUM} medium, ${c.LOW} low">${
+  [["c", "CRITICAL"], ["h", "HIGH"], ["m", "MEDIUM"], ["l", "LOW"]].map(([k, s]) => html`<span class="${c[s] ? k : "zero"}">${c[s]}</span>`)}</span>`;
+function meter(used, req, fmt, hasMetrics = true) {
+  if (!hasMetrics) return html`<span class="muted">no metrics</span>`;
+  const f = req ? used / req : null;
+  if (!req && !used) return html`<span class="muted">–</span>`;
+  const label = req ? `${fmt(used)} / ${fmt(req)}` : `${fmt(used)} (no request)`;
+  return html`<span class="meter ${f > 1 ? "over" : ""}" title="${label}${f != null ? ` · ${pct(f)} of request` : ""}">
+    <span class="bar"><i style="width:${Math.min((f ?? 0) * 100, 100)}%"></i></span><span class="lbl">${label}</span></span>`;
+}
+const reasonCls = (s) => /BackOff|Err|OOM|Error|Failed|Invalid/.test(s) ? "reason-bad" : /Running|Completed|Succeeded/.test(s) ? "" : "reason-warn";
+const wlHref = (w, tab) => `#/w/${enc(w.cluster)}/${enc(w.namespace)}/${w.kind}/${enc(w.name)}${tab ? `?tab=${tab}` : ""}`;
+const logHref = (cluster, ns, pod, container) => `#/logs/${enc(cluster)}/${enc(ns)}/${enc(pod)}${container ? `?container=${enc(container)}` : ""}`;
+const enc = encodeURIComponent;
+const errBanner = (errors) => Object.entries(errors || {}).map(([c, e]) => html`<div class="banner err"><strong>${c}</strong> is unreachable: <span class="mono">${e}</span></div>`);
+
+// ---------- sortable, filterable, keyboard-navigable table ----------
+function makeTable(el, cols, { filterKey, match, initialSort, empty = "Nothing here." } = {}) {
+  let rows = [], sort = initialSort || null;
+  const render = () => {
+    const q = (state.filters[filterKey] || "").toLowerCase();
+    let shown = q && match ? rows.filter((r) => match(r).toLowerCase().includes(q)) : rows;
+    if (sort) {
+      const c = cols.find((c) => c.id === sort.id);
+      shown = [...shown].sort((a, b) => {
+        const x = c.sort(a), y = c.sort(b);
+        return (x > y ? 1 : x < y ? -1 : 0) * (sort.dir === "asc" ? 1 : -1);
+      });
+    }
+    draw(el, html`<div class="table-wrap"><table>
+      <thead><tr>${cols.map((c) => html`<th class="${c.cls || ""} ${c.opt ? "opt" : ""}" ${c.sort ? raw(`data-sort="${c.id}"`) : ""}
+        ${sort?.id === c.id ? raw(`aria-sort="${sort.dir === "asc" ? "ascending" : "descending"}"`) : ""}>${c.label}</th>`)}</tr></thead>
+      <tbody>${shown.length ? shown.map((r) => html`<tr ${r.href ? raw(`data-href="${esc(r.href)}"`) : ""} ${r.logs ? raw(`data-logs="${esc(r.logs)}"`) : ""}
+        class="${r.href && r.href === state.sel ? "sel" : ""}">${cols.map((c) => html`<td class="${c.cls || ""} ${c.opt ? "opt" : ""}">${c.cell(r)}</td>`)}</tr>`)
+        : html`<tr><td colspan="${cols.length}" class="empty">${q ? `No rows match “${q}”.` : empty}</td></tr>`}</tbody></table></div>`);
+  };
+  el.addEventListener("click", (e) => {
+    const th = e.target.closest("th[data-sort]");
+    if (!th) return;
+    const id = th.dataset.sort;
+    sort = { id, dir: sort?.id === id && sort.dir === "desc" ? "asc" : "desc" };
+    render();
+  });
+  return { set(r) { rows = r; render(); }, render };
+}
+
+function filterBox(key, placeholder) {
+  return html`<input class="filter" data-filter="${key}" type="search" placeholder="${placeholder}" value="${state.filters[key] || ""}" aria-label="${placeholder}">`;
+}
+view.addEventListener("input", (e) => {
+  const key = e.target.dataset?.filter;
+  if (key) { state.filters[key] = e.target.value; view.dispatchEvent(new CustomEvent("refilter")); }
+});
+view.addEventListener("click", (e) => {
+  if (e.target.closest("a, button, input, select, label")) return;
+  const tr = e.target.closest("tr[data-href]");
+  if (tr) location.hash = tr.dataset.href;
+});
+
+// ---------- views ----------
+const views = {};
+
+views.overview = async () => {
+  const [clusters, wl, status] = await Promise.all([
+    api("/api/clusters"), loadWorkloads(), api("/api/status").catch((e) => ({ error: e.message })),
+  ]);
+  cache.clusters = clusters;
+  const ws = wl.workloads.filter((w) => (!state.cluster || w.cluster === state.cluster) && inNs(w));
+  const cs = clusters.filter((c) => !state.cluster || c.name === state.cluster);
+  const problems = ws.filter((w) => w.health === "down" || w.health === "degraded")
+    .sort((a, b) => (a.health === "down" ? 0 : 1) - (b.health === "down" ? 0 : 1) || b.restarts - a.restarts);
+  const incidents = (status.incidents || []).filter((i) => i.active);
+  const exposed = Object.values(ws.filter((w) => w.vulns.counts.CRITICAL).reduce((g, w) => {  // same image in several clusters: one row
+    const k = `${w.namespace}/${w.name}`;
+    (g[k] ??= { ...w, clusters: [] }).clusters.push(w.cluster);
+    return g;
+  }, {})).sort((a, b) => b.vulns.risk - a.vulns.risk);
+  const sum = (k) => cs.reduce((a, c) => a + c[k], 0);
+  draw(view, html`
+    <div class="head"><div><h1>${problems.length ? plural(problems.length, "workload") + " need attention" : "All workloads healthy"}</h1>
+      <p class="muted">${plural(cs.length, "cluster")} · ${plural(ws.length, "workload")} · ${plural(sum("pods"), "pod")}</p></div></div>
+    ${errBanner(Object.fromEntries(clusters.filter((c) => c.error).map((c) => [c.name, c.error])))}
+    <dl class="figures">
+      <div><dt>Healthy workloads</dt><dd>${ws.filter((w) => w.health === "healthy").length}<small> of ${ws.length}</small></dd></div>
+      <div><dt>Pod restarts</dt><dd>${ws.reduce((a, w) => a + w.restarts, 0)}</dd></div>
+      <div><dt>CPU used of requested</dt><dd>${pct(sum("cpu") / sum("cpu_request"))}</dd></div>
+      <div><dt>Est. monthly cost</dt><dd>${money(sum("monthly"))}</dd></div>
+      <div><dt>Critical CVEs</dt><dd>${ws.reduce((a, w) => a + w.vulns.counts.CRITICAL, 0)}</dd></div>
+    </dl>
+    <div class="cols">
+      <section class="panel"><h2>Needs attention</h2>
+        ${problems.length || incidents.length ? html`<ul class="attention">
+          ${incidents.map((i) => html`<li>${st("alert", "alert")}<span class="what"><a href="#/status">${i.rule || i.detector}</a>
+            <span class="sub"> · ${i.severity}, since ${dur(Math.round((Date.now() - i.started_ms) / 1000))} ago</span></span></li>`)}
+          ${problems.slice(0, 12).map((w) => {
+            const bad = w.pods_brief.filter((p) => p.status !== "Running");
+            return html`<li>${st(w.health)}<span class="what"><a class="name" href="${wlHref(w)}">${w.name}</a>
+              <span class="sub"> ${w.cluster}/${w.namespace} · ${w.ready}/${w.desired} ready${bad.length ? ` · ${[...new Set(bad.map((p) => p.status))].join(", ")}` : ""}</span></span>
+              ${bad[0] ? html`<a class="btn" href="${logHref(w.cluster, w.namespace, bad[0].name)}">Logs</a>` : ""}</li>`;
+          })}</ul>` : html`<p class="muted">No degraded workloads or active incidents.</p>`}
+      </section>
+      <section class="panel"><h2>Critical vulnerabilities</h2>
+        ${exposed.length ? html`<ul class="attention">${exposed.slice(0, 8).map((w) => html`<li>${sev(w.vulns.counts)}
+          <span class="what"><a class="name" href="${wlHref(w, "security")}">${w.name}</a><span class="sub"> ${w.clusters.join(", ")} · ${w.vulns.fixable} fixable</span></span></li>`)}</ul>`
+          : html`<p class="muted">No critical findings${ws.some((w) => w.vulns.scanned) ? "" : ". No Trivy reports found: is Trivy Operator installed?"}</p>`}
+      </section>
+    </div>
+    <section><h2>Clusters</h2><div id="clusters"></div></section>`);
+  makeTable($("#clusters"), [
+    { id: "name", label: "Cluster", sort: (c) => c.name, cell: (c) => html`<span class="name">${c.name}</span>${c.error ? html`<div class="sub reason-bad">unreachable</div>` : ""}` },
+    { id: "health", label: "Workload health", sort: (c) => c.healthy / (c.workloads || 1), cell: (c) => html`
+      <span class="split" title="${c.healthy} healthy, ${c.degraded} degraded, ${c.down} down">${["healthy", "degraded", "down"].map((k) => c[k] ? html`<i class="${k}" style="flex:${c[k]}"></i>` : "")}
+      ${c.workloads - c.healthy - c.degraded - c.down > 0 ? html`<i class="other" style="flex:${c.workloads - c.healthy - c.degraded - c.down}"></i>` : ""}</span>
+      <div class="sub">${c.healthy} healthy${c.degraded ? `, ${c.degraded} degraded` : ""}${c.down ? `, ${c.down} down` : ""}</div>` },
+    { id: "pods", label: "Pods", cls: "num", sort: (c) => c.pods, cell: (c) => c.pods },
+    { id: "restarts", label: "Restarts", cls: "num", opt: true, sort: (c) => c.restarts, cell: (c) => c.restarts },
+    { id: "cpu", label: "CPU", opt: true, sort: (c) => c.cpu, cell: (c) => meter(c.cpu, c.cpu_request, fmtCpu) },
+    { id: "mem", label: "Memory", opt: true, sort: (c) => c.memory, cell: (c) => meter(c.memory, c.mem_request, fmtMem) },
+    { id: "cost", label: "Est. / month", cls: "num", sort: (c) => c.monthly, cell: (c) => money(c.monthly) },
+    { id: "vulns", label: "Critical / high", opt: true, sort: (c) => c.critical * 100 + c.high, cell: (c) => html`<span class="sev"><span class="${c.critical ? "c" : "zero"}">${c.critical}</span><span class="${c.high ? "h" : "zero"}">${c.high}</span></span>` },
+  ], { initialSort: { id: "cost", dir: "desc" } }).set(cs.map((c) => ({ ...c, href: `#/workloads?ctx=${enc(c.name)}` })));
+  return { refresh: views.overview };
+};
+
+views.workloads = async (_, q) => {
+  if (q.get("ctx")) { setContext(q.get("ctx")); history.replaceState(null, "", "#/workloads"); }
+  if (q.get("filter") != null) state.filters.wl = q.get("filter");
+  const problemsOnly = q.get("problems") === "1";
+  draw(view, html`<div class="head"><div><h1>Workloads</h1><p class="muted" id="wl-sub">Loading…</p></div>
+    <div class="filters">${filterBox("wl", "Filter by name, namespace, image")}
+      <span class="seg" role="group" aria-label="Show"><button type="button" data-show="all" aria-pressed="${!problemsOnly}">All</button><button type="button" data-show="problems" aria-pressed="${problemsOnly}">Problems</button></span></div></div>
+    <div id="wl-err"></div><div id="wl"></div>`);
+  $$("[data-show]").forEach((b) => b.addEventListener("click", () => { location.hash = b.dataset.show === "problems" ? "#/workloads?problems=1" : "#/workloads"; }));
+  const multi = !state.cluster;
+  const table = makeTable($("#wl"), [
+    { id: "health", label: "Health", sort: (w) => ({ down: 0, degraded: 1, healthy: 3 })[w.health] ?? 2, cell: (w) => st(w.health) },
+    { id: "name", label: "Name", sort: (w) => w.name, cell: (w) => html`<span class="name">${w.name}</span><div class="sub">${w.namespace}${multi ? ` · ${w.cluster}` : ""}</div>` },
+    { id: "kind", label: "Kind", opt: true, sort: (w) => w.kind, cell: (w) => w.kind },
+    { id: "ready", label: "Ready", cls: "num", sort: (w) => w.ready / (w.desired || 1), cell: (w) => `${w.ready}/${w.desired}` },
+    { id: "restarts", label: "Restarts", cls: "num", sort: (w) => w.restarts, cell: (w) => w.restarts },
+    { id: "cpu", label: "CPU", opt: true, sort: (w) => w.cpu, cell: (w) => meter(w.cpu, w.cpu_request, fmtCpu, w.has_metrics) },
+    { id: "mem", label: "Memory", opt: true, sort: (w) => w.memory, cell: (w) => meter(w.memory, w.mem_request, fmtMem, w.has_metrics) },
+    { id: "cost", label: "Est. / month", cls: "num", opt: true, sort: (w) => w.cost.monthly, cell: (w) => money(w.cost.monthly) },
+    { id: "vulns", label: "Vulnerabilities", sort: (w) => w.vulns.risk, cell: (w) => w.vulns.scanned ? sev(w.vulns.counts) : html`<span class="muted">not scanned</span>` },
+    { id: "age", label: "Age", cls: "num", opt: true, sort: (w) => w.age, cell: (w) => dur(w.age) },
+  ], { filterKey: "wl", match: (w) => `${w.name} ${w.namespace} ${w.cluster} ${w.kind} ${w.images.join(" ")}`, initialSort: { id: "health", dir: "asc" }, empty: "No workloads in this scope." });
+  view.addEventListener("refilter", table.render);
+  const refresh = async () => {
+    const d = await loadWorkloads();
+    const rows = d.workloads.filter((w) => (!state.cluster || w.cluster === state.cluster) && inNs(w) && (!problemsOnly || w.health === "down" || w.health === "degraded"))
+      .map((w) => ({ ...w, href: wlHref(w), logs: w.pods_brief[0] ? logHref(w.cluster, w.namespace, (w.pods_brief.find((p) => p.status !== "Running") || w.pods_brief[0]).name) : null }));
+    draw($("#wl-err"), html`${errBanner(d.errors)}`);
+    $("#wl-sub").textContent = `${plural(rows.length, "workload")} in ${state.cluster || "all clusters"}${state.ns ? ` / ${state.ns}` : ""}`;
+    table.set(rows);
+  };
+  await refresh();
+  return { refresh, cleanup: () => view.removeEventListener("refilter", table.render) };
+};
+
+views.workload = async ([cluster, ns, kind, name], q) => {
+  const w = await api(`/api/workloads/${enc(cluster)}/${enc(ns)}/${kind}/${enc(name)}`);
+  const tab = q.get("tab") || "pods";
+  const firstBad = w.pods.find((p) => p.status !== "Running") || w.pods[0];
+  const vs = w.vuln_summary;
+  const tabs = [["pods", "Pods", w.pods.length], ["events", "Events", w.events.length], ["cost", "Cost"],
+    ["security", "Security", vs.scanned ? vs.counts.CRITICAL + vs.counts.HIGH : null], ["pipeline", "Pipeline"],
+    ["runbooks", "Runbooks", w.runbooks.length], ["spec", "Spec"]];
+  draw(view, html`
+    <div class="crumbs"><a href="#/workloads?ctx=${enc(cluster)}">${cluster}</a> / ${ns} / ${kind}</div>
+    <div class="head"><div><h1 class="name">${name}</h1><p>${st(w.health)} <span class="muted">· ${w.ready}/${w.desired} ready · up ${dur(w.age)}${w.argo_app ? ` · Argo app ${w.argo_app}` : ""}</span></p></div>
+      <div class="filters">${firstBad ? html`<a class="btn primary" href="${logHref(cluster, ns, firstBad.name)}">View logs</a>` : ""}
+      ${w.runbooks.slice(0, 2).map((r) => html`<a class="btn" href="#/runbooks/${r.slug}">Runbook: ${r.title}</a>`)}</div></div>
+    <dl class="figures">
+      <div><dt>Restarts</dt><dd>${w.restarts}</dd></div>
+      <div><dt>CPU used / requested</dt><dd>${fmtCpu(w.cpu)}<small> / ${fmtCpu(w.cpu_request)}</small></dd></div>
+      <div><dt>Memory used / requested</dt><dd>${fmtMem(w.memory)}<small> / ${fmtMem(w.mem_request)}</small></dd></div>
+      <div><dt>Est. monthly cost</dt><dd>${money(w.cost.monthly)}</dd></div>
+      <div><dt>Critical / high CVEs</dt><dd>${vs.scanned ? `${vs.counts.CRITICAL} / ${vs.counts.HIGH}` : "–"}</dd></div>
+    </dl>
+    <div class="tabs" role="tablist">${tabs.map(([id, label, n]) => html`<button role="tab" data-tab="${id}" aria-selected="${id === tab}">${label}${n != null ? html`<span class="count">${n}</span>` : ""}</button>`)}</div>
+    <div id="tab"></div>`);
+  $$("[data-tab]").forEach((b) => b.addEventListener("click", () => history.replaceState(null, "", `${wlHref(w, b.dataset.tab)}`) || render()));
+  const el = $("#tab");
+  ({
+    pods: () => makeTable(el, [
+      { id: "name", label: "Pod", sort: (p) => p.name, cell: (p) => html`<span class="name">${p.name}</span>` },
+      { id: "status", label: "Status", sort: (p) => p.status, cell: (p) => html`<span class="${reasonCls(p.status)}">${p.status}</span>` },
+      { id: "ready", label: "Ready", sort: (p) => p.ready, cell: (p) => p.ready },
+      { id: "restarts", label: "Restarts", cls: "num", sort: (p) => p.restarts, cell: (p) => html`${p.restarts}${p.last_termination ? html`<div class="sub reason-bad">last: ${p.last_termination}</div>` : ""}` },
+      { id: "cpu", label: "CPU", cls: "num", sort: (p) => p.cpu, cell: (p) => fmtCpu(p.cpu) },
+      { id: "mem", label: "Memory", cls: "num", sort: (p) => p.memory, cell: (p) => fmtMem(p.memory) },
+      { id: "node", label: "Node", opt: true, sort: (p) => p.node, cell: (p) => html`<span class="mono sub">${p.node}</span>` },
+      { id: "age", label: "Age", cls: "num", opt: true, sort: (p) => p.age, cell: (p) => dur(p.age) },
+      { id: "logs", label: "", cell: (p) => html`<a class="btn" href="${logHref(cluster, ns, p.name)}">Logs</a>
+        ${p.restarts ? html`<a class="btn" href="${logHref(cluster, ns, p.name)}${"?previous=1"}">Previous</a>` : ""}` },
+    ], { empty: "No pods." }).set(w.pods.map((p) => ({ ...p, href: logHref(cluster, ns, p.name), logs: logHref(cluster, ns, p.name) }))),
+    events: () => makeTable(el, [
+      { id: "type", label: "Type", sort: (e) => e.type, cell: (e) => html`<span class="${e.type === "Warning" ? "reason-warn" : "muted"}">${e.type}</span>` },
+      { id: "reason", label: "Reason", sort: (e) => e.reason, cell: (e) => html`<strong>${e.reason}</strong>` },
+      { id: "message", label: "Message", cls: "wrap", cell: (e) => html`${e.message}<div class="sub mono">${e.object}</div>` },
+      { id: "count", label: "Count", cls: "num", sort: (e) => e.count, cell: (e) => e.count },
+      { id: "last", label: "Last seen", cls: "num", sort: (e) => e.last, cell: (e) => `${since(e.last)} ago` },
+    ], { empty: "No recent events. Kubernetes keeps events for about an hour." }).set(w.events),
+    cost: () => draw(el, costPanel(w)),
+    security: () => draw(el, securityPanel(w.vuln_reports)),
+    pipeline: () => draw(el, w.pipeline ? pipelinePanel(w.pipeline) : html`<p class="empty">No Argo CD Application manages this workload.
+      Argo is matched by its tracking annotation, or the <code>app.kubernetes.io/instance</code> label.</p>`),
+    runbooks: () => draw(el, w.runbooks.length ? runbookList(w.runbooks) : html`<p class="empty">No runbook mentions ${name} or its pod states. <a href="#/runbooks">Browse runbooks</a>.</p>`),
+    spec: () => draw(el, html`<dl class="kv">
+      <dt>Images</dt><dd>${w.images.map((i) => html`<div class="mono">${i}</div>`)}</dd>
+      <dt>Requests</dt><dd class="mono">cpu ${fmtCpu(w.cpu_request)}, memory ${fmtMem(w.mem_request)} (all replicas)</dd>
+      <dt>Limits</dt><dd class="mono">cpu ${w.cpu_limit ? fmtCpu(w.cpu_limit) : "none"}, memory ${w.mem_limit ? fmtMem(w.mem_limit) : "none"}</dd>
+      <dt>Labels</dt><dd>${Object.entries(w.labels).map(([k, v]) => html`<div class="mono sub">${k}=${v}</div>`)}</dd>
+      <dt>Conditions</dt><dd>${w.conditions.length ? w.conditions.map((c) => html`<div>${st(c.status === "True" ? "healthy" : "degraded", c.type)} <span class="muted">${c.message}</span></div>`) : "–"}</dd></dl>`),
+  })[tab]?.();
+  return {};
+};
+
+function costPanel(w) {
+  const c = w.cost, r = w.recommendation;
+  return html`<div class="cols"><div><dl class="kv">
+      <dt>Estimated monthly</dt><dd><strong>${money(c.monthly)}</strong></dd>
+      <dt>CPU</dt><dd>${money(c.cpu_monthly)} <span class="muted">· billed on ${fmtCpu(Math.max(w.cpu_request, w.cpu))} cores</span></dd>
+      <dt>Memory</dt><dd>${money(c.mem_monthly)} <span class="muted">· billed on ${fmtMem(Math.max(w.mem_request, w.memory))}</span></dd>
+      <dt>Idle (requested, unused)</dt><dd>${money(c.idle_monthly)}</dd>
+      <dt>CPU efficiency</dt><dd>${pct(c.cpu_efficiency)} of request in use</dd>
+      <dt>Memory efficiency</dt><dd>${pct(c.mem_efficiency)} of request in use</dd></dl></div>
+    <div>${r ? html`<div class="panel"><h2>${r.kind === "rightsize" ? `Save about ${money(r.save_monthly)} a month` : "Set resource requests"}</h2><p>${r.text}</p></div>`
+      : html`<p class="muted">Requests look in line with usage.</p>`}
+      <p class="sub">Each resource is billed at the larger of request and current usage, the OpenCost allocation model. Current usage is a point-in-time sample from metrics-server.</p></div></div>`;
+}
+
+function securityPanel(reports) {
+  if (!reports.length) return html`<p class="empty">No vulnerability report for this workload. Reports come from Trivy Operator; check it's installed and has scanned this namespace.</p>`;
+  return html`${reports.map((r) => html`<section>
+    <div class="head"><div><h2 class="mono">${r.image}</h2><p class="muted">container ${r.container}${r.os ? ` · ${r.os}` : ""} · scanned ${since(r.scanned)} ago · ${r.fixable} of ${r.vulnerabilities.length} fixable</p></div>${sev(r.counts)}</div>
+    ${r.remediation.length ? html`<div class="panel"><h2>How to fix</h2><ol class="steps">${r.remediation.map((s) => html`<li><strong>${s.title}</strong>
+      <p>${s.detail}</p>${s.command ? html`<pre><code>RUN ${s.command}</code></pre>` : ""}
+      ${Object.values(s.fixes).some(Boolean) ? html`<p>Clears ${sev(s.fixes)}</p>` : ""}</li>`)}</ol></div>` : ""}
+    <h3 style="margin:1.25rem 0 .5rem">Findings</h3>
+    <div class="table-wrap"><table><thead><tr><th>CVE</th><th>Severity</th><th>Package</th><th>Installed</th><th>Fixed in</th><th class="opt">Title</th></tr></thead><tbody>
+    ${r.vulnerabilities.map((v) => html`<tr><td><a class="mono" href="${v.primaryLink || `https://nvd.nist.gov/vuln/detail/${v.vulnerabilityID}`}" target="_blank" rel="noopener">${v.vulnerabilityID}</a></td>
+      <td><span class="badge ${v.severity}">${v.severity}</span></td><td class="mono">${v.resource}</td><td class="mono sub">${v.installedVersion}</td>
+      <td class="mono">${v.fixedVersion || html`<span class="muted">no fix</span>`}</td><td class="wrap opt">${v.title}</td></tr>`)}</tbody></table></div></section>`)}`;
+}
+
+function pipelinePanel(p) {
+  const latestMain = p.runs.find((r) => r.event === "push");
+  return html`
+    ${p.ci_error ? html`<div class="banner">${p.ci_error}</div>` : ""}
+    <dl class="figures">
+      <div><dt>Argo sync</dt><dd>${st(p.sync)}</dd></div>
+      <div><dt>Argo health</dt><dd>${st(p.health)}</dd></div>
+      <div><dt>Deploys, last 7 days</dt><dd>${p.dora.deploys_7d}</dd></div>
+      <div><dt>CI success rate</dt><dd>${pct(p.dora.ci_success_rate)}</dd></div>
+      <div><dt>Median CI time</dt><dd>${dur(p.dora.ci_median_seconds)}</dd></div>
+    </dl>
+    <div class="cols"><div><h2 style="margin-bottom:.75rem">Argo CD</h2><dl class="kv">
+      <dt>Application</dt><dd class="mono">${p.name} <span class="muted">(${p.project})</span></dd>
+      <dt>Cluster</dt><dd class="mono">${p.cluster} → ${p.destination}</dd>
+      <dt>Source</dt><dd class="mono">${p.repo}<br>${p.path} @ ${p.target_revision}</dd>
+      <dt>Synced revision</dt><dd class="mono">${short(p.revision)}</dd>
+      <dt>Auto-sync</dt><dd>${p.auto_sync ? "on" : "off (manual sync)"}</dd>
+      ${p.operation ? html`<dt>Last sync</dt><dd>${st(p.operation.phase === "Succeeded" ? "success" : p.operation.phase === "Running" ? "in_progress" : "failure", p.operation.phase)} <span class="muted">${since(p.operation.finished)} ago · ${p.operation.message}</span></dd>` : ""}
+      <dt>Images</dt><dd>${p.images.map((i) => html`<div class="mono">${i}</div>`)}</dd></dl>
+      <h3 style="margin:1.25rem 0 .5rem">Deploy history</h3>
+      <ol class="timeline">${p.history.map((h) => html`<li><span class="muted">${since(h.deployed)} ago</span><span class="mono">${short(h.revision)}${h.revision === p.revision ? html` <span class="muted">(current)</span>` : ""}</span></li>`)}</ol></div>
+    <div><h2 style="margin-bottom:.75rem">GitHub Actions${p.ci_repo ? html` · <a class="mono" href="https://github.com/${p.ci_repo}/actions" target="_blank" rel="noopener">${p.ci_repo}</a>` : ""}</h2>
+      ${latestMain && latestMain.conclusion === "failure" && p.runs.find((r) => r.deployed) === latestMain ? html`<div class="banner err">The deployed build comes from a <strong>failed</strong> CI run. Check whether its image was ever pushed.</div>` : ""}
+      ${p.runs.length ? html`<div class="table-wrap"><table><thead><tr><th>Run</th><th>Result</th><th class="opt">Branch</th><th class="num">Took</th><th class="num">When</th></tr></thead><tbody>
+      ${p.runs.map((r) => html`<tr><td><a href="${r.url}" target="_blank" rel="noopener">${r.workflow}</a> <span class="mono sub">${short(r.sha)}</span>
+        ${r.deployed ? html`<strong class="sub" style="color:var(--accent)">deployed</strong>` : ""}<div class="sub">${r.title} · ${r.actor}</div></td>
+        <td>${st(r.conclusion || r.status, r.conclusion || r.status.replace("_", " "))}</td><td class="opt mono sub">${r.branch}</td>
+        <td class="num">${dur(r.duration)}</td><td class="num">${since(r.started)} ago</td></tr>`)}</tbody></table></div>` : ""}</div></div>`;
+}
+
+views.cost = async () => {
+  const d = await api(scoped("/api/cost"));
+  const rows = d.workloads.filter(inNs);
+  const savings = rows.reduce((a, r) => a + (r.recommendation?.save_monthly || 0), 0);
+  const max = Math.max(...d.by_cluster.map((c) => c.monthly), 1);
+  draw(view, html`<div class="head"><div><h1>Cost</h1><p class="muted">Estimated from requests and live usage at $${d.prices.cpu_core_hourly}/core-hour and $${d.prices.mem_gb_hourly}/GB-hour.</p></div>
+      ${filterBox("cost", "Filter workloads")}</div>
+    ${errBanner(d.errors)}
+    <dl class="figures">
+      <div><dt>Est. monthly</dt><dd>${money(d.total_monthly)}</dd></div>
+      <div><dt>Idle (requested, unused)</dt><dd>${money(d.idle_monthly)}<small> ${pct(d.idle_monthly / d.total_monthly)}</small></dd></div>
+      <div><dt>Rightsizing could save</dt><dd>${money(savings)}<small> /month</small></dd></div>
+      <div><dt>Workloads to rightsize</dt><dd>${rows.filter((r) => r.recommendation).length}</dd></div>
+    </dl>
+    <div class="cols">
+      <section><h2>By cluster</h2><div class="hbar">${d.by_cluster.map((c) => html`<span class="mono">${c.cluster}</span>
+        <span class="track" title="${c.cluster}: ${money(c.monthly)} a month, ${money(c.idle_monthly)} idle"><i style="width:${(c.monthly / max) * 100}%"></i></span><span class="v">${money(c.monthly)}</span>`)}</div></section>
+      <section><h2>Top namespaces</h2><div class="hbar">${d.by_namespace.filter(inNs).slice(0, 8).map((n) => html`<span class="mono">${n.namespace}<span class="sub"> ${n.cluster}</span></span>
+        <span class="track" title="${money(n.monthly)} a month"><i style="width:${(n.monthly / max) * 100}%"></i></span><span class="v">${money(n.monthly)}</span>`)}</div></section>
+    </div>
+    <section><h2>Workloads</h2><div id="cost-t"></div></section>`);
+  const t = makeTable($("#cost-t"), [
+    { id: "name", label: "Workload", sort: (r) => r.name, cell: (r) => html`<span class="name">${r.name}</span><div class="sub">${r.namespace} · ${r.cluster}</div>` },
+    { id: "monthly", label: "Est. / month", cls: "num", sort: (r) => r.monthly, cell: (r) => money(r.monthly) },
+    { id: "cpu", label: "CPU in use", cls: "num", opt: true, sort: (r) => r.cpu_efficiency ?? 9, cell: (r) => pct(r.cpu_efficiency) },
+    { id: "mem", label: "Memory in use", cls: "num", opt: true, sort: (r) => r.mem_efficiency ?? 9, cell: (r) => pct(r.mem_efficiency) },
+    { id: "idle", label: "Idle / month", cls: "num", sort: (r) => r.idle_monthly ?? 0, cell: (r) => money(r.idle_monthly) },
+    { id: "rec", label: "Recommendation", cls: "wrap", sort: (r) => r.recommendation?.save_monthly ?? 0, cell: (r) => r.recommendation
+      ? html`${r.recommendation.kind === "rightsize" ? html`<strong>Save ${money(r.recommendation.save_monthly)}</strong>: ` : ""}<span class="muted">${r.recommendation.text}</span>` : html`<span class="muted">–</span>` },
+  ], { filterKey: "cost", match: (r) => `${r.name} ${r.namespace} ${r.cluster}`, initialSort: { id: "monthly", dir: "desc" } });
+  view.addEventListener("refilter", t.render);
+  t.set(rows.map((r) => ({ ...r, href: wlHref(r, "cost") })));
+  return { cleanup: () => view.removeEventListener("refilter", t.render) };
+};
+
+views.security = async () => {
+  const d = await api(scoped("/api/vulns"));
+  const rows = d.workloads.filter(inNs);
+  draw(view, html`<div class="head"><div><h1>Security</h1><p class="muted">Image vulnerabilities from Trivy Operator, worst first.</p></div>${filterBox("sec", "Filter by workload, image or CVE")}</div>
+    ${errBanner(d.errors)}
+    ${rows.length ? "" : html`<div class="banner">No VulnerabilityReports found. Install <a href="https://aquasecurity.github.io/trivy-operator/" target="_blank" rel="noopener">Trivy Operator</a> and it will scan running workloads.</div>`}
+    <dl class="figures">${["CRITICAL", "HIGH", "MEDIUM", "LOW"].map((s) => html`<div><dt><span class="badge ${s}">${s.toLowerCase()}</span></dt><dd>${d.totals[s]}</dd></div>`)}
+      <div><dt>Fixable</dt><dd>${rows.reduce((a, r) => a + r.fixable, 0)}</dd></div></dl>
+    <section><h2>Workloads by risk</h2><div id="sec-w"></div></section>
+    <section><h2>Most widespread CVEs</h2><div id="sec-c"></div></section>`);
+  const tw = makeTable($("#sec-w"), [
+    { id: "name", label: "Workload", sort: (r) => r.name, cell: (r) => html`<span class="name">${r.name}</span><div class="sub">${r.namespace} · ${r.cluster}</div>` },
+    { id: "risk", label: "Findings", sort: (r) => r.risk, cell: (r) => sev(r.counts) },
+    { id: "fixable", label: "Fixable", cls: "num", sort: (r) => r.fixable, cell: (r) => r.fixable },
+    { id: "fix", label: "Biggest fix", cls: "wrap", cell: (r) => r.top_fix ? html`${r.top_fix.title}` : html`<span class="muted">–</span>` },
+  ], { filterKey: "sec", match: (r) => `${r.name} ${r.namespace} ${r.cluster} ${r.images.join(" ")}`, initialSort: { id: "risk", dir: "desc" } });
+  const tc = makeTable($("#sec-c"), [
+    { id: "id", label: "CVE", sort: (v) => v.vulnerabilityID, cell: (v) => html`<a class="mono" href="${v.primaryLink}" target="_blank" rel="noopener">${v.vulnerabilityID}</a>` },
+    { id: "sev", label: "Severity", sort: (v) => v.score ?? 0, cell: (v) => html`<span class="badge ${v.severity}">${v.severity}</span>` },
+    { id: "pkg", label: "Package", sort: (v) => v.resource, cell: (v) => html`<span class="mono">${v.resource}</span><div class="sub">fixed in ${v.fixedVersion || "no release yet"}</div>` },
+    { id: "n", label: "Workloads", cls: "num", sort: (v) => v.workloads.length, cell: (v) => html`<span title="${v.workloads.join("\n")}">${v.workloads.length}</span>` },
+    { id: "title", label: "Title", cls: "wrap", opt: true, cell: (v) => v.title },
+  ], { filterKey: "sec", match: (v) => `${v.vulnerabilityID} ${v.resource} ${v.title} ${v.workloads.join(" ")}`, initialSort: { id: "n", dir: "desc" } });
+  const refilter = () => { tw.render(); tc.render(); };
+  view.addEventListener("refilter", refilter);
+  tw.set(rows.map((r) => ({ ...r, href: wlHref(r, "security") })));
+  tc.set(d.cves.filter((v) => !state.ns || v.workloads.some((w) => w.split("/")[1] === state.ns)));
+  return { cleanup: () => view.removeEventListener("refilter", refilter) };
+};
+
+views.pipelines = async () => {
+  const d = await api(scoped("/api/pipelines"));
+  const rows = d.apps.filter((a) => !state.ns || a.destination === state.ns);
+  draw(view, html`<div class="head"><div><h1>Pipelines</h1><p class="muted">Argo CD applications and the GitHub Actions runs that built them.</p></div>${filterBox("pipe", "Filter apps")}</div>
+    ${errBanner(d.errors)}
+    ${d.github_token ? "" : html`<div class="banner">Set <code>GITHUB_TOKEN</code> to see CI runs for private repos and avoid GitHub's 60 requests/hour anonymous limit.</div>`}
+    ${rows.length ? "" : html`<div class="banner">No Argo CD Applications found in ${state.cluster || "any cluster"}.</div>`}
+    <div id="pipe"></div>`);
+  const latest = (a) => a.runs.find((r) => r.event === "push") || a.runs[0];
+  const t = makeTable($("#pipe"), [
+    { id: "name", label: "Application", sort: (a) => a.name, cell: (a) => html`<span class="name">${a.name}</span><div class="sub">${a.project} · ${a.cluster}</div>` },
+    { id: "sync", label: "Sync", sort: (a) => a.sync, cell: (a) => st(a.sync) },
+    { id: "health", label: "Health", sort: (a) => a.health, cell: (a) => st(a.health) },
+    { id: "rev", label: "Deployed", opt: true, sort: (a) => a.history[0]?.deployed || "", cell: (a) => html`<span class="mono">${short(a.revision)}</span><div class="sub">${since(a.history[0]?.deployed)} ago</div>` },
+    { id: "ci", label: "Latest CI on main", sort: (a) => latest(a)?.conclusion || "", cell: (a) => { const r = latest(a); return r ? html`${st(r.conclusion || r.status, r.conclusion || r.status.replace("_", " "))}<div class="sub">${r.workflow} · ${since(r.started)} ago</div>` : html`<span class="muted">${a.ci_error ? "unavailable" : "–"}</span>`; } },
+    { id: "deploys", label: "Deploys / 7d", cls: "num", opt: true, sort: (a) => a.dora.deploys_7d, cell: (a) => a.dora.deploys_7d },
+    { id: "rate", label: "CI success", cls: "num", opt: true, sort: (a) => a.dora.ci_success_rate ?? -1, cell: (a) => pct(a.dora.ci_success_rate) },
+  ], { filterKey: "pipe", match: (a) => `${a.name} ${a.project} ${a.cluster} ${a.repo}`, initialSort: { id: "health", dir: "asc" } });
+  view.addEventListener("refilter", t.render);
+  t.set(rows.map((a) => ({ ...a, href: `#/pipelines/${enc(a.cluster)}/${enc(a.name)}` })));
+  return { refresh: views.pipelines, cleanup: () => view.removeEventListener("refilter", t.render) };
+};
+
+views.pipeline = async ([cluster, name]) => {
+  const d = await api(`/api/pipelines?cluster=${enc(cluster)}`);
+  const p = d.apps.find((a) => a.name === name);
+  if (!p) throw new Error(`No Argo CD application ${name} in ${cluster}`);
+  draw(view, html`<div class="crumbs"><a href="#/pipelines">pipelines</a> / ${cluster}</div>
+    <div class="head"><div><h1 class="name">${name}</h1></div></div>${pipelinePanel(p)}`);
+  return {};
+};
+
+views.status = async () => {
+  const s = await api("/api/status").catch((e) => ({ configured: true, error: e.message }));
+  if (!s.configured) {
+    draw(view, html`<h1>Status</h1><div class="banner" style="margin-top:1rem">The status page reads the k8s-health agents' <code>k8s.health.up</code> metric from Splunk Observability Cloud.
+      Set <code>SPLUNK_REALM</code> and <code>SPLUNK_API_TOKEN</code> (an API token with read scope) to turn it on.</div>`);
+    return {};
+  }
+  if (s.error) throw new Error(s.error);
+  const clusters = Object.entries(s.clusters).filter(([c]) => !state.cluster || c === state.cluster).sort();
+  const day = (ms) => new Date(ms).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+  const bar = (u) => u == null ? "" : u >= 0.999 ? "up" : u >= 0.99 ? "partial" : "down";
+  draw(view, html`
+    <div class="overall ${s.overall}"><div><h1>${s.headline}</h1><p class="muted">From k8s-health checks every ${s.interval}s · updated ${new Date(s.generated_ms).toLocaleTimeString()}</p></div></div>
+    <div class="cols">${clusters.map(([cluster, services]) => html`<section><h2 class="mono">${cluster}</h2>
+      ${Object.entries(services).sort().map(([name, svc]) => html`<article class="svc">
+        <div class="svc-head"><h3>${st(svc.state, name)}</h3><span class="muted">${uptime(svc.uptime)} over ${svc.history.length} days
+          ${(svc.runbooks || []).length ? html` · <a href="#/runbooks/${svc.runbooks[0]}">runbook</a>` : ""}</span></div>
+        <div class="days" role="img" aria-label="${name} daily uptime: ${uptime(svc.uptime)}">${svc.history.map((u, i) => html`<span class="${bar(u)}" title="${day(s.days[i])}: ${uptime(u)}"></span>`)}</div>
+        ${svc.state !== "up" ? html`<ul class="issues">${svc.checks.filter((c) => c.state !== "up").map((c) => html`<li><code>${c.check}</code> ${c.state} · last seen ${c.last_ms ? dur(Math.round((Date.now() - c.last_ms) / 1000)) + " ago" : "never"}</li>`)}</ul>` : ""}
+      </article>`)}</section>`)}</div>
+    <section><h2>Recent incidents</h2>${s.incidents.length ? html`<ol class="timeline">${s.incidents.map((i) => html`<li>
+      <span class="muted">${day(i.started_ms)}</span><span>${st(i.active ? "down" : "up", "")} <a href="${i.url}" target="_blank" rel="noopener">${i.rule || i.detector}</a>
+      <span class="sub"> ${i.detector} · ${i.severity} · ${i.active ? `ongoing for ${dur(Math.round((Date.now() - i.started_ms) / 1000))}` : `resolved ${dur(Math.round((Date.now() - i.updated_ms) / 1000))} ago`}</span></span></li>`)}</ol>`
+      : html`<p class="muted">No incidents recently.</p>`}</section>`);
+  return { refresh: views.status };
+};
+
+const runbookList = (rbs) => html`<ul class="rb-list">${rbs.map((r) => html`<li><a href="#/runbooks/${r.slug}"><strong>${r.title}</strong></a>
+  <span class="tags">${[...r.services, ...r.tags].slice(0, 6).map((t) => html`<span class="tag">${t}</span>`)}</span>${r.snippet ? html`<p>${r.snippet}</p>` : ""}</li>`)}</ul>`;
+
+views.runbooks = async (_, q) => {
+  const query = q.get("q") || "";
+  draw(view, html`<div class="head"><div><h1>Runbooks</h1><p class="muted">Search by service, symptom or error message.</p></div>
+    <input class="filter" id="rb-q" type="search" placeholder="e.g. dns timeout, OOMKilled, argocd" value="${query}" aria-label="Search runbooks"></div><div id="rb"></div>`);
+  const run = async (text) => draw($("#rb"), runbookList(await api(`/api/runbooks?q=${enc(text)}`)) );
+  let t;
+  $("#rb-q").addEventListener("input", (e) => { clearTimeout(t); t = setTimeout(() => { history.replaceState(null, "", `#/runbooks${e.target.value ? `?q=${enc(e.target.value)}` : ""}`); run(e.target.value); }, 150); });
+  await run(query);
+  if (query) $("#rb-q").focus();
+  return {};
+};
+
+views.runbook = async ([slug]) => {
+  const rb = await api(`/api/runbooks/${enc(slug)}`);
+  draw(view, html`<div class="crumbs"><a href="#/runbooks">runbooks</a> / ${slug}</div><article class="doc">${raw(rb.html)}</article>`);
+  return {};
+};
+
+views.logs = async ([cluster, ns, pod], q) => {
+  if (!cache.workloads) await loadWorkloads().catch(() => {});
+  const wl = (cache.workloads || []).find((w) => w.cluster === cluster && w.namespace === ns && w.pods_brief.some((p) => p.name === pod));
+  const containers = wl?.pods_brief.find((p) => p.name === pod)?.containers || [];
+  const opts = { container: q.get("container") || containers[0] || "", tail: q.get("tail") || "500", previous: q.get("previous") === "1",
+    follow: q.get("follow") !== "0", wrap: store.get("logwrap", innerWidth < 760 ? "1" : "0") === "1" };
+  draw(view, html`<div class="crumbs"><a href="#/workloads?ctx=${enc(cluster)}">${cluster}</a> / ${ns}${wl ? html` / <a href="${wlHref(wl)}">${wl.name}</a>` : ""}</div>
+    <div class="head"><div><h1 class="name">${pod}</h1></div><span class="logstat" id="logstat" aria-live="polite">Connecting…</span></div>
+    <div class="logbar">
+      ${containers.length > 1 ? html`<select class="filter" id="lg-c" aria-label="Container">${containers.map((c) => html`<option ${c === opts.container ? "selected" : ""}>${c}</option>`)}</select>` : ""}
+      <input class="filter" id="lg-f" type="search" placeholder="Filter (regex)" aria-label="Filter log lines">
+      <select class="filter" id="lg-t" aria-label="Lines of history">${["100", "500", "2000"].map((n) => html`<option value="${n}" ${n === opts.tail ? "selected" : ""}>last ${n}</option>`)}</select>
+      <label><input type="checkbox" id="lg-follow" ${opts.follow ? "checked" : ""}> Follow</label>
+      <label><input type="checkbox" id="lg-prev" ${opts.previous ? "checked" : ""}> Previous container</label>
+      <label><input type="checkbox" id="lg-wrap" ${opts.wrap ? "checked" : ""}> Wrap</label>
+      <label><input type="checkbox" id="lg-err"> Errors only</label>
+      <button class="btn" id="lg-dl" type="button">Download</button>
+    </div>
+    <div class="logs ${opts.wrap ? "wrap" : ""}" id="logs" tabindex="0" aria-label="Log output"></div>`);
+  const box = $("#logs"), lines = [], MAX = 20000;
+  let filter = null, errorsOnly = false, pending = [], frame = null;
+  const isErr = /\b(ERROR|FATAL|CRITICAL|PANIC|Exception|Error:|panic:|level=error|"level":"error")|^\s+at /;
+  const isWarn = /\b(WARN|WARNING|level=warn|"level":"warn")/;
+  const shown = (l) => (!filter || filter.test(l)) && (!errorsOnly || isErr.test(l));
+  const lineEl = (l) => {
+    const d = document.createElement("div");
+    const m = l.match(/^(\d{4}-\d\d-\d\dT[\d:.]+Z?)\s(.*)$/);
+    const body = m ? m[2] : l;
+    if (isErr.test(l)) d.className = "e"; else if (isWarn.test(l)) d.className = "w";
+    let inner = esc(body);
+    if (filter) inner = inner.replace(new RegExp(filter.source, filter.flags.includes("g") ? filter.flags : filter.flags + "g"), (x) => `<mark>${x}</mark>`);
+    d.innerHTML = (m ? `<span class="ts">${esc(m[1].replace("T", " ").replace(/\.\d+Z?$/, ""))}</span>` : "") + inner;
+    return d;
+  };
+  const atBottom = () => box.scrollHeight - box.scrollTop - box.clientHeight < 40;
+  const flush = () => {
+    frame = null;
+    const stick = atBottom();
+    const frag = document.createDocumentFragment();
+    pending.filter(shown).forEach((l) => frag.appendChild(lineEl(l)));
+    pending = [];
+    box.appendChild(frag);
+    while (box.childElementCount > MAX) box.firstChild.remove();
+    if (stick) box.scrollTop = box.scrollHeight;
+    $("#logstat").textContent = `${es ? "Streaming" : "Ended"} · ${lines.length.toLocaleString()} lines${filter || errorsOnly ? ` · ${box.childElementCount.toLocaleString()} shown` : ""}`;
+  };
+  const rerender = () => { box.textContent = ""; pending = [...lines]; flush(); box.scrollTop = box.scrollHeight; };
+  const sys = (text) => { const d = document.createElement("div"); d.className = "sys"; d.textContent = text; box.appendChild(d); };
+  let es = new EventSource(`/api/logs/${enc(cluster)}/${enc(ns)}/${enc(pod)}?container=${enc(opts.container)}&tail=${opts.tail}&follow=${opts.follow && !opts.previous ? 1 : 0}&previous=${opts.previous ? 1 : 0}`);
+  es.onmessage = (e) => {
+    const l = JSON.parse(e.data);
+    lines.push(l);
+    if (lines.length > MAX) lines.shift();
+    pending.push(l);
+    frame ??= requestAnimationFrame(flush);
+  };
+  const stop = () => { es?.close(); es = null; };
+  es.addEventListener("end", () => { stop(); flush(); sys(lines.length ? "— end of log —" : "No log output."); });
+  es.addEventListener("error", (e) => {
+    if (e.data) sys(`Error: ${JSON.parse(e.data)}`);
+    else if (es && es.readyState === EventSource.CLOSED) sys("Disconnected.");
+    stop(); flush();
+  });
+  const reopen = (patch) => {
+    const p = { container: opts.container, tail: opts.tail, previous: opts.previous ? "1" : "", follow: opts.follow ? "" : "0", ...patch };
+    const qs = Object.entries(p).filter(([, v]) => v).map(([k, v]) => `${k}=${enc(v)}`).join("&");
+    location.hash = `#/logs/${enc(cluster)}/${enc(ns)}/${enc(pod)}${qs ? `?${qs}` : ""}`;
+  };
+  $("#lg-c")?.addEventListener("change", (e) => reopen({ container: e.target.value }));
+  $("#lg-t").addEventListener("change", (e) => reopen({ tail: e.target.value }));
+  $("#lg-follow").addEventListener("change", (e) => reopen({ follow: e.target.checked ? "" : "0" }));
+  $("#lg-prev").addEventListener("change", (e) => reopen({ previous: e.target.checked ? "1" : "" }));
+  $("#lg-wrap").addEventListener("change", (e) => { box.classList.toggle("wrap", e.target.checked); store.set("logwrap", e.target.checked ? "1" : "0"); });
+  $("#lg-err").addEventListener("change", (e) => { errorsOnly = e.target.checked; rerender(); });
+  let ft;
+  $("#lg-f").addEventListener("input", (e) => {
+    clearTimeout(ft);
+    ft = setTimeout(() => {
+      try { filter = e.target.value ? new RegExp(e.target.value, "i") : null; e.target.setCustomValidity(""); }
+      catch { filter = new RegExp(e.target.value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i"); }
+      rerender();
+    }, 120);
+  });
+  $("#lg-dl").addEventListener("click", () => {
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob([lines.join("\n") + "\n"], { type: "text/plain" }));
+    a.download = `${pod}${opts.container ? `-${opts.container}` : ""}.log`;
+    a.click();
+    URL.revokeObjectURL(a.href);
+  });
+  return { cleanup: stop, filterEl: "#lg-f" };
+};
+
+// ---------- router ----------
+const routes = [
+  [/^\/?$/, "overview", "overview"], [/^\/workloads$/, "workloads", "workloads"],
+  [/^\/w\/([^/]+)\/([^/]+)\/([^/]+)\/([^/]+)$/, "workload", "workloads"],
+  [/^\/logs\/([^/]+)\/([^/]+)\/([^/]+)$/, "logs", "workloads"],
+  [/^\/cost$/, "cost", "cost"], [/^\/security$/, "security", "security"],
+  [/^\/pipelines$/, "pipelines", "pipelines"], [/^\/pipelines\/([^/]+)\/([^/]+)$/, "pipeline", "pipelines"],
+  [/^\/status$/, "status", "status"], [/^\/runbooks$/, "runbooks", "runbooks"], [/^\/runbooks\/([^/]+)$/, "runbook", "runbooks"],
+];
+let current = {}, timer = null, seq = 0;
+
+async function render() {
+  current.cleanup?.();
+  clearInterval(timer);
+  current = {};
+  const [path, qs] = location.hash.slice(1).split("?");
+  const q = new URLSearchParams(qs || "");
+  const hit = routes.map(([re, name, nav]) => [path.match(re), name, nav]).find(([m]) => m);
+  const [m, name, nav] = hit || [null, "overview", "overview"];
+  $$(".rail a").forEach((a) => a.dataset.nav === nav ? a.setAttribute("aria-current", "page") : a.removeAttribute("aria-current"));
+  const my = ++seq;
+  if (!view.firstElementChild || view.dataset.route !== name) draw(view, html`<p class="loading">Loading…</p>`);
+  view.dataset.route = name;
+  state.sel = null;
+  try {
+    const r = await views[name]((m || []).slice(1).map(decodeURIComponent), q);
+    if (my !== seq) { r?.cleanup?.(); return; }
+    current = r || {};
+    if (current.refresh) timer = setInterval(() => !document.hidden && current.refresh().catch(() => {}), 20000);
+  } catch (e) {
+    if (my === seq) draw(view, html`<div class="banner err" style="margin-top:1rem"><strong>Couldn't load this view.</strong> <span class="mono">${e.message}</span></div>`);
+  }
+  document.title = `${name[0].toUpperCase()}${name.slice(1)} · SRE Dashboard`;
+}
+window.addEventListener("hashchange", render);
+
+// ---------- command line ----------
+const input = $("#cmd-input"), suggest = $("#suggest");
+const COMMANDS = [
+  { name: "workloads", alias: ["wl", "w", "deploy", "pods"], hint: "Workloads, filtered by the rest", run: (a) => go(`#/workloads${a ? `?filter=${enc(a)}` : ""}`) },
+  { name: "problems", alias: ["pr", "bad"], hint: "Degraded and down workloads", run: () => go("#/workloads?problems=1") },
+  { name: "logs", alias: ["log", "l"], hint: "Open logs for a pod or workload", run: (a) => openLogs(a) },
+  { name: "cost", alias: ["$", "spend"], hint: "Cost and rightsizing", run: () => go("#/cost") },
+  { name: "security", alias: ["sec", "vulns", "cve"], hint: "Vulnerabilities", run: () => go("#/security") },
+  { name: "pipelines", alias: ["pipe", "argo", "ci", "deploys"], hint: "Argo CD and GitHub Actions", run: () => go("#/pipelines") },
+  { name: "status", alias: ["st", "health"], hint: "Service status and incidents", run: () => go("#/status") },
+  { name: "runbook", alias: ["rb", "runbooks", "help-me"], hint: "Search runbooks", run: (a) => go(`#/runbooks${a ? `?q=${enc(a)}` : ""}`) },
+  { name: "ctx", alias: ["context", "cluster"], hint: "Switch cluster (or all)", run: (a) => { setContext(!a || a === "all" ? "" : a); render(); } },
+  { name: "ns", alias: ["namespace"], hint: "Switch namespace (or all)", run: (a) => { setContext(undefined, !a || a === "all" ? "" : a); render(); } },
+  { name: "overview", alias: ["home", "0"], hint: "Overview", run: () => go("#/") },
+];
+const go = (h) => { if (location.hash === h) render(); else location.hash = h; };
+const findCmd = (w) => COMMANDS.find((c) => c.name === w || c.alias.includes(w));
+
+async function openLogs(text) {
+  if (!cache.workloads) await loadWorkloads();
+  const t = (text || "").toLowerCase();
+  const pods = cache.workloads.flatMap((w) => w.pods_brief.map((p) => ({ ...p, w })));
+  const pod = pods.find((p) => p.name.toLowerCase() === t)
+    || pods.filter((p) => p.name.toLowerCase().includes(t) || p.w.name.toLowerCase().includes(t))
+      .filter((p) => !state.cluster || p.w.cluster === state.cluster).sort((a, b) => (a.status === "Running") - (b.status === "Running"))[0];
+  if (pod) go(logHref(pod.w.cluster, pod.w.namespace, pod.name));
+  else go(`#/workloads?filter=${enc(text)}`);
+}
+
+function suggestions(text) {
+  const [word = "", ...rest] = text.trim().split(/\s+/);
+  const arg = rest.join(" ").toLowerCase();
+  const cmd = findCmd(word.toLowerCase());
+  const ws = (cache.workloads || []).filter((w) => !state.cluster || w.cluster === state.cluster);
+  if (cmd?.name === "ctx" && text.includes(" ")) {
+    return ["all", ...(cache.clusters || []).map((c) => c.name)].filter((c) => c.includes(arg)).map((c) => ({ label: `ctx ${c}`, hint: c === "all" ? "every cluster" : "cluster", run: () => cmd.run(c) }));
+  }
+  if (cmd?.name === "ns" && text.includes(" ")) {
+    return ["all", ...new Set(ws.map((w) => w.namespace))].filter((n) => n.includes(arg)).map((n) => ({ label: `ns ${n}`, hint: "namespace", run: () => cmd.run(n) }));
+  }
+  if (cmd?.name === "logs" && text.includes(" ")) {
+    return ws.flatMap((w) => w.pods_brief.map((p) => ({ p, w }))).filter(({ p }) => p.name.includes(arg)).slice(0, 10)
+      .map(({ p, w }) => ({ label: `logs ${p.name}`, hint: `${w.cluster} · ${p.status}`, run: () => go(logHref(w.cluster, w.namespace, p.name)) }));
+  }
+  if (cmd && text.includes(" ")) return [{ label: text.trim(), hint: cmd.hint, run: () => cmd.run(rest.join(" ")) }];
+  const t = text.trim().toLowerCase();
+  const cmds = COMMANDS.filter((c) => !t || c.name.startsWith(t) || c.alias.some((a) => a.startsWith(t)))
+    .map((c) => ({ label: c.name, hint: c.hint, run: () => c.run("") }));
+  const found = t.length > 1 ? ws.filter((w) => w.name.includes(t)).slice(0, 6).map((w) => ({ label: w.name, hint: `${w.kind} · ${w.cluster}/${w.namespace}`, run: () => go(wlHref(w)) })) : [];
+  const rb = t.length > 2 ? [{ label: `runbook ${t}`, hint: "Search runbooks", run: () => go(`#/runbooks?q=${enc(t)}`) }] : [];
+  return [...cmds, ...found, ...rb].slice(0, 10);
+}
+
+let sugg = [], sIdx = 0;
+function showSuggest() {
+  sugg = suggestions(input.value);
+  sIdx = 0;
+  suggest.hidden = !sugg.length || document.activeElement !== input;
+  draw(suggest, html`${sugg.map((s, i) => html`<li role="option" data-i="${i}" aria-selected="${i === sIdx}"><span>${s.label}</span><span class="hint">${s.hint}</span></li>`)}`);
+}
+const markSuggest = () => $$("li", suggest).forEach((li, i) => li.setAttribute("aria-selected", i === sIdx));
+input.addEventListener("input", showSuggest);
+input.addEventListener("focus", () => { if (!cache.workloads) loadWorkloads().then(showSuggest).catch(() => {}); showSuggest(); });
+input.addEventListener("blur", () => setTimeout(() => { suggest.hidden = true; }, 150));
+input.addEventListener("keydown", (e) => {
+  if (e.key === "ArrowDown" || (e.key === "Tab" && !e.shiftKey && sugg.length)) { e.preventDefault(); sIdx = (sIdx + 1) % sugg.length; markSuggest(); }
+  else if (e.key === "ArrowUp") { e.preventDefault(); sIdx = (sIdx - 1 + sugg.length) % sugg.length; markSuggest(); }
+  else if (e.key === "Escape") { input.value = ""; input.blur(); }
+});
+suggest.addEventListener("mousedown", (e) => {
+  const li = e.target.closest("li");
+  if (li) { e.preventDefault(); runSuggestion(sugg[+li.dataset.i]); }
+});
+function runSuggestion(s) { input.value = ""; input.blur(); suggest.hidden = true; s?.run(); }
+$("#cmd").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const text = input.value.trim();
+  if (!text) return;
+  const [word, ...rest] = text.split(/\s+/);
+  const cmd = findCmd(word.toLowerCase());
+  if (sugg[sIdx] && (!cmd || !rest.length || sugg[sIdx].label.startsWith(word))) return runSuggestion(sugg[sIdx]);
+  runSuggestion({ run: () => cmd ? cmd.run(rest.join(" ")) : go(`#/workloads?filter=${enc(text)}`) });
+});
+
+// ---------- global keys ----------
+document.addEventListener("keydown", (e) => {
+  const typing = e.target.matches("input, select, textarea");
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
+  if (typing) {
+    if (e.key === "Escape" && e.target !== input) e.target.blur();
+    return;
+  }
+  const rows = $$("tr[data-href]", view);
+  const move = (d) => {
+    if (!rows.length) return;
+    let i = rows.findIndex((r) => r.classList.contains("sel"));
+    i = Math.max(0, Math.min(rows.length - 1, i + d));
+    rows.forEach((r) => r.classList.remove("sel"));
+    rows[i].classList.add("sel");
+    rows[i].scrollIntoView({ block: "nearest" });
+    state.sel = rows[i].dataset.href;
+  };
+  const sel = rows.find((r) => r.classList.contains("sel"));
+  const nav = { 0: "#/", 1: "#/workloads", 2: "#/cost", 3: "#/security", 4: "#/pipelines", 5: "#/status", 6: "#/runbooks" };
+  if (e.key === ":") { e.preventDefault(); input.focus(); }
+  else if (e.key === "/") { const f = $(current.filterEl || ".filter", view); if (f) { e.preventDefault(); f.focus(); f.select(); } }
+  else if (e.key === "?") $("#help").showModal();
+  else if (nav[e.key]) location.hash = nav[e.key];
+  else if (e.key === "j" || e.key === "ArrowDown" && rows.length) { e.preventDefault(); move(1); }
+  else if (e.key === "k" || e.key === "ArrowUp" && rows.length) { e.preventDefault(); move(-1); }
+  else if (e.key === "Enter" && sel) location.hash = sel.dataset.href;
+  else if (e.key === "l" && sel?.dataset.logs) location.hash = sel.dataset.logs;
+  else if (e.key === "Escape" && location.hash.split("/").length > 2) history.back();
+});
+
+// ---------- theme ----------
+const applyTheme = (t) => { if (t) document.documentElement.dataset.theme = t; else delete document.documentElement.dataset.theme; };
+applyTheme(store.get("theme", ""));
+$("#theme").addEventListener("click", () => {
+  const dark = document.documentElement.dataset.theme ? document.documentElement.dataset.theme === "dark" : !matchMedia("(prefers-color-scheme: light)").matches;
+  const t = dark ? "light" : "dark";
+  store.set("theme", t);
+  applyTheme(t);
+});
+$("#help-btn").addEventListener("click", () => $("#help").showModal());
+
+setContext();
+render();
