@@ -22,7 +22,8 @@ def test_owner_strips_pod_template_hash():
                         "ownerReferences": [{"kind": "ReplicaSet", "name": "my-app-v2-7d9f8b6c5"}]}}
     assert workloads.owner(pod) == ("Deployment", "my-app-v2")
     assert workloads.owner({"metadata": {"ownerReferences": [{"kind": "StatefulSet", "name": "pg"}]}}) == ("StatefulSet", "pg")
-    assert workloads.owner({"metadata": {"ownerReferences": [{"kind": "Job", "name": "x"}]}}) is None
+    assert workloads.owner({"metadata": {"ownerReferences": [{"kind": "Job", "name": "x"}]}}) == ("Job", "x")
+    assert workloads.owner({"metadata": {"ownerReferences": [{"kind": "Node", "name": "n"}]}}) is None  # static pod
 
 
 def test_workloads_join_pods_metrics_and_health():

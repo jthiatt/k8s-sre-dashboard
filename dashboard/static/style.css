@@ -191,7 +191,7 @@ tr.sel td:first-child { box-shadow: inset 2px 0 0 var(--accent); }
 .st.degraded::before, .st.stale::before, .st.Progressing::before, .st.OutOfSync::before, .st.in_progress::before, .st.queued::before { background: var(--warn); border-radius: 2px; }
 .st.down::before, .st.Degraded::before, .st.Missing::before, .st.failure::before, .st.cancelled::before { background: var(--down); clip-path: polygon(50% 0, 100% 100%, 0 100%); border-radius: 0; }
 .st.alert::before { background: var(--alert); }
-.st.scaled-down::before, .st.Suspended::before { background: transparent; border: 1.5px solid var(--muted); }
+.st.scaled-down::before, .st.Suspended::before, .st.suspended::before { background: transparent; border: 1.5px solid var(--muted); }
 .reason-bad { color: var(--down); font-weight: 500; }
 .reason-warn { color: var(--warn); }
 

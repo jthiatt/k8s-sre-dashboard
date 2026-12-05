@@ -122,7 +122,7 @@ def _broken(cluster, name):
 
 @lru_cache(maxsize=None)
 def _world(cluster):
-    w = {k: [] for k in ("deployments", "statefulsets", "daemonsets", "pods", "metrics", "vulns", "apps")}
+    w = {k: [] for k in ("deployments", "statefulsets", "daemonsets", "cronjobs", "jobs", "pods", "metrics", "vulns", "apps")}
     plural = {"Deployment": "deployments", "StatefulSet": "statefulsets", "DaemonSet": "daemonsets"}
     for ns, name, kind, n, cpu, mem, stack in CATALOG:
         if cluster == "staging" and name in ("payments",):
@@ -182,7 +182,46 @@ def _world(cluster):
         w["vulns"].append(_vuln_report(cluster, ns, name, kind, pod_hash, image, stack))
         if ns in APP_NAMESPACES:
             w["apps"].append(_argo_app(cluster, ns, name, image, broken))
+    _batch(cluster, w)
     return w
+
+
+# (namespace, name, schedule, minutes between runs, cpu, memory Mi)
+CRONJOBS = [("shop", "nightly-report", "0 2 * * *", 1440, "500m", 1024), ("data", "db-backup", "*/30 * * * *", 30, "250m", 256)]
+
+
+def _batch(cluster, w):
+    """CronJobs with their recent Jobs and pods, plus a finished one-off Job. nightly-report's last run failed in prod-us-east-1."""
+    def job(ns, name, image, cpu, mem, ago, took, failed, owner=None):
+        cond = {"type": "Failed", "status": "True", "reason": "BackoffLimitExceeded",
+                "message": "Job has reached the specified backoff limit"} if failed else {"type": "Complete", "status": "True"}
+        md = {"name": name, "namespace": ns, "creationTimestamp": _ts(ago), "labels": {"app.kubernetes.io/name": name.rsplit("-", 1)[0]}}
+        if owner:
+            md["ownerReferences"] = [{"kind": "CronJob", "name": owner}]
+        w["jobs"].append({"metadata": md, "spec": {"completions": 1, "backoffLimit": 2, "template": {"spec": {"containers": [
+            {"name": "main", "image": image, "resources": {"requests": {"cpu": cpu, "memory": f"{mem}Mi"}}}]}}},
+            "status": {"startTime": _ts(ago), "completionTime": None if failed else _ts(ago - took),
+                       "succeeded": 0 if failed else 1, "failed": 3 if failed else 0, "conditions": [cond]}})
+        state = {"terminated": {"reason": "Error" if failed else "Completed", "exitCode": 1 if failed else 0,
+                                "finishedAt": _ts(ago - took)}}
+        w["pods"].append({"metadata": {"name": f"{name}-{_sha(cluster, name)[:5]}", "namespace": ns,
+                                       "ownerReferences": [{"kind": "Job", "name": name}], "creationTimestamp": _ts(ago)},
+                          "spec": {"nodeName": "ip-10-0-12-40.ec2.internal", "containers": [{"name": "main", "image": image}]},
+                          "status": {"phase": "Failed" if failed else "Succeeded",
+                                     "containerStatuses": [{"name": "main", "ready": False, "restartCount": 0, "state": state, "image": image}]}})
+
+    for ns, name, schedule, every, cpu, mem in CRONJOBS:
+        image = f"ghcr.io/acme/{name}:{_sha('commit', name, 0)[:7]}"
+        broken = (cluster, name) == ("prod-us-east-1", "nightly-report")
+        runs = [(i * every * 60 + 600, i == 0 and broken) for i in range(3)]
+        last_ok = next(ago for ago, failed in runs if not failed)
+        w["cronjobs"].append({"metadata": {"name": name, "namespace": ns, "creationTimestamp": _ts(90 * 86400)},
+                              "spec": {"schedule": schedule, "suspend": False, "jobTemplate": {"spec": {"template": {"spec": {"containers": [
+                                  {"name": "main", "image": image, "resources": {"requests": {"cpu": cpu, "memory": f"{mem}Mi"}}}]}}}}},
+                              "status": {"lastScheduleTime": _ts(runs[0][0]), "lastSuccessfulTime": _ts(last_ok)}})
+        for ago, failed in runs:
+            job(ns, f"{name}-{29000000 - ago // 60}", image, cpu, mem, ago, 240 if name == "nightly-report" else 45, failed, owner=name)
+    job("shop", "migrate-orders-v42", f"ghcr.io/acme/checkout:{_sha('commit', 'checkout', 0)[:7]}", "250m", 512, 3 * 86400, 95, False)
 
 
 def _vuln_report(cluster, ns, name, kind, pod_hash, image, stack):
@@ -232,7 +271,7 @@ def get(cluster, path, **query):
     if cluster not in CLUSTERS:
         raise KeyError(cluster)
     w = _world(cluster)
-    if path.startswith("/apis/apps/v1/"):
+    if path.startswith(("/apis/apps/v1/", "/apis/batch/v1/")):
         return {"items": w[path.rsplit("/", 1)[1]]}
     if path == "/api/v1/pods":
         return {"items": w["pods"]}
@@ -255,6 +294,12 @@ def _events(cluster, ns):
         cs = p["status"]["containerStatuses"][0]
         reason = (cs["state"].get("waiting") or {}).get("reason")
         obj = {"kind": "Pod", "name": p["metadata"]["name"]}
+        if "terminated" in cs["state"]:  # batch pods: the Job records why it gave up
+            if cs["state"]["terminated"]["reason"] == "Error":
+                job = p["metadata"]["ownerReferences"][0]["name"]
+                out.append({"type": "Warning", "reason": "BackoffLimitExceeded", "message": "Job has reached the specified backoff limit",
+                            "count": 1, "involvedObject": {"kind": "Job", "name": job}, "lastTimestamp": cs["state"]["terminated"]["finishedAt"], "metadata": {}})
+            continue
         ev = lambda t, rsn, msg, n, ago: out.append({"type": t, "reason": rsn, "message": msg, "count": n,
                                                       "involvedObject": obj, "lastTimestamp": _ts(ago), "metadata": {}})
         if reason == "CrashLoopBackOff":
@@ -350,6 +395,10 @@ OOM = ["{ts} WARN  [main] c.a.checkout.CacheWarmer : warming price cache: 2,400,
        "{ts} INFO  [main] Terminating due to java.lang.OutOfMemoryError (-XX:+ExitOnOutOfMemoryError)"]
 
 
+def r_count(pod):
+    return _rng("rows", pod).randint(1_000, 90_000)
+
+
 def log_lines(cluster, namespace, pod, container=None, tail=500, follow=False):
     stack = next((s for ns, n, *_, s in CATALOG if pod.startswith(n + "-") and ns == namespace), "default")
     svc = pod.split("-")[0]
@@ -358,6 +407,19 @@ def log_lines(cluster, namespace, pod, container=None, tail=500, follow=False):
         yield f'Error from server (BadRequest): container "{svc}" in pod "{pod}" is waiting to start: trying and failing to pull image'
         return
     crash = p and (p["status"]["containerStatuses"][0]["state"].get("waiting") or {}).get("reason") == "CrashLoopBackOff"
+    done = p and p["status"]["containerStatuses"][0]["state"].get("terminated")
+    if done:  # a finished batch pod: a short, complete log
+        end = datetime.fromisoformat(done["finishedAt"].replace("Z", "+00:00"))
+        stamp = lambda s: (end - timedelta(seconds=s)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        yield f"{stamp(240)} INFO starting {svc} job"
+        yield f"{stamp(200)} INFO connecting to postgres.data.svc:5432"
+        if done["reason"] == "Error":
+            yield f"{stamp(31)} ERROR query canceled: statement timeout after 30000ms (daily_orders_rollup)"
+            yield f"{stamp(30)} ERROR {svc} failed: exit status 1"
+        else:
+            yield f"{stamp(5)} INFO wrote {r_count(pod)} rows"
+            yield f"{stamp(0)} INFO done"
+        return
     r = _rng("logs", pod)
     templates = LOG_TEMPLATES.get(stack, LOG_TEMPLATES["default"])
     line = lambda t, ts: t.format(ts=ts.strftime("%Y-%m-%dT%H:%M:%S.") + f"{ts.microsecond // 1000:03d}Z", svc=svc,

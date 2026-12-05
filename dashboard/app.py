@@ -80,6 +80,9 @@ def api_workload(cluster, namespace, kind, name):
     argo = next((a for a in pipelines.apps(cluster) if a["name"] == app_name), None) if app_name else None
     c = cost.workload_cost(w)
     states = {p["status"] for p in w["pods"]} | {p["last_termination"] for p in w["pods"] if p["last_termination"]}
+    if w["batch"]:  # a failed Job's reason (BackoffLimitExceeded, DeadlineExceeded) picks the batch runbook
+        runs = w["batch"].get("runs") or [w["batch"]]
+        states |= {r.get("reason") or r.get("state") for r in runs[:1]}
     return jsonify({**w, "cost": c, "recommendation": cost.recommendation(w, c),
                     "vuln_summary": vulns.summary(reports), "vuln_reports": reports,
                     "events": workloads.events(cluster, namespace, name),
