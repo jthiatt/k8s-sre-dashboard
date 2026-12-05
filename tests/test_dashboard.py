@@ -41,6 +41,23 @@ def test_argo_app_tracking_annotation_wins():
     assert workloads.argo_app(md) == "web"
 
 
+def test_helm_instance_label_alone_is_not_argo():
+    md = {"labels": {"app.kubernetes.io/instance": "ingress-nginx"}}  # every Helm release sets this
+    assert workloads.argo_app(md, {"guestbook"}) is None
+    assert workloads.argo_app(md, {"ingress-nginx"}) == "ingress-nginx"
+
+
+def test_pod_without_metrics_sample_is_not_zero_usage():
+    obj = ("Deployment", {"metadata": {"name": "web", "namespace": "a"}, "spec": {"replicas": 1, "template": {"spec": {"containers": [{"name": "c", "image": "i"}]}}},
+                          "status": {"readyReplicas": 1}})
+    pod = {"metadata": {"name": "web-abc12-xyz", "namespace": "a", "labels": {"pod-template-hash": "abc12"},
+                        "ownerReferences": [{"kind": "ReplicaSet", "name": "web-abc12"}]},
+           "spec": {"containers": [{"name": "c"}]}, "status": {"phase": "Running", "containerStatuses": [{"ready": True, "state": {"running": {}}}]}}
+    other = {"metadata": {"name": "other", "namespace": "a"}, "containers": [{"usage": {"cpu": "1m", "memory": "1Mi"}}]}
+    [w] = workloads.build("c", [obj], [pod], [other])
+    assert w["has_metrics"] is False and w["pods"][0]["has_metrics"] is False
+
+
 def test_cost_bills_max_of_request_and_usage():
     w = {"cpu_request": 1.0, "cpu": 0.25, "mem_request": 2**30, "memory": 2 * 2**30, "has_metrics": True, "pods": [{}]}
     c = cost.workload_cost(w)
@@ -121,3 +138,45 @@ def test_logs_stream_sse(client):
     body = client.get(f"/api/logs/prod-us-east-1/shop/{pod['name']}?tail=10").data.decode()
     lines = [json.loads(l[6:]) for l in body.splitlines() if l.startswith("data: ")]
     assert any("OutOfMemoryError" in l for l in lines) and body.rstrip().endswith('data: ""')
+
+
+def test_unreachable_cluster_fails_fast_after_first_timeout(monkeypatch):
+    from urllib3.exceptions import ConnectTimeoutError
+
+    from dashboard import kube
+
+    calls = []
+
+    class DeadClient:
+        def param_serialize(self, *a, **kw):
+            return "GET", "https://x/api", {}, None, []
+
+        def call_api(self, *a, **kw):
+            calls.append(kw["_request_timeout"])
+            raise ConnectTimeoutError("timed out")
+
+    monkeypatch.setattr(kube, "DEMO", False)
+    monkeypatch.setattr(kube, "clusters", lambda: ["dead"])
+    monkeypatch.setattr(kube, "_client", lambda c: DeadClient())
+    monkeypatch.setattr(kube, "_down", {})
+    for _ in range(3):
+        with pytest.raises(ConnectionError):
+            kube.get("dead", "/api/v1/pods")
+    assert calls == [(kube.CONNECT_TIMEOUT, kube.TIMEOUT)]  # only the first call waited
+
+
+@pytest.mark.parametrize("installed,fixed,want", [("v2.4.1", "2.2.10, 2.3.7, 2.4.2", "2.4.2"), ("v1.27.3", "1.26.11, 1.27.4", "1.27.4"),
+                                                  ("1.0.0", "1.2.0", "1.2.0"), ("9.9", "1.0, 2.0", "2.0")])
+def test_fix_for_picks_the_installed_branch(installed, fixed, want):
+    assert vulns.fix_for(installed, fixed) == want
+
+
+def test_newer_trivy_reports_classify_by_purl():
+    report = {"os": {"family": "ubuntu", "name": "26.04"}, "artifact": {"repository": "argoproj/argocd", "tag": "v3"}, "vulnerabilities": [
+        {"vulnerabilityID": "CVE-1", "severity": "HIGH", "resource": "libssl3t64", "installedVersion": "3.5.5-1", "fixedVersion": "3.5.5-2",
+         "packagePURL": "pkg:deb/ubuntu/libssl3t64@3.5.5-1?arch=amd64", "target": ""},
+        {"vulnerabilityID": "CVE-2", "severity": "HIGH", "resource": "github.com/containerd/containerd/v2", "installedVersion": "v2.4.1",
+         "fixedVersion": "2.2.10, 2.3.7, 2.4.2", "packagePURL": "pkg:golang/github.com/containerd/containerd/v2@v2.4.1", "target": ""}]}
+    titles = [s["title"] for s in vulns.remediation(report, report["vulnerabilities"])]
+    assert any(t.startswith("Rebuild") and "ubuntu" in t for t in titles)
+    assert "Upgrade github.com/containerd/containerd/v2 v2.4.1 to 2.4.2 in Go modules" in titles

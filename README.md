@@ -62,6 +62,8 @@ image, so on a laptop running it with `uv` is simpler.
 |---|---|---|
 | `DEMO` | off | `1` for demo data |
 | `KUBE_CONTEXTS` | all contexts | comma-separated kubeconfig contexts to show |
+| `KUBE_CONNECT_TIMEOUT_SECONDS` / `KUBE_TIMEOUT_SECONDS` | `3` / `10` | per API call; a cluster that fails to connect is skipped for 30s so it can't slow every page |
+| `HOST`, `PORT` | `127.0.0.1`, `8080` | dev server bind address; set `HOST=0.0.0.0` only behind auth |
 | `COST_CPU_CORE_HOURLY` | `0.031611` | your blended price per core-hour (default: OpenCost's) |
 | `COST_MEM_GB_HOURLY` | `0.004237` | price per GiB-hour |
 | `RIGHTSIZE_HEADROOM` | `1.3` | suggested request = usage × this |

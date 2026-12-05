@@ -10,8 +10,10 @@ from dashboard import demo
 
 DEMO = os.environ.get("DEMO", "").lower() in ("1", "true", "yes")
 TIMEOUT = int(os.environ.get("KUBE_TIMEOUT_SECONDS", "10"))
+CONNECT_TIMEOUT = int(os.environ.get("KUBE_CONNECT_TIMEOUT_SECONDS", "3"))
+DOWN_SECONDS = 30  # after a failed connect, fail fast for this long instead of making every call wait again
 
-_clients = {}
+_clients, _down = {}, {}
 
 
 class NotFound(Exception):
@@ -32,22 +34,44 @@ def clusters():
 def _client(cluster):
     if cluster not in _clients:
         from kubernetes import config
+        from kubernetes.client import ApiClient, Configuration
+        cfg = Configuration()
         if os.environ.get("KUBERNETES_SERVICE_HOST"):
-            config.load_incluster_config()
-            from kubernetes.client import ApiClient
-            _clients[cluster] = ApiClient()
+            config.load_incluster_config(client_configuration=cfg)
         else:
-            _clients[cluster] = config.new_client_from_config(context=cluster)
+            config.load_kube_config(context=cluster, client_configuration=cfg)
+        cfg.retries = False  # urllib3 retries a dead endpoint 3 times by default: 4x the timeout per call
+        _clients[cluster] = ApiClient(cfg)
     return _clients[cluster]
 
 
+class ApiError(Exception):
+    def __init__(self, status, reason, body=b""):
+        self.status = status
+        super().__init__(f"{status} {reason}: {body[:300].decode('utf-8', 'replace')}".strip())
+
+
 def _call(cluster, path, query, stream=False):
+    """GET path -> the raw urllib3 response (body not read yet). Raises ApiError on a non-2xx status."""
     if cluster not in clusters():
         raise NotFound(f"unknown cluster {cluster}")
-    resp, status, _ = _client(cluster).call_api(
-        path, "GET", query_params=[(k, v) for k, v in query.items() if v not in (None, "")],
-        header_params={"Accept": "application/json"}, auth_settings=["BearerToken"],
-        _preload_content=False, _request_timeout=None if stream else TIMEOUT)
+    if cluster in _down and time.time() - _down[cluster][0] < DOWN_SECONDS:
+        raise ConnectionError(f"unreachable (retrying in {DOWN_SECONDS - int(time.time() - _down[cluster][0])}s): {_down[cluster][1]}")
+    api = _client(cluster)
+    # kubernetes client 37+ (new OpenAPI generator): build the request, then send it; call_api no longer raises on errors
+    method, url, headers, body, post = api.param_serialize(
+        "GET", path, query_params=[(k, v) for k, v in query.items() if v not in (None, "")],
+        header_params={"Accept": "application/json"}, auth_settings=["BearerToken"])
+    from urllib3.exceptions import HTTPError
+    try:
+        resp = api.call_api(method, url, header_params=headers, body=body, post_params=post,
+                            _request_timeout=(CONNECT_TIMEOUT, None if stream else TIMEOUT)).response
+    except HTTPError as e:  # connect/read timeout, refused, DNS, TLS
+        _down[cluster] = (time.time(), f"{type(e).__name__}: {e}"[:200])
+        raise ConnectionError(_down[cluster][1]) from e
+    _down.pop(cluster, None)
+    if not 200 <= resp.status < 300:
+        raise ApiError(resp.status, resp.reason, resp.data)
     return resp
 
 
@@ -55,10 +79,9 @@ def get(cluster, path, **query):
     """GET an API path -> dict. A missing API group (CRD not installed, no metrics-server) -> {}."""
     if DEMO:
         return demo.get(cluster, path, **query)
-    from kubernetes.client.exceptions import ApiException
     try:
         return json.loads(_call(cluster, path, query).data)
-    except ApiException as e:
+    except ApiError as e:
         if e.status in (404, 503):  # 503: an aggregated API (metrics.k8s.io) that's registered but down
             return {}
         raise

@@ -134,7 +134,7 @@ views.overview = async () => {
   }, {})).sort((a, b) => b.vulns.risk - a.vulns.risk);
   const sum = (k) => cs.reduce((a, c) => a + c[k], 0);
   draw(view, html`
-    <div class="head"><div><h1>${problems.length ? plural(problems.length, "workload") + " need attention" : "All workloads healthy"}</h1>
+    <div class="head"><div><h1>${problems.length ? `${plural(problems.length, "workload")} need${problems.length === 1 ? "s" : ""} attention` : "All workloads healthy"}</h1>
       <p class="muted">${plural(cs.length, "cluster")} · ${plural(ws.length, "workload")} · ${plural(sum("pods"), "pod")}</p></div></div>
     ${errBanner(Object.fromEntries(clusters.filter((c) => c.error).map((c) => [c.name, c.error])))}
     <dl class="figures">
@@ -328,7 +328,8 @@ function pipelinePanel(p) {
       ${p.runs.map((r) => html`<tr><td><a href="${r.url}" target="_blank" rel="noopener">${r.workflow}</a> <span class="mono sub">${short(r.sha)}</span>
         ${r.deployed ? html`<strong class="sub" style="color:var(--accent)">deployed</strong>` : ""}<div class="sub">${r.title} · ${r.actor}</div></td>
         <td>${st(r.conclusion || r.status, r.conclusion || r.status.replace("_", " "))}</td><td class="opt mono sub">${r.branch}</td>
-        <td class="num">${dur(r.duration)}</td><td class="num">${since(r.started)} ago</td></tr>`)}</tbody></table></div>` : ""}</div></div>`;
+        <td class="num">${dur(r.duration)}</td><td class="num">${since(r.started)} ago</td></tr>`)}</tbody></table></div>`
+      : p.ci_error ? "" : html`<p class="muted">No workflow runs in ${p.ci_repo}. If CI lives in another repo, set the <code>sre-dashboard/ci-repo</code> annotation on the Application.</p>`}</div></div>`;
 }
 
 views.cost = async () => {
@@ -377,7 +378,7 @@ views.security = async () => {
     <section><h2>Workloads by risk</h2><div id="sec-w"></div></section>
     <section><h2>Most widespread CVEs</h2><div id="sec-c"></div></section>`);
   const tw = makeTable($("#sec-w"), [
-    { id: "name", label: "Workload", sort: (r) => r.name, cell: (r) => html`<span class="name">${r.name}</span><div class="sub">${r.namespace} · ${r.cluster}</div>` },
+    { id: "name", label: "Workload", sort: (r) => r.name, cell: (r) => html`<span class="name">${r.name}</span><div class="sub">${r.linked ? "" : `${r.kind} · `}${r.namespace} · ${r.cluster}</div>` },
     { id: "risk", label: "Findings", sort: (r) => r.risk, cell: (r) => sev(r.counts) },
     { id: "fixable", label: "Fixable", cls: "num", sort: (r) => r.fixable, cell: (r) => r.fixable },
     { id: "fix", label: "Biggest fix", cls: "wrap", cell: (r) => r.top_fix ? html`${r.top_fix.title}` : html`<span class="muted">–</span>` },
@@ -391,7 +392,7 @@ views.security = async () => {
   ], { filterKey: "sec", match: (v) => `${v.vulnerabilityID} ${v.resource} ${v.title} ${v.workloads.join(" ")}`, initialSort: { id: "n", dir: "desc" } });
   const refilter = () => { tw.render(); tc.render(); };
   view.addEventListener("refilter", refilter);
-  tw.set(rows.map((r) => ({ ...r, href: wlHref(r, "security") })));
+  tw.set(rows.map((r) => ({ ...r, href: r.linked ? wlHref(r, "security") : null })));
   tc.set(d.cves.filter((v) => !state.ns || v.workloads.some((w) => w.split("/")[1] === state.ns)));
   return { cleanup: () => view.removeEventListener("refilter", refilter) };
 };
