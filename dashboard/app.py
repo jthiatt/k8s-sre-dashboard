@@ -5,7 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from flask import Flask, Response, abort, jsonify, render_template, request
 
-from dashboard import cost, kube, pipelines, runbooks, status, vulns, workloads
+from dashboard import misconfig, cost, kube, pipelines, runbooks, status, vulns, workloads
 
 app = Flask(__name__)
 pool = ThreadPoolExecutor(max_workers=16)
@@ -76,6 +76,7 @@ def api_workload(cluster, namespace, kind, name):
     if not w:
         abort(404)
     reports = vulns.reports(cluster).get((namespace, kind, name), [])
+    audit = misconfig.audits(cluster).get((namespace, kind, name))
     app_name = w["argo_app"]
     argo = next((a for a in pipelines.apps(cluster) if a["name"] == app_name), None) if app_name else None
     c = cost.workload_cost(w)
@@ -85,6 +86,7 @@ def api_workload(cluster, namespace, kind, name):
         states = (states - {"Error", "Completed"}) | {r.get("reason") or r.get("state") for r in runs[:1]}
     return jsonify({**w, "cost": c, "recommendation": cost.recommendation(w, c),
                     "vuln_summary": vulns.summary(reports), "vuln_reports": reports,
+                    "misconfig": audit, "exposed_secrets": misconfig.secrets(cluster).get((namespace, kind, name), []),
                     "events": workloads.events(cluster, namespace, name),
                     "pipeline": pipelines.pipeline(argo) if argo else None,
                     "runbooks": runbooks.related([name], states)})
@@ -115,8 +117,20 @@ def api_vulns():
                     e["workloads"].add(f"{cluster}/{ns}/{name}")
     top = sorted(cves.values(), key=lambda v: (vulns.SEVERITIES.index(v["severity"] or "UNKNOWN"), -len(v["workloads"])))
     totals = {s: sum(w["counts"][s] for w in out) for s in vulns.SEVERITIES}
+
+    def config_rows(cluster):
+        return [{"cluster": cluster, "namespace": ns, "kind": kind, "name": name, "linked": kind in workloads.KINDS,
+                 **misconfig.summary(a), "checks": [{k: c[k] for k in ("id", "title", "severity")} for c in a["checks"]]}
+                for (ns, kind, name), a in misconfig.audits(cluster).items() if a["checks"]]
+
+    def secret_rows(cluster):
+        return [{"cluster": cluster, "namespace": ns, "kind": kind, "name": name, "linked": kind in workloads.KINDS, **s}
+                for (ns, kind, name), found in misconfig.secrets(cluster).items() for s in found]
+    configs, _ = per_cluster(config_rows, request.args.get("cluster"))
+    secrets, _ = per_cluster(secret_rows, request.args.get("cluster"))
     return jsonify({"workloads": sorted(out, key=lambda w: -w["risk"]), "totals": totals, "errors": errors,
-                    "cves": [{**v, "workloads": sorted(v["workloads"])} for v in top[:100]]})
+                    "cves": [{**v, "workloads": sorted(v["workloads"])} for v in top[:100]],
+                    "misconfig": sorted(configs, key=lambda w: -w["risk"]), "exposed_secrets": secrets})
 
 
 @app.get("/api/pipelines")

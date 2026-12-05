@@ -122,7 +122,7 @@ def _broken(cluster, name):
 
 @lru_cache(maxsize=None)
 def _world(cluster):
-    w = {k: [] for k in ("deployments", "statefulsets", "daemonsets", "cronjobs", "jobs", "pods", "metrics", "vulns", "apps")}
+    w = {k: [] for k in ("deployments", "statefulsets", "daemonsets", "cronjobs", "jobs", "pods", "metrics", "vulns", "audits", "secrets", "apps")}
     plural = {"Deployment": "deployments", "StatefulSet": "statefulsets", "DaemonSet": "daemonsets"}
     for ns, name, kind, n, cpu, mem, stack in CATALOG:
         if cluster == "staging" and name in ("payments",):
@@ -180,6 +180,8 @@ def _world(cluster):
                     "name": name, "usage": {"cpu": f"{int(cpu_req * load * r.uniform(0.7, 1.2) * 1e9)}n",
                                             "memory": f"{int(mem * min(load * r.uniform(0.9, 1.3), 0.99) * 1024)}Ki"}}]})
         w["vulns"].append(_vuln_report(cluster, ns, name, kind, pod_hash, image, stack))
+        w["audits"].append(_audit_report(ns, name, kind, pod_hash))
+        w["secrets"].append(_secret_report(cluster, ns, name, kind, pod_hash, image))
         if ns in APP_NAMESPACES:
             w["apps"].append(_argo_app(cluster, ns, name, image, broken))
     _batch(cluster, w)
@@ -222,6 +224,57 @@ def _batch(cluster, w):
         for ago, failed in runs:
             job(ns, f"{name}-{29000000 - ago // 60}", image, cpu, mem, ago, 240 if name == "nightly-report" else 45, failed, owner=name)
     job("shop", "migrate-orders-v42", f"ghcr.io/acme/checkout:{_sha('commit', 'checkout', 0)[:7]}", "250m", 512, 3 * 86400, 95, False)
+
+
+# (checkID, severity, title, remediation, message template). Every demo workload fails a seeded subset.
+AUDIT_CHECKS = [
+    ("KSV001", "MEDIUM", "Process can elevate its own privileges", "Set 'containers[].securityContext.allowPrivilegeEscalation' to 'false'.",
+     "Container '{c}' of {k} '{n}' should set 'securityContext.allowPrivilegeEscalation' to false"),
+    ("KSV003", "LOW", "Default capabilities: some containers do not drop all", "Add 'ALL' to containers[].securityContext.capabilities.drop.",
+     "Container '{c}' of {k} '{n}' should add 'ALL' to 'securityContext.capabilities.drop'"),
+    ("KSV011", "LOW", "CPU not limited", "Set a limit value under 'containers[].resources.limits.cpu'.",
+     "Container '{c}' of {k} '{n}' should set 'resources.limits.cpu'"),
+    ("KSV012", "MEDIUM", "Runs as root user", "Set 'containers[].securityContext.runAsNonRoot' to true.",
+     "Container '{c}' of {k} '{n}' should set 'securityContext.runAsNonRoot' to true"),
+    ("KSV014", "HIGH", "Root file system is not read-only", "Change 'containers[].securityContext.readOnlyRootFilesystem' to 'true'.",
+     "Container '{c}' of {k} '{n}' should set 'securityContext.readOnlyRootFilesystem' to true"),
+    ("KSV104", "MEDIUM", "Seccomp policies disabled", "Specify seccomp either by annotation or by seccomp profile type having allowed values as per pod security standards",
+     "container \"{c}\" of {k} \"{n}\" in \"{ns}\" namespace should specify a seccomp profile"),
+]
+PRIVILEGED = {"cilium", "splunk-otel-collector-agent"}  # DaemonSets that legitimately need the host, and get flagged for it
+
+
+def _audit_report(ns, name, kind, pod_hash):
+    r = _rng("audit", name)
+    picked = [c for c in AUDIT_CHECKS if r.random() < 0.6]
+    if name in PRIVILEGED:
+        picked += [("KSV017", "HIGH", "Privileged container", "Change 'containers[].securityContext.privileged' to 'false'.",
+                    "Container '{c}' of {k} '{n}' should set 'securityContext.privileged' to false"),
+                   ("KSV023", "MEDIUM", "hostPath volumes mounted", "Do not set 'spec.volumes[*].hostPath'.",
+                    "{k} '{n}' should not set 'spec.template.volumes.hostPath'")]
+    owner = ("ReplicaSet", f"{name}-{pod_hash}") if kind == "Deployment" else (kind, name)
+    checks = [{"checkID": i, "severity": sv, "title": t, "remediation": fix, "success": False, "category": "Kubernetes Security Check",
+               "description": t + ".", "messages": [msg.format(c=name, k=owner[0], n=owner[1], ns=ns)]} for i, sv, t, fix, msg in picked]
+    checks.append({"checkID": "KSV020", "severity": "LOW", "title": "Runs with UID <= 10000", "success": True})
+    return {"metadata": {"name": f"{owner[0].lower()}-{owner[1]}", "namespace": ns,
+                         "labels": {"trivy-operator.resource.kind": owner[0], "trivy-operator.resource.name": owner[1],
+                                    "trivy-operator.resource.namespace": ns}},
+            "report": {"updateTimestamp": _ts(r.randint(3600, 86400)), "checks": checks}}
+
+
+def _secret_report(cluster, ns, name, kind, pod_hash, image):
+    """payments shipped a .env with live-looking AWS keys in its image."""
+    found = [{"target": "/app/.env", "ruleID": "aws-access-key-id", "category": "AWS", "severity": "CRITICAL", "title": "AWS Access Key ID",
+              "match": "AWS_ACCESS_KEY_ID=********************"},
+             {"target": "/app/.env", "ruleID": "aws-secret-access-key", "category": "AWS", "severity": "CRITICAL", "title": "AWS Secret Access Key",
+              "match": "AWS_SECRET_ACCESS_KEY=****************************************"}] if name == "payments" else []
+    owner = ("ReplicaSet", f"{name}-{pod_hash}") if kind == "Deployment" else (kind, name)
+    registry, _, rest = image.partition("/")
+    repo, _, tag = rest.rpartition(":")
+    return {"metadata": {"name": f"{owner[0].lower()}-{owner[1]}-{name}", "namespace": ns,
+                         "labels": {"trivy-operator.resource.kind": owner[0], "trivy-operator.resource.name": owner[1],
+                                    "trivy-operator.resource.namespace": ns, "trivy-operator.container.name": name}},
+            "report": {"registry": {"server": registry}, "artifact": {"repository": repo, "tag": tag}, "secrets": found}}
 
 
 def _vuln_report(cluster, ns, name, kind, pod_hash, image, stack):
@@ -277,6 +330,10 @@ def get(cluster, path, **query):
         return {"items": w["pods"]}
     if path == "/apis/metrics.k8s.io/v1beta1/pods":
         return {"items": w["metrics"]}
+    if path.endswith("/configauditreports"):
+        return {"items": w["audits"]}
+    if path.endswith("/exposedsecretreports"):
+        return {"items": w["secrets"]}
     if path.endswith("/vulnerabilityreports"):
         return {"items": w["vulns"]}
     if path.endswith("/applications"):

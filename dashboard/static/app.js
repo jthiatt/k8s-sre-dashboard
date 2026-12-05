@@ -226,7 +226,7 @@ views.workload = async ([cluster, ns, kind, name], q) => {
   const firstBad = w.pods.length ? firstBadPod(w.pods) : null;
   const vs = w.vuln_summary;
   const tabs = [...(w.batch?.runs ? [["runs", "Runs", w.batch.runs.length]] : []), ["pods", "Pods", w.pods.length], ["events", "Events", w.events.length], ["cost", "Cost"],
-    ["security", "Security", vs.scanned ? vs.counts.CRITICAL + vs.counts.HIGH : null], ["pipeline", "Pipeline"],
+    ["security", "Security", vs.scanned || w.misconfig ? vs.counts.CRITICAL + vs.counts.HIGH + w.exposed_secrets.length + (w.misconfig?.counts.CRITICAL || 0) + (w.misconfig?.counts.HIGH || 0) : null], ["pipeline", "Pipeline"],
     ["runbooks", "Runbooks", w.runbooks.length], ["spec", "Spec"]];
   draw(view, html`
     <div class="crumbs"><a href="#/workloads?ctx=${enc(cluster)}">${cluster}</a> / ${ns} / ${kind}</div>
@@ -273,7 +273,7 @@ views.workload = async ([cluster, ns, kind, name], q) => {
       { id: "last", label: "Last seen", cls: "num", sort: (e) => e.last, cell: (e) => `${since(e.last)} ago` },
     ], { empty: "No recent events. Kubernetes keeps events for about an hour." }).set(w.events),
     cost: () => draw(el, costPanel(w)),
-    security: () => draw(el, securityPanel(w.vuln_reports)),
+    security: () => draw(el, html`${secretsAlert(w.exposed_secrets, false)}${securityPanel(w.vuln_reports)}${misconfigPanel(w.misconfig)}`),
     pipeline: () => draw(el, w.pipeline ? pipelinePanel(w.pipeline) : html`<p class="empty">No Argo CD Application manages this workload.
       Argo is matched by its tracking annotation, or the <code>app.kubernetes.io/instance</code> label.</p>`),
     runbooks: () => draw(el, w.runbooks.length ? runbookList(w.runbooks) : html`<p class="empty">No runbook mentions ${name} or its pod states. <a href="#/runbooks">Browse runbooks</a>.</p>`),
@@ -301,8 +301,25 @@ function costPanel(w) {
       <p class="sub">Each resource is billed at the larger of request and current usage, the OpenCost allocation model. Current usage is a point-in-time sample from metrics-server.</p></div></div>`;
 }
 
+const SECRET_FIX = "Rotate the credential now: it is in every copy of the image, including registry caches. Then remove the file from the build (.dockerignore, multi-stage build), rebuild, and inject the secret at runtime from a Secret or your secret manager.";
+
+function secretsAlert(found, showWorkload = true) {
+  if (!found?.length) return "";
+  return html`<div class="banner err secrets"><strong>${found.length} secret${found.length === 1 ? "" : "s"} baked into ${showWorkload ? "images" : "this image"}.</strong> ${SECRET_FIX}
+    <ul>${found.map((s) => html`<li><span class="badge ${s.severity}">${s.severity}</span> <strong>${s.title}</strong> in <span class="mono">${s.target}</span>
+      ${showWorkload ? html` · ${s.linked ? html`<a class="name" href="${wlHref(s, "security")}">${s.name}</a>` : html`<span class="name">${s.name}</span>`} <span class="sub">${s.namespace} · ${s.cluster}</span>` : ""}
+      <div class="sub mono">${s.image} · ${s.match}</div></li>`)}</ul></div>`;
+}
+
+function misconfigPanel(a) {
+  if (!a) return html`<section><h2>Configuration</h2><p class="empty">No config audit for this workload. Trivy Operator writes ConfigAuditReports when it scans the namespace.</p></section>`;
+  return html`<section><div class="head"><div><h2>Configuration</h2><p class="muted">Kubernetes security checks this workload fails · scanned ${since(a.scanned)} ago</p></div>${sev(a.counts)}</div>
+    ${a.checks.length ? html`<ol class="steps">${a.checks.map((c) => html`<li><span class="badge ${c.severity}">${c.severity}</span> <strong>${c.title}</strong> <span class="mono sub">${c.id}</span>
+      ${c.messages.map((m) => html`<p class="sub">${m}</p>`)}<p>${c.remediation}</p></li>`)}</ol>` : html`<p class="muted">Passes every check.</p>`}</section>`;
+}
+
 function securityPanel(reports) {
-  if (!reports.length) return html`<p class="empty">No vulnerability report for this workload. Reports come from Trivy Operator; check it's installed and has scanned this namespace.</p>`;
+  if (!reports.length) return html`<p class="empty">No vulnerability report for this workload's images. Reports come from Trivy Operator; check it's installed and has scanned this namespace.</p>`;
   return html`${reports.map((r) => html`<section>
     <div class="head"><div><h2 class="mono">${r.image}</h2><p class="muted">container ${r.container}${r.os ? ` · ${r.os}` : ""} · scanned ${since(r.scanned)} ago · ${r.fixable} of ${r.vulnerabilities.length} fixable</p></div>${sev(r.counts)}</div>
     ${r.remediation.length ? html`<div class="panel"><h2>How to fix</h2><ol class="steps">${r.remediation.map((s) => html`<li><strong>${s.title}</strong>
@@ -384,13 +401,16 @@ views.cost = async () => {
 views.security = async () => {
   const d = await api(scoped("/api/vulns"));
   const rows = d.workloads.filter(inNs);
-  draw(view, html`<div class="head"><div><h1>Security</h1><p class="muted">Image vulnerabilities from Trivy Operator, worst first.</p></div>${filterBox("sec", "Filter by workload, image or CVE")}</div>
+  const configs = d.misconfig.filter(inNs);
+  draw(view, html`<div class="head"><div><h1>Security</h1><p class="muted">Image vulnerabilities, Kubernetes misconfigurations and leaked secrets from Trivy Operator, worst first.</p></div>${filterBox("sec", "Filter by workload, image, CVE or check")}</div>
     ${errBanner(d.errors)}
+    ${secretsAlert(d.exposed_secrets.filter(inNs))}
     ${rows.length ? "" : html`<div class="banner">No VulnerabilityReports found. Install <a href="https://aquasecurity.github.io/trivy-operator/" target="_blank" rel="noopener">Trivy Operator</a> and it will scan running workloads.</div>`}
     <dl class="figures">${["CRITICAL", "HIGH", "MEDIUM", "LOW"].map((s) => html`<div><dt><span class="badge ${s}">${s.toLowerCase()}</span></dt><dd>${d.totals[s]}</dd></div>`)}
       <div><dt>Fixable</dt><dd>${rows.reduce((a, r) => a + r.fixable, 0)}</dd></div></dl>
     <section><h2>Workloads by risk</h2><div id="sec-w"></div></section>
-    <section><h2>Most widespread CVEs</h2><div id="sec-c"></div></section>`);
+    <section><h2>Most widespread CVEs</h2><div id="sec-c"></div></section>
+    <section><h2>Misconfigurations</h2><p class="muted">Failed Kubernetes security checks (ConfigAuditReports). Open a workload for each check's fix.</p><div id="sec-m"></div></section>`);
   const tw = makeTable($("#sec-w"), [
     { id: "name", label: "Workload", sort: (r) => r.name, cell: (r) => html`<span class="name">${r.name}</span><div class="sub">${r.linked ? "" : `${r.kind} · `}${r.namespace} · ${r.cluster}</div>` },
     { id: "risk", label: "Findings", sort: (r) => r.risk, cell: (r) => sev(r.counts) },
@@ -404,10 +424,17 @@ views.security = async () => {
     { id: "n", label: "Workloads", cls: "num", sort: (v) => v.workloads.length, cell: (v) => html`<span title="${v.workloads.join("\n")}">${v.workloads.length}</span>` },
     { id: "title", label: "Title", cls: "wrap", opt: true, cell: (v) => v.title },
   ], { filterKey: "sec", match: (v) => `${v.vulnerabilityID} ${v.resource} ${v.title} ${v.workloads.join(" ")}`, initialSort: { id: "n", dir: "desc" } });
-  const refilter = () => { tw.render(); tc.render(); };
+  const tm = makeTable($("#sec-m"), [
+    { id: "name", label: "Workload", sort: (r) => r.name, cell: (r) => html`<span class="name">${r.name}</span><div class="sub">${r.linked ? "" : `${r.kind} · `}${r.namespace} · ${r.cluster}</div>` },
+    { id: "risk", label: "Failed checks", sort: (r) => r.risk, cell: (r) => sev(r.counts) },
+    { id: "checks", label: "Worst", cls: "wrap", opt: true, cell: (r) => html`${r.checks.slice(0, 3).map((c) => c.title).join(" · ")}${r.checks.length > 3 ? html`<span class="muted"> +${r.checks.length - 3}</span>` : ""}` },
+  ], { filterKey: "sec", match: (r) => `${r.name} ${r.namespace} ${r.cluster} ${r.checks.map((c) => `${c.id} ${c.title}`).join(" ")}`, initialSort: { id: "risk", dir: "desc" },
+       empty: "No ConfigAuditReports found, or every workload passes." });
+  const refilter = () => { tw.render(); tc.render(); tm.render(); };
   view.addEventListener("refilter", refilter);
   tw.set(rows.map((r) => ({ ...r, href: r.linked ? wlHref(r, "security") : null })));
   tc.set(d.cves.filter((v) => !state.ns || v.workloads.some((w) => w.split("/")[1] === state.ns)));
+  tm.set(configs.map((r) => ({ ...r, href: r.linked ? wlHref(r, "security") : null })));
   return { cleanup: () => view.removeEventListener("refilter", refilter) };
 };
 
