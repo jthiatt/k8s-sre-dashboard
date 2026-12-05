@@ -83,7 +83,7 @@ def test_demo_failing_cronjob_detail():
     d = app.test_client().get("/api/workloads/prod-us-east-1/shop/CronJob/nightly-report").json
     assert d["health"] == "degraded" and d["batch"]["runs"][0]["state"] == "Failed"
     assert any(e["reason"] == "BackoffLimitExceeded" for e in d["events"])
-    assert d["runbooks"][0]["slug"] == "failed-jobs" or "failed-jobs" in [r["slug"] for r in d["runbooks"]]
+    assert [r["slug"] for r in d["runbooks"]] == ["failed-jobs"]
     failed = next(p for p in d["pods"] if p["status"] == "Error")
     body = app.test_client().get(f"/api/logs/prod-us-east-1/shop/{failed['name']}").data.decode()
     assert "statement timeout" in body
