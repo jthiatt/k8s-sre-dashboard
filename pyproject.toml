@@ -13,11 +13,13 @@ dependencies = [
 dev = [
     "pytest>=9.2.0",
     "pytest-cov>=7.1.0",
+    "pytest-playwright>=0.10.0",
 ]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
-addopts = "-q"
+addopts = "-q -m 'not ui'"
+markers = ["ui: browser tests (uv run pytest -m ui)"]
 
 [tool.coverage.run]
 omit = ["tests/*"]

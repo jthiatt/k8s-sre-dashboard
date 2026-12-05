@@ -18,6 +18,20 @@ jobs:
       - run: uv sync --frozen
       - run: uv run pytest --cov=dashboard --cov-report=term-missing --cov-fail-under=90
 
+  ui:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+      - run: uv sync --frozen
+      - run: uv run playwright install --with-deps chromium
+      - run: uv run pytest -m ui --tracing retain-on-failure --output test-results
+      - if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: playwright-traces
+          path: test-results/
+
   image:
     needs: test
     runs-on: ubuntu-latest

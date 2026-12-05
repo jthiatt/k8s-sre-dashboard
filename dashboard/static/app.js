@@ -32,8 +32,9 @@ const store = {
 const state = { cluster: store.get("cluster", ""), ns: store.get("ns", ""), filters: {}, sel: null };
 const cache = { workloads: null, clusters: null };
 
+let navCtrl = new AbortController();  // aborted on navigation, so a slow view can't draw over the next one
 async function api(path) {
-  const r = await fetch(path);
+  const r = await fetch(path, { signal: navCtrl.signal });
   if (!r.ok) throw new Error(`${r.status}: ${(await r.text()).replace(/<[^>]+>/g, " ").trim().slice(0, 300)}`);
   return r.json();
 }
@@ -597,6 +598,8 @@ let current = {}, timer = null, seq = 0;
 async function render() {
   current.cleanup?.();
   clearInterval(timer);
+  navCtrl.abort();
+  navCtrl = new AbortController();
   current = {};
   const [path, qs] = location.hash.slice(1).split("?");
   const q = new URLSearchParams(qs || "");
@@ -613,7 +616,7 @@ async function render() {
     current = r || {};
     if (current.refresh) timer = setInterval(() => !document.hidden && current.refresh().catch(() => {}), 20000);
   } catch (e) {
-    if (my === seq) draw(view, html`<div class="banner err" style="margin-top:1rem"><strong>Couldn't load this view.</strong> <span class="mono">${e.message}</span></div>`);
+    if (my === seq && e.name !== "AbortError") draw(view, html`<div class="banner err" style="margin-top:1rem"><strong>Couldn't load this view.</strong> <span class="mono">${e.message}</span></div>`);
   }
   document.title = `${name[0].toUpperCase()}${name.slice(1)} · SRE Dashboard`;
 }
