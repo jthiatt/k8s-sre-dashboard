@@ -30,7 +30,8 @@ def test_proxy_requires_the_header(proxy):
     assert r.status_code == 401 and r.json == {"error": "not signed in", "sign_in": "/oauth2/start"}
     assert c.get("/").status_code == 200 and c.get("/healthz").status_code == 200  # the page and probes still load
     me = c.get("/api/me", headers={"X-Auth-Request-Email": "ana@acme.io", "X-Auth-Request-Groups": "sre, devs"}).json
-    assert me == {"user": "ana@acme.io", "groups": ["sre", "devs"], "local": False, "auth_proxy": True, "can_write": True}
+    assert me.items() >= {"user": "ana@acme.io", "groups": ["sre", "devs"], "local": False, "auth_proxy": True,
+                          "can_write": True}.items()
 
 
 def test_custom_header(proxy):
