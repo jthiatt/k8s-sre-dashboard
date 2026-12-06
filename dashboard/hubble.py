@@ -174,13 +174,13 @@ def node(e):
 
 def summarize(flows, workload=None):
     """Edges client -> server with flow counts, drops by reason, HTTP status classes and DNS failures."""
-    edges = defaultdict(lambda: {"flows": 0, "dropped": 0, "drops": Counter(), "http": Counter(), "dns_errors": Counter(), "ports": Counter()})
+    edges = defaultdict(lambda: {"flows": 0, "dropped": 0, "drops": Counter(), "http": Counter(), "dns_errors": Counter(), "ports": Counter(), "reply_ports": Counter()})
     for f in flows:
         src, dst = (f["dst"], f["src"]) if f["reply"] else (f["src"], f["dst"])
         e = edges[(node(src), node(dst))]
         e["flows"] += 1
-        if f["port"]:
-            e["ports"][f"{f['port']}/{f['proto']}"] += 1
+        if f["port"]:  # a reply seen after the Service's NAT is undone carries the Service port: requests win
+            e["reply_ports" if f["reply"] else "ports"][f"{f['port']}/{f['proto']}"] += 1
         if f["verdict"] == "DROPPED":
             e["dropped"] += 1
             e["drops"][f.get("drop", "unknown")] += 1
@@ -189,7 +189,7 @@ def summarize(flows, workload=None):
         if (d := f.get("dns")) and d.get("rcode"):
             e["dns_errors"][d["query"]] += 1
     rows = [{"from": a, "to": b, "flows": e["flows"], "dropped": e["dropped"], "drop_reasons": dict(e["drops"]),
-             "http": dict(e["http"]), "dns_failures": dict(e["dns_errors"]), "ports": [p for p, _ in e["ports"].most_common(3)]}
+             "http": dict(e["http"]), "dns_failures": dict(e["dns_errors"]), "ports": [p for p, _ in (e["ports"] or e["reply_ports"]).most_common(3)]}
             for (a, b), e in edges.items()]
     if workload:
         rows = [r for r in rows if workload in (r["from"].split("/")[-1], r["to"].split("/")[-1])]
