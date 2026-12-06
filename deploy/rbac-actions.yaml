@@ -6,7 +6,7 @@ kind: ClusterRole
 metadata:
   name: sre-dashboard-actions
 rules:
-  - apiGroups: [apps]  # rollout restart (pod-template annotation)
+  - apiGroups: [apps]  # rollout restart (pod-template annotation) and update image
     resources: [deployments, statefulsets, daemonsets]
     verbs: [patch]
   - apiGroups: [apps]  # scale

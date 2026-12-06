@@ -5,7 +5,7 @@ import os
 import re
 from datetime import datetime, timezone
 
-from dashboard import auth, kube, pipelines
+from dashboard import auth, kube, pipelines, workloads
 
 ENABLED = os.environ.get("ACTIONS_ENABLED", "").lower() in ("1", "true", "yes")
 # Clusters whose actions need the object's name typed to confirm, not just a click
@@ -86,9 +86,43 @@ def argo_rollback(cluster, namespace, name, user, history_id=None, **_):
     return f"Rolling {name} back to {entry['revision'][:7]}"
 
 
+# registry/name[:tag][@sha256:digest]; no spaces, shell or YAML characters
+IMAGE = re.compile(r"^[a-z0-9]([a-z0-9._/:-]*[a-z0-9])?(:[\w][\w.-]{0,127})?(@sha256:[a-f0-9]{64})?$", re.I)
+
+
+def set_image(cluster, namespace, name, user, kind=None, image=None, container=None, run_as_non_root=False, run_as_user=None, **_):
+    """kubectl set image (one container), optionally requiring non-root. Refused where Argo CD would revert it."""
+    plural = _workload(kind, ("Deployment", "StatefulSet", "DaemonSet"))
+    if not isinstance(image, str) or not IMAGE.match(image) or len(image) > 255:
+        raise Refused("Give an image like nginx:1.27-alpine or ghcr.io/acme/app:1.4.2")
+    w = workloads.find(cluster, namespace, kind, name)
+    if not w:
+        raise Refused(f"No {kind} {namespace}/{name}")
+    cs = w["containers"]
+    c = next((c for c in cs if c["name"] == container), None) if container else (cs[0] if len(cs) == 1 else None)
+    if not c:
+        raise Refused(f"Say which container: {', '.join(x['name'] for x in cs)}")
+    app = next((a for a in pipelines.apps(cluster) if a["name"] == w["argo_app"]), None) if w["argo_app"] else None
+    if app and app["auto_sync"]:
+        raise Refused(f"Argo CD app {app['name']} has auto-sync on and would put {c['image']} straight back. "
+                      "Change the image in Git instead (open a fix pull request).")
+    if c["image"] == image and not run_as_non_root:
+        raise Refused(f"{c['name']} already runs {image}")
+    patch = {"name": c["name"], "image": image}
+    if run_as_non_root:
+        if run_as_user is not None and (not isinstance(run_as_user, int) or isinstance(run_as_user, bool) or run_as_user < 1):
+            raise Refused("run_as_user must be a non-zero user id")
+        patch["securityContext"] = {"runAsNonRoot": True, **({"runAsUser": run_as_user} if run_as_user else {})}
+    kube.write(cluster, "PATCH", f"/apis/apps/v1/namespaces/{namespace}/{plural}/{name}",
+               {"spec": {"template": {"spec": {"containers": [patch]}}}}, "strategic")
+    return f"Updating {c['name']} in {kind} {namespace}/{name} from {c['image']} to {image}" + (" (as non-root)" if run_as_non_root else "")
+
+
 # action -> (kind of object it acts on, function)
 ACTIONS = {"restart": (None, restart), "scale": (None, scale), "delete-pod": ("Pod", delete_pod),
-           "argo-sync": ("Application", argo_sync), "argo-rollback": ("Application", argo_rollback)}
+           "argo-sync": ("Application", argo_sync), "argo-rollback": ("Application", argo_rollback),
+           "set-image": (None, set_image)}
+PARAMS = ("replicas", "history_id", "image", "container", "run_as_non_root", "run_as_user")
 
 
 def perform(ident, action, b, **audit):
@@ -96,7 +130,7 @@ def perform(ident, action, b, **audit):
     b: cluster, namespace, kind, name, replicas / history_id, confirm. audit: extra fields for the audit line."""
     kind = ACTIONS[action][0] or b.get("kind")
     cluster, namespace, name = b.get("cluster"), b.get("namespace"), b.get("name")
-    extra = {k: b[k] for k in ("replicas", "history_id") if k in b}
+    extra = {k: b[k] for k in PARAMS if k in b}
 
     def done(result, status, message):
         auth.audit(ident, action, cluster, namespace, kind, name, result=result, message=message, **extra, **audit)

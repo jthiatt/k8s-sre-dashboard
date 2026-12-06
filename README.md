@@ -142,6 +142,7 @@ With `ACTIONS_ENABLED=true`, people [allowed to make changes](#sign-in-and-audit
 | Delete pod | a workload's Pods tab | `d` | its controller replaces it |
 | Sync | Argo CD app | | syncs to the target revision (sets the Application's `operation`, as the Argo CD API does) |
 | Roll back | Argo CD app, a deploy-history entry | | syncs to that revision. Refused while auto-sync is on, since Argo CD would undo it |
+| Update image | Deployment, StatefulSet, DaemonSet (workload page, Security) | | sets one container's image (`kubectl set image`), optionally requiring non-root; shows the rollout with a **Roll back** button. Refused when an Argo CD app with auto-sync manages it: change the image in Git instead |
 
 Every action asks first, naming the cluster, namespace and object. On clusters matching `PROD_CONTEXT_PATTERN` you
 type the name to confirm (the API checks this too). Every attempt is written to the [audit log](#sign-in-and-audit).
@@ -180,7 +181,7 @@ starts with that cluster, namespace and workload). Claude investigates with read
 It looks for a matching runbook before proposing a fix, cites the log lines and events it relied on, and offers to
 draft a runbook when none matches. No tool can read Secrets or environment variables.
 
-With a definite root cause, Claude can **propose** one of the actions below (restart, scale, delete pod, Argo CD sync or
+With a definite root cause, Claude can **propose** one of the [actions](#actions) (restart, scale, delete pod, update image, Argo CD sync or
 rollback), stating the cause, the evidence, the runbook step, and the expected effect and risk. Nothing runs until
 you approve it. Approval opens the same confirmation as the buttons (prod-looking clusters need the name typed) and
 goes through the same `ACTIONS_ENABLED` and write-allowlist checks. Proposals are only offered to people who can

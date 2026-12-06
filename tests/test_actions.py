@@ -154,3 +154,59 @@ def test_demo_records_instead_of_changing(monkeypatch):
     r = app.test_client().post("/api/actions/restart", json={"cluster": "staging", "namespace": "shop", "kind": "Deployment", "name": "checkout"})
     assert r.status_code == 200 and r.json["message"].endswith("(demo data: nothing was changed)")
     assert kube.demo.WRITES[-1][:3] == ("staging", "PATCH", "/apis/apps/v1/namespaces/shop/deployments/checkout")
+
+
+# ---------- set-image (#27) ----------
+
+WLS = {("shop", "legacy-web"): {"containers": [{"name": "web", "image": "nginx:1.16.0"}], "argo_app": None},
+       ("shop", "two"): {"containers": [{"name": "app", "image": "a:1"}, {"name": "proxy", "image": "envoy:1.20"}], "argo_app": "web"},
+       ("shop", "gitops"): {"containers": [{"name": "app", "image": "a:1"}], "argo_app": "auto"}}
+
+
+@pytest.fixture
+def wl(monkeypatch):
+    monkeypatch.setattr(actions.workloads, "find", lambda c, ns, kind, name: WLS.get((ns, name)))
+
+
+@pytest.mark.parametrize("kind,plural", [("Deployment", "deployments"), ("StatefulSet", "statefulsets"), ("DaemonSet", "daemonsets")])
+def test_set_image_patches_one_container(api, wl, kind, plural):
+    status, body, writes = api("set-image", kind=kind, name="legacy-web", image="nginx:1.27-alpine")
+    assert status == 200 and "from nginx:1.16.0 to nginx:1.27-alpine" in body["message"]
+    assert writes == [("staging", "PATCH", f"/apis/apps/v1/namespaces/shop/{plural}/legacy-web",
+                       {"spec": {"template": {"spec": {"containers": [{"name": "web", "image": "nginx:1.27-alpine"}]}}}}, "strategic")]
+
+
+def test_set_image_non_root_and_container_choice(api, wl):
+    status, body, writes = api("set-image", kind="Deployment", name="two", image="envoy:1.31.2", container="proxy", run_as_non_root=True, run_as_user=101)
+    assert status == 200 and writes[0][3]["spec"]["template"]["spec"]["containers"] == [
+        {"name": "proxy", "image": "envoy:1.31.2", "securityContext": {"runAsNonRoot": True, "runAsUser": 101}}]
+    status, body, _ = api("set-image", kind="Deployment", name="two", image="envoy:1.31.2")
+    assert status == 409 and "Say which container: app, proxy" in body["message"]
+
+
+@pytest.mark.parametrize("image", ["", "nginx 1.27", "nginx:1.27; rm -rf /", "nginx:$(id)", "NGINX:{x}", None, 5, "a" * 300])
+def test_set_image_rejects_bad_images(api, wl, image):
+    status, body, writes = api("set-image", kind="Deployment", name="legacy-web", image=image)
+    assert status == 409 and writes == []
+
+
+def test_set_image_accepts_registry_ports_and_digests(api, wl):
+    for image in ("registry.local:5000/team/web:2.0.1", "ghcr.io/acme/app@sha256:" + "a" * 64, "nginxinc/nginx-unprivileged:1.27-alpine"):
+        assert api("set-image", kind="Deployment", name="legacy-web", image=image)[0] == 200
+
+
+def test_set_image_refused_where_argo_would_revert(api, wl):
+    status, body, writes = api("set-image", kind="Deployment", name="gitops", image="a:2")
+    assert status == 409 and "auto-sync" in body["message"] and "pull request" in body["message"] and writes == []
+
+
+def test_set_image_refuses_no_ops_unknowns_and_jobs(api, wl):
+    assert "already runs" in api("set-image", kind="Deployment", name="legacy-web", image="nginx:1.16.0")[1]["message"]
+    assert "No Deployment" in api("set-image", kind="Deployment", name="nope", image="a:1")[1]["message"]
+    assert api("set-image", kind="CronJob", name="legacy-web", image="a:1")[0] == 409
+
+
+def test_set_image_is_audited_with_old_and_new(api, wl, capsys):
+    api("set-image", kind="Deployment", name="legacy-web", image="nginx:1.27-alpine")
+    line = json.loads([l for l in capsys.readouterr().out.splitlines() if '"set-image"' in l][-1])
+    assert line["image"] == "nginx:1.27-alpine" and "from nginx:1.16.0" in line["message"] and line["result"] == "ok"

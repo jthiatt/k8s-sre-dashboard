@@ -242,6 +242,7 @@ views.workload = async ([cluster, ns, kind, name], q) => {
         ${w.pods.length > 1 ? html`<a class="btn" href="${wlLogHref({ cluster, namespace: ns, kind, name })}">All pods' logs</a>` : ""}
         ${canAct() && RESTARTABLE.includes(kind) ? actBtn("restart", { cluster, namespace: ns, kind, name }, "Restart", "r") : ""}
         ${canAct() && SCALABLE.includes(kind) ? actBtn("scale", { cluster, namespace: ns, kind, name, replicas: w.desired }, "Scale", "s") : ""}
+        ${canAct() && RESTARTABLE.includes(kind) ? actBtn("set-image", { cluster, namespace: ns, kind, name, containers: w.containers, cves: vs.scanned ? vs.counts : null }, "Update image…") : ""}
       ${me?.explain && ["degraded", "down"].includes(w.health) ? explainBtn({ cluster, namespace: ns, kind, name }) : ""}
       ${w.runbooks.slice(0, 2).map((r) => html`<a class="btn" href="#/runbooks/${r.slug}">Runbook: ${r.title}</a>`)}</div></div>
     <dl class="figures">
@@ -455,7 +456,8 @@ views.security = async () => {
     { id: "name", label: "Workload", sort: (r) => r.name, cell: (r) => html`<span class="name">${r.name}</span><div class="sub">${r.linked ? "" : `${r.kind} · `}${r.namespace} · ${r.cluster}</div>` },
     { id: "risk", label: "Findings", sort: (r) => r.risk, cell: (r) => sev(r.counts) },
     { id: "fixable", label: "Fixable", cls: "num", sort: (r) => r.fixable, cell: (r) => r.fixable },
-    { id: "fix", label: "Biggest fix", cls: "wrap", cell: (r) => r.top_fix ? html`${r.top_fix.title}` : html`<span class="muted">–</span>` },
+    { id: "fix", label: "Biggest fix", cls: "wrap", cell: (r) => html`${r.top_fix ? r.top_fix.title : html`<span class="muted">–</span>`}
+      ${canAct() && RESTARTABLE.includes(r.kind) ? html`<div>${actBtn("set-image", { cluster: r.cluster, namespace: r.namespace, kind: r.kind, name: r.name, images: r.images, cves: r.counts }, "Update image…")}</div>` : ""}` },
   ], { filterKey: "sec", match: (r) => `${r.name} ${r.namespace} ${r.cluster} ${r.images.join(" ")}`, initialSort: { id: "risk", dir: "desc" } });
   const tc = makeTable($("#sec-c"), [
     { id: "id", label: "CVE", sort: (v) => v.vulnerabilityID, cell: (v) => html`<a class="mono" href="${v.primaryLink}" target="_blank" rel="noopener">${v.vulnerabilityID}</a>` },
@@ -900,28 +902,42 @@ function toast(text, kind = "ok") {
 // Ask before acting, naming the cluster, namespace and object; prod-looking clusters need the name typed.
 function confirmAction(action, t) {
   const [verb, noun] = { restart: ["Restart", t.kind], scale: ["Scale", t.kind], "delete-pod": ["Delete", "pod"],
-    "argo-sync": ["Sync", "Argo CD app"], "argo-rollback": ["Roll back", "Argo CD app"] }[action];
+    "argo-sync": ["Sync", "Argo CD app"], "argo-rollback": ["Roll back", "Argo CD app"], "set-image": ["Update image", `of ${t.kind}`] }[action];
+  const cs = t.containers || [], oldImage = (cs.find((c) => c.name === t.container) || cs[0])?.image || t.old_image || t.images?.[0];
   const typed = new RegExp(me.prod_pattern, "i").test(t.cluster);
   const d = document.createElement("dialog");
   d.className = "confirm";
   draw(d, html`<form method="dialog">
     <h2>${verb} ${noun} ${t.name}?</h2>
-    <dl><dt>Cluster</dt><dd class="mono">${t.cluster}</dd><dt>Namespace</dt><dd class="mono">${t.namespace}</dd><dt>${noun}</dt><dd class="mono">${t.name}</dd>
+    <dl><dt>Cluster</dt><dd class="mono">${t.cluster}</dd><dt>Namespace</dt><dd class="mono">${t.namespace}</dd><dt>${noun.replace(/^of /, "")}</dt><dd class="mono">${t.name}</dd>
       ${action === "argo-rollback" ? html`<dt>To revision</dt><dd class="mono">${short(t.revision)}</dd>` : ""}</dl>
     <p class="sub">${{ restart: "Every pod is replaced, a few at a time, as in a rollout.", "delete-pod": "Its controller creates a replacement.",
       "argo-sync": "Argo CD applies what's in Git now.", "argo-rollback": "Argo CD deploys this earlier revision until the next sync.", scale: "" }[action]}</p>
+    ${action === "set-image" ? html`
+      ${cs.length > 1 ? html`<label class="field">Container <select id="cf-container">${cs.map((c) => html`<option value="${c.name}" ${c.name === t.container ? raw("selected") : ""}>${c.name} (${c.image})</option>`)}</select></label>` : ""}
+      <p class="sub">Now: <code id="cf-old">${oldImage || "unknown"}</code>${t.cves ? html` · ${sev(t.cves)}` : ""}</p>
+      <label class="field">New image <input id="cf-image" required autocomplete="off" spellcheck="false" value="${t.image || ""}" placeholder="nginx:1.27-alpine"></label>
+      <p class="sub warn-text" id="cf-tagwarn" hidden>No specific tag: you can't tell later what's running, and the next pull may change it.</p>
+      <label class="check"><input type="checkbox" id="cf-nonroot" ${t.run_as_non_root ? raw("checked") : ""}> Require non-root (the image must support it)</label>
+      <p class="sub">Pods are replaced one at a time. Trivy re-scans the new image on its own schedule.</p>` : ""}
     ${action === "scale" ? html`<label class="field">Replicas <input id="cf-replicas" type="number" min="0" step="1" required value="${t.replicas ?? 1}"></label>` : ""}
     ${typed ? html`<label class="field">${t.cluster} looks like production. Type <code>${t.name}</code> to confirm <input id="cf-name" autocomplete="off" spellcheck="false" required></label>` : ""}
     <div class="actions"><button value="" formnovalidate class="ghost">Cancel</button><button value="ok" id="cf-ok" class="${action === "delete-pod" ? "danger" : ""}">${verb}</button></div>
   </form>`);
   document.body.appendChild(d);
-  const nameEl = $("#cf-name", d), okBtn = $("#cf-ok", d);
+  const nameEl = $("#cf-name", d), okBtn = $("#cf-ok", d), imgEl = $("#cf-image", d);
+  if (imgEl) {
+    const warn = () => { const tag = imgEl.value.split("@")[0].split("/").pop().split(":")[1]; $("#cf-tagwarn", d).hidden = !imgEl.value || (tag && tag !== "latest") || imgEl.value.includes("@sha256:"); };
+    imgEl.addEventListener("input", warn); warn();
+    $("#cf-container", d)?.addEventListener("change", (e) => { $("#cf-old", d).textContent = cs.find((c) => c.name === e.target.value).image; });
+  }
   if (nameEl) { okBtn.disabled = true; nameEl.addEventListener("input", () => { okBtn.disabled = nameEl.value !== t.name; }); }
   d.showModal();
-  ($("#cf-replicas", d) || nameEl || okBtn).focus();
+  ($("#cf-replicas", d) || imgEl || nameEl || okBtn).focus();
   return new Promise((resolve) => d.addEventListener("close", () => {
     const ok = d.returnValue === "ok";
-    resolve(ok ? { confirm: nameEl?.value, replicas: $("#cf-replicas", d) ? Number($("#cf-replicas", d).value) : undefined } : null);
+    resolve(ok ? { confirm: nameEl?.value, replicas: $("#cf-replicas", d) ? Number($("#cf-replicas", d).value) : undefined,
+      ...(imgEl ? { image: imgEl.value.trim(), container: $("#cf-container", d)?.value || cs[0]?.name, run_as_non_root: $("#cf-nonroot", d).checked, old_image: $("#cf-old", d).textContent } : {}) } : null);
     d.remove();
   }));
 }
@@ -934,10 +950,31 @@ async function act(action, t) {
   const answer = await confirmAction(action, t);
   if (!answer) return;
   const r = await fetch(`/api/actions/${action}`, { method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ cluster: t.cluster, namespace: t.namespace, kind: t.kind, name: t.name, history_id: t.history_id, ...answer }) });
+    body: JSON.stringify({ cluster: t.cluster, namespace: t.namespace, kind: t.kind, name: t.name, history_id: t.history_id, ...answer, old_image: undefined }) });
   const b = await r.json().catch(() => ({ message: `${r.status} ${r.statusText}` }));
   toast(b.message, r.ok ? "ok" : "err");
-  if (r.ok) { cache.workloads = null; render(); }
+  if (r.ok) {
+    cache.workloads = null;
+    await render();
+    if (action === "set-image") watchRollout(t, answer);
+  }
+}
+
+// After an image change: show the rollout until every replica is ready, with a way back to the old image.
+async function watchRollout(t, { container, old_image, image }) {
+  const url = `/api/workloads/${enc(t.cluster)}/${enc(t.namespace)}/${t.kind}/${enc(t.name)}`, here = location.hash, until = Date.now() + 5 * 60e3;
+  const box = document.createElement("div");
+  box.className = "banner rollout";
+  ($(".head", view) || view.firstElementChild)?.after(box);
+  const back = old_image && old_image !== "unknown" ? actBtn("set-image", { ...t, container, image: old_image, containers: undefined, images: undefined, cves: undefined, old_image: image }, `Roll back to ${old_image}`) : "";
+  for (let first = true; location.hash === here && box.isConnected; first = false) {
+    const w = await api(url).catch(() => null);
+    const done = w && !first && w.ready === w.desired && w.health === "healthy";
+    draw(box, html`${done ? "Rolled out" : Date.now() > until ? "Still rolling out after 5 minutes: check the pods and events." : "Rolling out the new image"}
+      ${w ? html`· <strong>${w.ready}/${w.desired}</strong> ready` : ""} ${back}`);
+    if (done || Date.now() > until) return;
+    await new Promise((res) => setTimeout(res, 3000));
+  }
 }
 
 // ---------- who's signed in ----------
@@ -1027,9 +1064,10 @@ function proposalCard(p) {
   const el = document.createElement("div");
   el.className = "msg proposal";
   el.dataset.pid = p.id;
-  const verb = { restart: "Restart", scale: `Scale to ${p.replicas}`, "delete-pod": "Delete pod", "argo-sync": "Sync", "argo-rollback": `Roll back to history ${p.history_id}` }[p.action] || p.action;
+  const verb = { restart: "Restart", scale: `Scale to ${p.replicas}`, "delete-pod": "Delete pod", "argo-sync": "Sync", "argo-rollback": `Roll back to history ${p.history_id}`, "set-image": "Update image of" }[p.action] || p.action;
   draw(el, html`<h3>Proposed: ${verb} <span class="mono">${p.name}</span></h3>
     <p class="sub mono">${p.cluster} / ${p.namespace}</p>
+    ${p.action === "set-image" ? html`<p class="mono">${p.old_image || "?"} → ${p.image}${p.run_as_non_root ? " (non-root)" : ""}</p>${p.cves ? html`<p class="sub">Now: ${sev(p.cves)}</p>` : ""}` : ""}
     <dl><dt>Root cause</dt><dd>${p.root_cause}</dd><dt>Evidence</dt><dd>${p.evidence}</dd>
       ${p.runbook ? html`<dt>Runbook</dt><dd>${p.runbook}</dd>` : ""}<dt>Expected</dt><dd>${p.expected_effect}</dd><dt>Risk</dt><dd>${p.risk}</dd></dl>
     <div class="actions">${canAct() && p.status === "pending" ? html`<button class="btn primary" data-decide="approve">Approve…</button><button class="btn ghost" data-decide="reject">Reject</button>`

@@ -387,3 +387,38 @@ def test_chat_command_with_a_question(page, base_url, fake_chat):
     page.keyboard.press("Enter")
     expect(page.locator("#chat .msg.me")).to_have_text("anything degraded?")
     expect(page.locator("#chat .msg.proposal")).to_be_visible()
+
+
+def test_update_image_shows_old_and_new_and_rolls_out(page, base_url, errors, actions_on):
+    go(page, base_url, "/w/staging/argocd/Deployment/argocd-server")
+    page.get_by_role("button", name="Update image…").click()
+    dialog = page.locator("dialog.confirm")
+    expect(dialog.locator("#cf-old")).to_have_text("quay.io/argoproj/argocd:v2.10.4")
+    dialog.locator("#cf-image").fill("quay.io/argoproj/argocd:latest")
+    expect(dialog.locator("#cf-tagwarn")).to_be_visible()
+    dialog.locator("#cf-image").fill("quay.io/argoproj/argocd:v2.13.3")
+    expect(dialog.locator("#cf-tagwarn")).to_be_hidden()
+    assert actions_on == []  # nothing until confirmed
+    dialog.get_by_role("button", name="Update image", exact=True).click()
+    expect(page.locator("#toast")).to_contain_text("from quay.io/argoproj/argocd:v2.10.4 to quay.io/argoproj/argocd:v2.13.3")
+    banner = page.locator(".banner.rollout")
+    expect(banner).to_contain_text("ready")
+    expect(banner.get_by_role("button", name="Roll back to quay.io/argoproj/argocd:v2.10.4")).to_be_visible()
+    assert actions_on[-1][3]["spec"]["template"]["spec"]["containers"] == [{"name": "argocd-server", "image": "quay.io/argoproj/argocd:v2.13.3"}]
+    banner.get_by_role("button", name="Roll back to quay.io/argoproj/argocd:v2.10.4").click()
+    expect(page.locator("dialog.confirm #cf-image")).to_have_value("quay.io/argoproj/argocd:v2.10.4")
+    expect(page.locator("dialog.confirm #cf-old")).to_have_text("quay.io/argoproj/argocd:v2.13.3")
+    assert errors == []
+
+
+def test_update_image_from_security_refused_under_auto_sync(page, base_url, actions_on):
+    go(page, base_url, "/security?ctx=prod-eu-west-1")
+    row = page.locator("#sec-w tr", has_text="notifications").filter(has_text="prod-eu-west-1")
+    row.get_by_role("button", name="Update image…").click()
+    dialog = page.locator("dialog.confirm")
+    expect(dialog.locator("#cf-old")).to_contain_text("notifications")
+    dialog.locator("#cf-image").fill("ghcr.io/acme/notifications:1.0.0")
+    dialog.locator("#cf-name").fill("notifications")
+    dialog.get_by_role("button", name="Update image", exact=True).click()
+    expect(page.locator("#toast")).to_contain_text("auto-sync")
+    assert actions_on == []

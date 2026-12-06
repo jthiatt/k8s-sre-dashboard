@@ -35,6 +35,11 @@ title, services, triggers, tags).
 Mitigation:
 - Only call propose_action when you have a definite root cause that the evidence shows, and the action addresses it \
 (a runbook step, ideally). If you aren't sure, say what would confirm it instead.
+- Vulnerable images: use security_findings, then propose set-image with a specific, current, supported tag (never \
+latest), preferably the same image family; mention a minimal base (alpine, distroless, Chainguard). Set run_as_non_root \
+only when the new image supports it (e.g. nginx needs nginxinc/nginx-unprivileged). If the workload is managed by an \
+Argo CD app with auto-sync, a direct change gets reverted: say the fix belongs in Git instead. After approval, check \
+the rollout finished and the pods are Ready, and say Trivy re-scans on its own schedule.
 - propose_action doesn't run anything: the engineer approves or rejects it. After calling it, stop and wait.
 - When told a proposal was approved and ran, check whether it worked (health, pods, events) and report back. If it \
 was rejected, don't propose it again unless asked.
@@ -182,6 +187,9 @@ PROPOSE = {
     "input_schema": S(action={"type": "string", "enum": list(actions.ACTIONS)}, cluster=STR("context"), namespace=STR("namespace"),
                       kind=OPT("string", "Deployment, StatefulSet, DaemonSet (restart/scale)"), name=STR("workload, pod or Argo CD app name"),
                       replicas=OPT("integer", "for scale"), history_id=OPT("integer", "for argo-rollback"),
+                      image=OPT("string", "for set-image: the new image, with a specific tag"),
+                      container=OPT("string", "for set-image: container name, when there are several"),
+                      run_as_non_root=OPT("boolean", "for set-image: also require non-root"),
                       root_cause=STR("the cause, in one sentence"), evidence=STR("the quoted lines/fields that show it"),
                       runbook=OPT("string", "runbook slug and step this follows"), expected_effect=STR("what should happen"),
                       risk=STR("what could go wrong")),
@@ -302,8 +310,16 @@ def turn(conv, ident, can_act):
 
 def propose(conv, ident, args):
     pid = f"p{len(conv['proposals']) + 1}"
-    keys = ("action", "cluster", "namespace", "kind", "name", "replicas", "history_id", "root_cause", "evidence", "runbook", "expected_effect", "risk")
+    keys = ("action", "cluster", "namespace", "kind", "name", *actions.PARAMS, "root_cause", "evidence", "runbook", "expected_effect", "risk")
     p = {"id": pid, "status": "pending", **{k: args.get(k) for k in keys}}
+    if p["action"] == "set-image":  # what the card shows: old -> new, and what Trivy says the old image carries
+        try:
+            w = workloads.find(p["cluster"], p["namespace"], p["kind"], p["name"]) or {}
+            c = next((c for c in w.get("containers", []) if c["name"] == p.get("container")), None) or (w.get("containers") or [{}])[0]
+            p["old_image"] = c.get("image")
+            p["cves"] = vulns.summary(vulns.reports(p["cluster"]).get((p["namespace"], p["kind"], p["name"]), []))["counts"]
+        except Exception:
+            pass
     if p["action"] not in actions.ACTIONS:
         p["status"] = "invalid"
     conv["proposals"][pid] = p
@@ -324,7 +340,7 @@ def decide(conv, ident, pid, decision, confirm=None, replicas=None):
         return p, f"[The engineer rejected proposal {pid} ({p['action']} {p['name']}).]"
     if p["action"] == "scale" and isinstance(replicas, int):
         p["replicas"] = replicas  # the engineer can change the count in the confirmation
-    body = {k: p[k] for k in ("cluster", "namespace", "kind", "name", "replicas", "history_id") if p.get(k) is not None}
+    body = {k: p[k] for k in ("cluster", "namespace", "kind", "name", *actions.PARAMS) if p.get(k) is not None}
     payload, code = actions.perform(ident, p["action"], {**body, "confirm": confirm}, conversation=conv["id"], proposal=pid)
     p["status"], p["result"] = ("done" if payload["ok"] else "failed"), payload["message"]
     note = (f"[The engineer approved proposal {pid}. It ran: {payload['message']}. Check whether it worked and report back.]"
