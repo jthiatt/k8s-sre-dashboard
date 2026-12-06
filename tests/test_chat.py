@@ -333,3 +333,21 @@ def test_chat_proposes_a_higher_max_for_an_hpa_at_its_limit(model):
     assert json.loads(r.headers["X-Proposal"])["status"] == "done"
     (_, method, path, body), = demo.WRITES
     assert method == "PATCH" and path.endswith("/horizontalpodautoscalers/api-gateway") and body["spec"]["maxReplicas"] == 8
+
+
+def test_a_busy_conversation_refuses_messages_and_decisions(model):
+    investigate(model)
+    cid = events(ask("why?"))[-1][1]["id"]
+    conv = chat._convs[cid]
+    before = len(conv["messages"])
+    conv["busy"].acquire()  # another tab is mid-answer
+    try:
+        assert ask("and now?", conversation=cid).status_code == 409
+        assert app.test_client().post(f"/api/chat/{cid}/proposals/p1", json={"decision": "approve"}).status_code == 409
+    finally:
+        conv["busy"].release()
+    assert len(conv["messages"]) == before and demo.WRITES == [] and conv["proposals"]["p1"]["status"] == "pending"
+    # free again once the other answer finishes
+    model.script.append(([text("Leaving it.")], "end_turn"))
+    assert app.test_client().post(f"/api/chat/{cid}/proposals/p1", json={"decision": "reject"}).status_code == 200
+    assert not conv["busy"].locked()
