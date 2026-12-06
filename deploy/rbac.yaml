@@ -24,7 +24,7 @@ rules:
     resources: [pods]
     verbs: [list]
   - apiGroups: [aquasecurity.github.io]
-    resources: [vulnerabilityreports]
+    resources: [vulnerabilityreports, configauditreports, exposedsecretreports]
     verbs: [list]
   - apiGroups: [argoproj.io]
     resources: [applications]

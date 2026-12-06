@@ -110,3 +110,13 @@ def test_phone_width_has_no_horizontal_scroll(page, base_url, route):
     go(page, base_url, route)
     expect(page.locator("#view h1").first).to_be_visible()
     assert page.evaluate("document.documentElement.scrollWidth") <= 390
+
+
+def test_security_flags_leaked_secrets_and_misconfigs(page, base_url, errors):
+    go(page, base_url, "/security")
+    expect(page.locator(".banner.secrets")).to_contain_text("secrets baked into images")
+    expect(page.locator("#sec-m tbody tr").first).to_be_visible()
+    go(page, base_url, "/w/prod-us-east-1/shop/Deployment/payments?tab=security")
+    expect(page.locator(".banner.secrets")).to_contain_text("AWS Secret Access Key")
+    expect(page.locator("#tab")).to_contain_text("Configuration")
+    assert errors == []

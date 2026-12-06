@@ -11,7 +11,7 @@ like k9s, in a browser.
 | **Overview** | What needs attention now: degraded workloads, active incidents, critical CVEs; per-cluster health, usage and cost | everything below |
 | **Workloads** | Deployments, StatefulSets, DaemonSets, CronJobs and Jobs per cluster: readiness, restarts, CPU/memory used vs requested, pods, events; a CronJob's recent runs and whether it's overdue | Kubernetes API, metrics-server |
 | **Cost** | Monthly estimate per workload, namespace and cluster; idle spend; rightsizing suggestions | requests + live usage × your prices |
-| **Security** | Image CVEs per workload, ranked by risk, with remediation steps ordered by what each one clears | [Trivy Operator](https://aquasecurity.github.io/trivy-operator/) `VulnerabilityReport`s |
+| **Security** | Image CVEs per workload, ranked by risk, with remediation steps ordered by what each one clears; failed Kubernetes security checks (root, privileged, no limits, hostPath…) with their fixes; secrets baked into images | [Trivy Operator](https://aquasecurity.github.io/trivy-operator/) `VulnerabilityReport`s, `ConfigAuditReport`s, `ExposedSecretReport`s |
 | **Pipelines** | Argo CD sync/health/history per app, joined to the GitHub Actions runs that built what's deployed | Argo CD `Application`s, GitHub API |
 | **Status** | The [k8s-health](https://github.com/jthiatt/k8s-health) status page: each service's state, 30-day uptime, incidents | Splunk Observability Cloud |
 | **Runbooks** | Searchable Markdown runbooks, linked from status services and from pod failure states | `runbooks/*.md` |

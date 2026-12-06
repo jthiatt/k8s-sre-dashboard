@@ -345,3 +345,6 @@ kbd { border: 1px solid var(--rule); border-bottom-width: 2px; border-radius: 4p
 }
 
 @media (prefers-reduced-motion: reduce) { * { scroll-behavior: auto !important; transition: none !important; } }
+
+.banner.secrets ul { list-style: none; margin: .6rem 0 0; padding: 0; display: grid; gap: .5rem; }
+.banner.secrets li .sub { overflow-wrap: anywhere; }
