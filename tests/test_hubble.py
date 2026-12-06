@@ -179,3 +179,10 @@ def test_chat_traffic_tool():
     drop = next(e for e in r["edges"] if e["dropped"])
     assert (drop["from"], drop["to"], drop["drop_reasons"]) == ("shop/search", "shop/payments", {"POLICY_DENIED": drop["flows"]})
     assert all("payments" in (m["from"] + m["to"]) for m in r["metrics_5m"])
+
+
+def test_demo_history_has_every_edge_even_quiet_ones():
+    from dashboard import demo
+    for _ in range(30):
+        fl = demo.flows("prod-us-east-1", "shop", history=300)
+        assert any(f["verdict"] == "DROPPED" and f["src"]["name"] == "search" for f in fl)  # 0.3 flows/s

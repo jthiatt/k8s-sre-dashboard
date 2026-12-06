@@ -670,8 +670,9 @@ def flows(cluster, namespace, workload=None, history=0, now=None):
     span = max(1.0, history / total / 2) if history else 1.0
     out = []
     for src, dst, port, rps, err, ms, drop in edges:
-        for _ in range(int(rps * span) + (random.random() < rps * span % 1)):
-            t, seq = now - random.random() * span, random.randrange(100)
+        n = int(rps * span) + (random.random() < rps * span % 1)
+        for i in range(max(n, 1) if history else n):  # history: every edge at least once, so quiet ones are on the map
+            t, seq = now - random.random() * (span if i else 1.0), random.randrange(100)
             s, d = _ep(src, seq), _ep(dst, seq // 3)
             proto = "UDP" if port == 53 else "TCP"
             base = {"t": t, "src": s, "dst": d, "proto": proto, "port": port, "reply": False}
