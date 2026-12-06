@@ -1,0 +1,12 @@
+{{- if and .Values.runbooks.files (not .Values.runbooks.existingConfigMap) }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "sre.fullname" . }}-runbooks
+  labels: {{- include "sre.labels" . | nindent 4 }}
+data:
+  {{- range $name, $body := .Values.runbooks.files }}
+  {{- if not (hasSuffix ".md" $name) }}{{ fail (printf "runbooks.files: %q must end in .md" $name) }}{{ end }}
+  {{ $name }}: {{ $body | quote }}
+  {{- end }}
+{{- end }}

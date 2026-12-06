@@ -1,0 +1,96 @@
+suite: deployment
+templates:
+  - templates/deployment.yaml
+set:
+  clusterName: prod-us
+tests:
+  - it: needs a cluster name
+    set:
+      clusterName: ""
+    asserts:
+      - failedTemplate: {errorPattern: "clusterName is required"}
+  - it: runs one non-root replica with a read-only filesystem and probes on /healthz
+    asserts:
+      - equal: {path: spec.replicas, value: 1}
+      - equal: {path: spec.template.spec.securityContext.runAsNonRoot, value: true}
+      - equal: {path: "spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem", value: true}
+      - equal: {path: "spec.template.spec.containers[0].securityContext.allowPrivilegeEscalation", value: false}
+      - equal: {path: "spec.template.spec.containers[0].startupProbe.httpGet.path", value: /healthz}
+      - equal: {path: "spec.template.spec.containers[0].livenessProbe.httpGet.path", value: /healthz}
+      - equal: {path: "spec.template.spec.containers[0].readinessProbe.httpGet.path", value: /healthz}
+      - equal: {path: "spec.template.spec.containers[0].resources.limits.memory", value: 512Mi}
+      - contains: {path: "spec.template.spec.containers[0].volumeMounts", content: {name: tmp, mountPath: /tmp}}
+  - it: uses the appVersion image tag unless one is set
+    chart:
+      appVersion: 1.2.3
+    asserts:
+      - equal: {path: "spec.template.spec.containers[0].image", value: "ghcr.io/jthiatt/k8s-sre-dashboard:1.2.3"}
+  - it: sets the cluster name, prices and built-in runbooks
+    set:
+      cost.cpuCoreHourly: "0.05"
+    asserts:
+      - contains: {path: "spec.template.spec.containers[0].env", content: {name: CLUSTER_NAME, value: prod-us}}
+      - contains: {path: "spec.template.spec.containers[0].env", content: {name: COST_CPU_CORE_HOURLY, value: "0.05"}}
+      - contains: {path: "spec.template.spec.containers[0].env", content: {name: RUNBOOKS_DIR, value: /app/runbooks}}
+  - it: has no token env vars or Splunk realm without them
+    asserts:
+      - notContains: {path: "spec.template.spec.containers[0].env", content: {name: SPLUNK_REALM, value: ""}, any: true}
+      - notContains:
+          path: "spec.template.spec.containers[0].env"
+          content: {name: GITHUB_TOKEN}
+          any: true
+  - it: reads tokens from an existing Secret, each optional
+    set:
+      existingSecret: tokens
+      splunk.realm: us1
+    asserts:
+      - contains:
+          path: "spec.template.spec.containers[0].env"
+          content: {name: GITHUB_TOKEN, valueFrom: {secretKeyRef: {name: tokens, key: github-token, optional: true}}}
+      - contains:
+          path: "spec.template.spec.containers[0].env"
+          content: {name: SPLUNK_API_TOKEN, valueFrom: {secretKeyRef: {name: tokens, key: splunk-api-token, optional: true}}}
+      - contains: {path: "spec.template.spec.containers[0].env", content: {name: SPLUNK_REALM, value: us1}}
+  - it: reads inline tokens from the chart's Secret
+    set:
+      github.token: ghp_x
+    release:
+      name: sre
+    asserts:
+      - contains:
+          path: "spec.template.spec.containers[0].env"
+          content: {name: GITHUB_TOKEN, valueFrom: {secretKeyRef: {name: sre-k8s-sre-dashboard, key: github-token, optional: true}}}
+  - it: mounts runbook files after the built-in ones and restarts when they change
+    set:
+      runbooks.files:
+        payments.md: "# Payments"
+    asserts:
+      - contains: {path: "spec.template.spec.containers[0].env", content: {name: RUNBOOKS_DIR, value: "/app/runbooks:/runbooks/configmap"}}
+      - contains: {path: spec.template.spec.volumes, content: {name: runbooks-configmap, configMap: {name: RELEASE-NAME-k8s-sre-dashboard-runbooks}}}
+      - exists: {path: "spec.template.metadata.annotations['checksum/runbooks']"}
+  - it: can drop the built-in runbooks and use an existing ConfigMap
+    set:
+      runbooks.builtin: false
+      runbooks.existingConfigMap: our-runbooks
+    asserts:
+      - contains: {path: "spec.template.spec.containers[0].env", content: {name: RUNBOOKS_DIR, value: /runbooks/configmap}}
+      - contains: {path: spec.template.spec.volumes, content: {name: runbooks-configmap, configMap: {name: our-runbooks}}}
+  - it: needs a repo for git-sync
+    set:
+      runbooks.gitSync.enabled: true
+    asserts:
+      - failedTemplate: {errorPattern: "runbooks.gitSync.repo is required"}
+  - it: adds a git-sync sidecar and reads its checkout
+    set:
+      runbooks.gitSync.enabled: true
+      runbooks.gitSync.repo: https://github.com/acme/runbooks
+      runbooks.gitSync.subPath: docs/runbooks/
+      runbooks.gitSync.existingSecret: git-creds
+    asserts:
+      - equal: {path: "spec.template.spec.containers[1].name", value: git-sync}
+      - contains: {path: "spec.template.spec.containers[1].args", content: --repo=https://github.com/acme/runbooks}
+      - contains:
+          path: "spec.template.spec.containers[1].env"
+          content: {name: GITSYNC_PASSWORD, valueFrom: {secretKeyRef: {name: git-creds, key: password}}}
+      - contains: {path: "spec.template.spec.containers[0].env", content: {name: RUNBOOKS_DIR, value: "/app/runbooks:/runbooks/git/root/current/docs/runbooks"}}
+      - contains: {path: "spec.template.spec.containers[0].volumeMounts", content: {name: runbooks-git, mountPath: /runbooks/git, readOnly: true}}

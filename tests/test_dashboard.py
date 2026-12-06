@@ -203,3 +203,15 @@ def test_dependabot_update_jobs_are_not_ci_runs(monkeypatch):
     rows = [{**run(i, "pull_request"), "head_branch": "dependabot/x"} for i in range(30)] + [run(30, "push"), run(31, "push")]
     got = pipelines.runs("me/busy-dependabot")["runs"]
     assert len(got) == 21 and got[-1]["id"] == 30
+
+def test_runbooks_from_several_dirs_later_wins(tmp_path, monkeypatch):
+    from dashboard import runbooks
+    base, extra = tmp_path / "base", tmp_path / "extra"
+    base.mkdir(); extra.mkdir()
+    (base / "dns.md").write_text("# Built-in DNS\n")
+    (base / "nodes.md").write_text("# Nodes\n")
+    (extra / "dns.md").write_text("---\ntitle: Our DNS\n---\n# Our DNS\n")
+    monkeypatch.setattr(runbooks, "RUNBOOKS_DIRS", [base, extra, tmp_path / "missing"])
+    assert sorted(r["title"] for r in runbooks.search("")) == ["Nodes", "Our DNS"]
+    assert runbooks.get("dns")["title"] == "Our DNS" and runbooks.get("nodes")["title"] == "Nodes"
+    assert runbooks.get("../x") is None and runbooks.get("nope") is None

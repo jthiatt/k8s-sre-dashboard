@@ -1,4 +1,5 @@
-"""Runbooks: Markdown files in RUNBOOKS_DIR (mount a ConfigMap, or git-sync your runbook repo there).
+"""Runbooks: Markdown files in RUNBOOKS_DIR, one or more directories separated by `:` (the built-in runbooks,
+a ConfigMap, a git-sync checkout). A file in a later directory replaces one with the same name in an earlier one.
 
 Optional front matter between `---` lines:
     title: CoreDNS
@@ -13,7 +14,7 @@ from pathlib import Path
 from markdown_it import MarkdownIt
 
 md = MarkdownIt("commonmark").enable("table")
-RUNBOOKS_DIR = Path(os.environ.get("RUNBOOKS_DIR", Path(__file__).resolve().parent.parent / "runbooks"))
+RUNBOOKS_DIRS = [Path(d) for d in os.environ.get("RUNBOOKS_DIR", str(Path(__file__).resolve().parent.parent / "runbooks")).split(os.pathsep) if d]
 
 
 def parse(slug, text):
@@ -31,7 +32,8 @@ def parse(slug, text):
 
 def load():
     # ponytail: re-read on every call; a few hundred small files is cheap and edits show up without a restart.
-    return [parse(p.stem, p.read_text()) for p in sorted(RUNBOOKS_DIR.glob("*.md"))]
+    files = {p.stem: p for d in RUNBOOKS_DIRS for p in sorted(d.glob("*.md"))}  # later dirs win
+    return [parse(slug, files[slug].read_text()) for slug in sorted(files)]
 
 
 def search(q=""):
@@ -59,8 +61,10 @@ def snippet(body, terms, width=160):
 
 
 def get(slug):
-    path = RUNBOOKS_DIR / f"{slug}.md"
-    if not re.fullmatch(r"[\w.-]+", slug) or not path.is_file():
+    if not re.fullmatch(r"[\w.-]+", slug):
+        return None
+    path = next((d / f"{slug}.md" for d in reversed(RUNBOOKS_DIRS) if (d / f"{slug}.md").is_file()), None)
+    if not path:
         return None
     rb = parse(slug, path.read_text())
     return {**summary(rb), "html": md.render(rb["body"])}
