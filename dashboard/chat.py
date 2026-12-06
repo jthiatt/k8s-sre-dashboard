@@ -318,14 +318,19 @@ def turn(conv, ident, can_act):
             final = s.get_final_message()
         u = final.usage
         conv["tokens"] += (u.input_tokens or 0) + (getattr(u, "cache_read_input_tokens", 0) or 0) + (u.output_tokens or 0)
-        conv["messages"].append({"role": "assistant", "content": [b.to_dict() for b in final.content]})  # unchanged, thinking included
-        if parts:
-            yield ("answer", explain.render_md("".join(parts)))
-        if final.stop_reason == "refusal":
-            raise Limit("Claude declined to continue this conversation.")
+        assistant = {"role": "assistant", "content": [b.to_dict() for b in final.content]}  # unchanged, thinking included
         uses = [b for b in final.content if b.type == "tool_use"]
         if final.stop_reason != "tool_use" or not uses:
+            conv["messages"].append(assistant)
+            if parts:
+                yield ("answer", explain.render_md("".join(parts)))
+            if final.stop_reason == "refusal":
+                raise Limit("Claude declined to continue this conversation.")
             return
+        # tool_use and its tool_results go into the history together: if the tab closes at one of the yields below,
+        # the conversation loses this step instead of keeping a tool_use without a result (every later call: 400)
+        if parts:
+            yield ("answer", explain.render_md("".join(parts)))
         results, waiting = [], False
         for b in uses:
             if b.name == "propose_action" and can_act:
@@ -344,7 +349,7 @@ def turn(conv, ident, can_act):
             out = run_tool(b.name, b.input)
             results.append({"type": "tool_result", "tool_use_id": b.id, "is_error": "error" in out if isinstance(out, dict) else False,
                             "content": json.dumps(out, default=str)[:30000]})
-        conv["messages"].append({"role": "user", "content": results})
+        conv["messages"] += [assistant, {"role": "user", "content": results}]
         if waiting:
             return
     yield ("answer", explain.render_md("_Stopped after many steps; ask me to continue if you want me to keep going._"))

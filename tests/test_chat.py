@@ -173,6 +173,18 @@ def test_investigate_runbook_propose_approve_verify(model, capsys):
     assert app.test_client().post(f"/api/chat/{cid}/proposals/p1", json={"decision": "approve"}).status_code == 409
 
 
+def test_closing_the_tab_mid_tool_use_leaves_a_valid_history(model):
+    investigate(model)
+    conv = chat.conversation(None, "me", create=True)
+    conv["messages"].append({"role": "user", "content": "why?"})
+    t = chat.turn(conv, {"user": "me", "groups": []}, True)
+    for kind, _ in t:
+        if kind == "tool":
+            break
+    t.close()  # the browser went away while the first tool ran
+    assert [m["role"] for m in conv["messages"]] == ["user"]  # no tool_use without its tool_result
+
+
 def test_reject_is_audited_and_runs_nothing(model, capsys):
     investigate(model)
     cid = events(ask("why?"))[-1][1]["id"]
