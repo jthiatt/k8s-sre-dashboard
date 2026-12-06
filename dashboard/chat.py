@@ -11,7 +11,7 @@ import threading
 import time
 import uuid
 
-from dashboard import actions, auth, explain, kube, resources, misconfig, pipelines, runbooks, status, vulns, workloads
+from dashboard import actions, auth, explain, hubble, kube, resources, misconfig, pipelines, runbooks, status, vulns, workloads
 
 MODEL = os.environ.get("CHAT_MODEL", explain.MODEL)
 MAX_TOOL_CALLS = int(os.environ.get("CHAT_MAX_TOOL_CALLS", "40"))  # per conversation
@@ -43,6 +43,9 @@ the PR link and say the fix lands once it's merged and Argo CD syncs.
   - Not managed by Argo CD: propose set-image. Set run_as_non_root only when the new image supports it (e.g. nginx \
 needs nginxinc/nginx-unprivileged). After approval, check the rollout finished and the pods are Ready.
   - Either way, Trivy re-scans on its own schedule.
+- Network symptoms (timeouts, connection refused, 5xx between services, DNS errors): use traffic. DROPPED with \
+POLICY_DENIED means a network policy blocks the path: say which policy direction is missing; never propose deleting a \
+policy. Rising 5xx or p95 on one edge points at the destination: describe it next.
 - Sizing (describe_workload has per-container requests, limits, peak usage and recommendations): propose \
 set-resources from observed usage plus headroom; never below peak usage. For an OOMKilled container, raise the memory \
 limit above the limit it died at (usage stops there, so the real peak is higher) and set the memory request to match. \
@@ -128,6 +131,16 @@ def pod_logs(cluster, namespace, pod, previous=False, tail=150, contains=None):
     return {"pod": pod, "previous": bool(previous), "lines": lines[-tail:]}
 
 
+def traffic(cluster, namespace, workload=None):
+    """Recent Hubble flows to and from a namespace or workload, as edges: who talks to whom, drops, HTTP and DNS errors."""
+    if not hubble.enabled(cluster):
+        return {"error": f"Hubble isn't configured for {cluster} (HUBBLE_RELAY_URL)"}
+    flows = hubble.recent(cluster, namespace, workload)
+    span = round(flows[-1]["t"] - flows[0]["t"], 1) if len(flows) > 1 else 0
+    return {"flows": len(flows), "seconds": span, "edges": _cap(hubble.summarize(flows, workload), 25),
+            "metrics_5m": [m for m in (hubble.metrics(cluster, namespace) or []) if not workload or workload in (m["from"].split("/")[-1], m["to"].split("/")[-1])]}
+
+
 def recent_changes(cluster=None, hours=24):
     """Argo CD syncs in the last `hours`, newest first."""
     cutoff = time.time() - float(hours or 24) * 3600
@@ -193,6 +206,10 @@ TOOLS = {
                                               contains=OPT("string", "only lines containing this"))),
     "recent_changes": (recent_changes, "Argo CD syncs in the last N hours: what changed and when.",
                        S(cluster=OPT("string", "context; omit for all"), hours=OPT("number", "look-back, default 24"))),
+    "traffic": (traffic, "Live network traffic from Hubble (Cilium) for a namespace or one workload: peers with flow counts, "
+                "dropped flows with reasons (e.g. POLICY_DENIED = a NetworkPolicy blocks it), HTTP status classes, DNS failures, "
+                "and 5-minute HTTP rate, error rate and p95 latency per edge when Prometheus has Hubble metrics.",
+                S(cluster=STR("context"), namespace=STR("namespace"), workload=OPT("string", "workload name; omit for the namespace"))),
     "security_findings": (security_findings, "Trivy findings for one workload: CVEs, top fixes, misconfigurations, exposed secrets count.", S(**WL)),
     "status_page": (status_page, "The k8s-health status page: headline, services not up, active incidents.", S()),
     "search_runbooks": (search_runbooks, "Search runbooks by symptom, service or error.", S(query=STR("words to search"))),

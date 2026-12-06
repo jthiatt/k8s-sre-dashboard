@@ -59,6 +59,7 @@ image, so on a laptop running it with `uv` is simpler.
 | Cost history, trends | `OPENCOST_URL` and/or `PROMETHEUS_URL` | one live sample, with a note saying so |
 | Security | Trivy Operator in the cluster | "not scanned" |
 | Pipelines | Argo CD Applications in the cluster; `GITHUB_TOKEN` for CI runs | apps without CI history |
+| Traffic | Cilium with Hubble Relay, `HUBBLE_RELAY_URL`; Hubble metrics in `PROMETHEUS_URL` for 5-minute rates | the section says how to configure it; edge details without 5-minute numbers |
 | Status | `SPLUNK_REALM`, `SPLUNK_API_TOKEN` (API, read) and the k8s-health agents | a setup note |
 
 ### Configuration
@@ -73,6 +74,8 @@ image, so on a laptop running it with `uv` is simpler.
 | `COST_MEM_GB_HOURLY` | `0.004237` | price per GiB-hour |
 | `RIGHTSIZE_HEADROOM` | `1.3` | suggested request = usage × this |
 | `OPENCOST_URL` | – | OpenCost's API (`http://opencost.opencost:9003`), or `context=url,context=url` for one per cluster |
+| `HUBBLE_RELAY_URL` | in a pod: `hubble-relay.kube-system.svc:80` | Hubble Relay's gRPC address (plaintext), same per-cluster form as `PROMETHEUS_URL` |
+| `TRAFFIC_MAX_STREAMS` | `20` | live Traffic streams open at once (each holds a relay connection) |
 | `PROMETHEUS_URL` | – | Prometheus with cAdvisor metrics (`http://prometheus-server.monitoring`), same per-cluster form |
 | `HISTORY_CACHE_SECONDS` | `600` | how long OpenCost/Prometheus results are reused |
 | `GITHUB_TOKEN` | – | read access to Actions on your repos; without it, public repos only at 60 requests/hour |
@@ -251,6 +254,35 @@ action runs, Claude checks whether it worked.
 Conversations are kept in memory for 4 hours, belong to the person who started them, and stop at
 `CHAT_MAX_TOOL_CALLS` tool calls or `CHAT_MAX_TOKENS` tokens. The instructions and tool definitions are cached.
 
+### Traffic
+
+**Traffic** (`7`, or `:traffic checkout`) and each workload's **Traffic** tab show live flows from Hubble for a
+namespace or one workload:
+- **A service map:** workloads as nodes, with peers outside the namespace (other namespaces, DNS, the host, the
+  internet by DNS name) as outlined nodes. Edges are drawn client → server, thicker for more flows, amber when 5xx
+  responses reach 1% and red and dashed when flows are dropped. Dots travel along the edges as flows arrive (not with
+  reduced motion). Hover or focus an edge or node for its numbers; click a workload to open its Traffic tab.
+- **Flows/s, dropped/s, HTTP 5xx and p95 latency** over the last 60 seconds.
+- **A live flow table** (pause, show only drops, HTTP errors or DNS failures, filter by text), and **Connections**,
+  the map as a table, with 5-minute request rate, error rate, p95 latency and drops/s per edge from Hubble's
+  Prometheus metrics when they exist.
+
+The chat has a `traffic` tool too, so it can tell a NetworkPolicy drop (`POLICY_DENIED`) from a failing service.
+
+Hubble needs:
+- **Relay:** `hubble.relay.enabled=true`. In a pod, the dashboard dials `hubble-relay.kube-system.svc:80`; allow that in
+  any NetworkPolicy around the dashboard. From a laptop: `kubectl port-forward -n kube-system svc/hubble-relay 4245:80`
+  and `HUBBLE_RELAY_URL=localhost:4245`.
+- **HTTP details:** Hubble only sees requests that go through Cilium's proxy, which an L7 rule turns on (see
+  [examples/traffic-lab.yaml](examples/traffic-lab.yaml)). Note that Envoy retries some 5xx responses, so random
+  failures can be hidden.
+- **Metrics** (optional): `hubble.metrics.enabled` with
+  `httpV2:labelsContext=source_namespace,source_workload,destination_namespace,destination_workload` and
+  `drop:sourceContext=workload-name;destinationContext=workload-name`, scraped by the Prometheus in `PROMETHEUS_URL`.
+
+The protobuf messages in `dashboard/hubble_pb` are generated from Cilium's API; `dashboard/hubble_pb/__init__.py`
+says how to regenerate them.
+
 ### Merged logs
 
 `logs <workload>` (or **All pods' logs** on a workload) streams every pod and container in one view, each line tagged
@@ -285,7 +317,7 @@ A container with a limit and no request is counted at its limit, as Kubernetes s
 ## Keyboard
 
 `:` command line (`wl checkout`, `logs payments` (every pod; a pod name for one), `rb dns`, `ctx staging`, `ns shop`) · `/` filter ·
-`0`–`6` sections · `j`/`k` move · `Enter` open · `l` logs for the selected row · `Esc` back · `?` help
+`0`–`7` sections · `j`/`k` move · `Enter` open · `l` logs for the selected row · `Esc` back · `?` help
 
 ## Runbooks
 

@@ -234,7 +234,7 @@ views.workload = async ([cluster, ns, kind, name], q) => {
   const vs = w.vuln_summary;
   const tabs = [...(w.batch?.runs ? [["runs", "Runs", w.batch.runs.length]] : []), ["pods", "Pods", w.pods.length], ["events", "Events", w.events.length], ...(w.resources ? [["resources", "Resources", w.resources.oom ? "!" : null]] : []), ["cost", "Cost"],
     ["security", "Security", vs.scanned || w.misconfig ? vs.counts.CRITICAL + vs.counts.HIGH + w.exposed_secrets.length + (w.misconfig?.counts.CRITICAL || 0) + (w.misconfig?.counts.HIGH || 0) : null], ["pipeline", "Pipeline"],
-    ["runbooks", "Runbooks", w.runbooks.length], ["spec", "Spec"]];
+    ["runbooks", "Runbooks", w.runbooks.length], ...(me?.traffic?.includes(cluster) ? [["traffic", "Traffic"]] : []), ["spec", "Spec"]];
   draw(view, html`
     <div class="crumbs"><a href="#/workloads?ctx=${enc(cluster)}">${cluster}</a> / ${ns} / ${kind}</div>
     <div class="head"><div><h1 class="name">${name}</h1><p>${st(w.health)} <span class="muted">· ${readyText(w)}${w.batch?.schedule ? html` · <code>${w.batch.schedule}</code> · last success ${w.batch.last_success ? `${since(w.batch.last_success)} ago` : "never"}` : ` · up ${dur(w.age)}`}${w.argo_app ? ` · Argo app ${w.argo_app}` : ""}</span></p></div>
@@ -257,7 +257,7 @@ views.workload = async ([cluster, ns, kind, name], q) => {
     <div id="tab"></div>`);
   $$("[data-tab]").forEach((b) => b.addEventListener("click", () => history.replaceState(null, "", `${wlHref(w, b.dataset.tab)}`) || render()));
   const el = $("#tab");
-  ({
+  const tabResult = ({
     runs: () => makeTable(el, [
       { id: "name", label: "Job", sort: (r) => r.started || "", cell: (r) => html`<span class="name">${r.name}</span>` },
       { id: "state", label: "Result", sort: (r) => r.state, cell: (r) => html`${st({ Complete: "success", Failed: "failure", Running: "in_progress" }[r.state], r.state)}${r.reason ? html`<div class="sub reason-bad">${r.reason}</div>` : ""}` },
@@ -299,8 +299,9 @@ views.workload = async ([cluster, ns, kind, name], q) => {
       <dt>Limits</dt><dd class="mono">cpu ${w.cpu_limit ? fmtCpu(w.cpu_limit) : "none"}, memory ${w.mem_limit ? fmtMem(w.mem_limit) : "none"}</dd>
       <dt>Labels</dt><dd>${Object.entries(w.labels).map(([k, v]) => html`<div class="mono sub">${k}=${v}</div>`)}</dd>
       <dt>Conditions</dt><dd>${w.conditions.length ? w.conditions.map((c) => html`<div>${st(c.status === "True" ? "healthy" : "degraded", c.type)} <span class="muted">${c.message}</span></div>`) : "–"}</dd></dl>`),
+    traffic: () => trafficPanel(el, { cluster, namespace: ns, workload: name }),
   })[tab]?.();
-  return { target: { cluster, namespace: ns, kind, name, replicas: w.desired } };
+  return { target: { cluster, namespace: ns, kind, name, replicas: w.desired }, cleanup: tabResult?.stop };
 };
 
 function costPanel(w) {
@@ -727,6 +728,271 @@ views.logs = async ([cluster, ns, a, b], q) => {
 };
 
 // ---------- router ----------
+// ---------- traffic: live Hubble flows (#35) ----------
+const TWINDOW = 60, TMAX = 6000, COLW = 230, ROWH = 64, NODEW = 168, NODEH = 40;
+const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)");
+const rate = (n, secs) => n / Math.max(1, secs);
+const fmtRate = (r) => r == null ? "–" : r >= 100 ? Math.round(r).toString() : r >= 10 ? r.toFixed(1) : r.toFixed(2);
+const errPct = (x) => x == null ? "–" : `${(x * 100).toFixed(x < 0.1 ? 1 : 0)}%`;
+const p95 = (xs) => { if (!xs.length) return null; const s = [...xs].sort((a, b) => a - b); return s[Math.min(s.length - 1, Math.floor(s.length * 0.95))]; };
+
+function trafficPanel(el, { cluster, namespace, workload }) {
+  const nodeId = (e) => e.ns ? (e.ns === namespace ? e.name : `${e.ns}/${e.name}`) : e.name;
+  const fullId = (e) => e.ns ? `${e.ns}/${e.name}` : e.name;  // matches the server's metric keys
+  let flows = [], metrics = new Map(), paused = false, started = Date.now() / 1000, sig = "", es, ended = false;
+  const ui = { verdict: "all", q: "", tab: "flows" };
+  draw(el, html`
+    <div class="traffic">
+      <dl class="figures" id="t-figs"></dl>
+      <div class="t-bar"><span id="t-live" class="t-live">Connecting to Hubble…</span>
+        <span class="t-legend" aria-label="Legend"><span><svg width="26" height="8"><line x1="0" y1="4" x2="26" y2="4" class="t-ok"/></svg>Forwarded</span>
+          <span><svg width="26" height="8"><line x1="0" y1="4" x2="26" y2="4" class="t-err"/></svg>HTTP 5xx ≥ 1%</span>
+          <span><svg width="26" height="8"><line x1="0" y1="4" x2="26" y2="4" class="t-drop"/></svg>Dropped</span></span>
+        <button type="button" class="btn" id="t-pause" aria-pressed="false">Pause</button></div>
+      <div class="t-map" id="t-map"><p class="muted">Waiting for flows in the last ${TWINDOW}s…</p></div>
+      <div class="tabs" role="tablist"><button role="tab" data-ttab="flows" aria-selected="true">Flows</button><button role="tab" data-ttab="conns" aria-selected="false">Connections</button></div>
+      <div class="filters" id="t-filters">${html`<select id="t-verdict" aria-label="Show"><option value="all">All flows</option><option value="dropped">Dropped</option><option value="http-err">HTTP errors</option><option value="dns-err">DNS failures</option></select>`}
+        <input class="filter" id="t-q" type="search" placeholder="Filter by workload, pod, IP, path" aria-label="Filter flows"></div>
+      <div id="t-list"></div>
+    </div>`);
+  const map = $("#t-map", el), list = $("#t-list", el), live = $("#t-live", el);
+  const tip = document.createElement("div"); tip.className = "t-tip"; tip.hidden = true;
+  const conns = makeTable(list, [
+    { id: "from", label: "From", sort: (r) => r.from, cell: (r) => html`<span class="name">${r.from}</span>` },
+    { id: "to", label: "To", sort: (r) => r.to, cell: (r) => html`<span class="name">${r.to}</span><div class="sub">${r.ports.join(", ")}</div>` },
+    { id: "rate", label: "Flows/s", cls: "num", sort: (r) => r.rate, cell: (r) => fmtRate(r.rate) },
+    { id: "dropped", label: "Dropped", cls: "num", sort: (r) => r.dropped, cell: (r) => r.dropped ? html`<span class="badge CRITICAL">${r.dropped}</span> <span class="sub">${Object.keys(r.drops).join(", ")}</span>` : "0" },
+    { id: "http", label: "HTTP 2xx / 4xx / 5xx", cls: "num", sort: (r) => r.http["5xx"] || 0, cell: (r) => `${r.http["2xx"] || 0} / ${r.http["4xx"] || 0} / ${r.http["5xx"] || 0}` },
+    { id: "p95", label: "p95", cls: "num", sort: (r) => r.p95 ?? -1, cell: (r) => r.p95 == null ? "–" : `${Math.round(r.p95)} ms` },
+    { id: "m", label: "5 min (Prometheus)", opt: true, sort: (r) => r.m?.rps ?? -1, cell: (r) => r.m && (r.m.rps || r.m.drops_ps) ? html`${fmtRate(r.m.rps)} req/s · ${errPct(r.m.rps ? r.m.errors_rps / r.m.rps : null)} 5xx${r.m.p95_ms != null ? ` · p95 ${Math.round(r.m.p95_ms)} ms` : ""}${r.m.drops_ps ? ` · ${fmtRate(r.m.drops_ps)} drops/s` : ""}` : html`<span class="muted">–</span>` },
+  ], { initialSort: { id: "rate", dir: "desc" }, empty: "No connections in the last minute." });
+
+  const edgesOf = (fs) => {
+    const E = new Map(), N = new Map();
+    for (const f of fs) {
+      const [s, d] = f.reply ? [f.dst, f.src] : [f.src, f.dst];
+      const a = nodeId(s), b = nodeId(d);
+      if (a === b) continue;
+      for (const [id, ep] of [[a, s], [b, d]]) {
+        if (!N.has(id)) N.set(id, { id, ep, other: !!ep.ns && ep.ns !== namespace });
+        else if (!N.get(id).ep.kind && ep.kind) N.get(id).ep = ep;  // proxied flows lack the workload kind
+      }
+      const k = `${a}→${b}`;
+      const e = E.get(k) || E.set(k, { key: k, from: a, to: b, fromFull: fullId(s), toFull: fullId(d), n: 0, dropped: 0, drops: {}, http: {}, ms: [], ports: new Set() }).get(k);
+      e.n++;
+      if (f.port) e.ports.add(`${f.port}/${f.proto}`);
+      if (f.verdict === "DROPPED") { e.dropped++; e.drops[f.drop] = (e.drops[f.drop] || 0) + 1; }
+      if (f.http?.code) { const c = `${Math.floor(f.http.code / 100)}xx`; e.http[c] = (e.http[c] || 0) + 1; if (f.http.ms != null) e.ms.push(f.http.ms); }
+    }
+    const secs = Math.min(TWINDOW, Date.now() / 1000 - started);
+    for (const e of E.values()) {
+      const total = Object.values(e.http).reduce((a, b) => a + b, 0);
+      e.rate = rate(e.n, secs); e.errRatio = total ? (e.http["5xx"] || 0) / total : 0; e.p95 = p95(e.ms); e.ports = [...e.ports].slice(0, 3);
+      e.m = metrics.get(`${e.fromFull}→${e.toFull}`);
+      if (e.m?.rps && e.m.errors_rps / e.m.rps > e.errRatio) e.errRatio = e.m.errors_rps / e.m.rps;
+      e.cls = e.dropped ? "t-drop" : e.errRatio >= 0.01 ? "t-err" : "t-ok";
+    }
+    return { E: [...E.values()], N };
+  };
+
+  const layout = (N, E) => {
+    const ids = [...N.keys()].sort(), inn = new Map(ids.map((i) => [i, []])), rank = new Map();
+    E.forEach((e) => inn.get(e.to).push(e.from));
+    const r = (id, path) => {  // longest path from a source; a cycle stops where it closes
+      if (rank.has(id)) return rank.get(id);
+      if (path.has(id)) return 0;
+      path.add(id);
+      const v = Math.max(-1, ...inn.get(id).map((p) => r(p, path))) + 1;
+      path.delete(id); rank.set(id, v); return v;
+    };
+    ids.forEach((id) => r(id, new Set()));
+    const cols = [];
+    ids.forEach((id) => (cols[rank.get(id)] ||= []).push(id));
+    const pos = new Map(), row = new Map();
+    cols.forEach((c, x) => {  // order each column by where its callers sit (fewer crossings), then by name
+      const bary = (id) => { const ys = inn.get(id).filter((p) => row.has(p)).map((p) => row.get(p)); return ys.length ? ys.reduce((a, b) => a + b, 0) / ys.length : Infinity; };
+      c.sort((a, b) => bary(a) - bary(b) || (a < b ? -1 : 1)).forEach((id, y) => { row.set(id, y); pos.set(id, { x: 16 + x * COLW, y: 16 + y * ROWH }); });
+    });
+    return { pos, w: 16 + cols.length * COLW - (COLW - NODEW) + 16, h: 16 + Math.max(...cols.map((c) => c.length)) * ROWH };
+  };
+  const pathOf = (a, b) => {
+    const x1 = a.x + NODEW, y1 = a.y + NODEH / 2, x2 = b.x, y2 = b.y + NODEH / 2;
+    if (x2 > x1) { const dx = (x2 - x1) / 2; return `M${x1},${y1} C${x1 + dx},${y1} ${x2 - dx},${y2} ${x2},${y2}`; }
+    const ax = a.x + NODEW / 2, bx = b.x + NODEW / 2, low = Math.max(a.y, b.y) + NODEH + 28;  // backwards: loop underneath
+    return `M${ax},${a.y + NODEH} C${ax},${low} ${bx},${low} ${bx},${b.y + NODEH}`;
+  };
+  const width = (r) => 1.5 + Math.min(6, Math.log2(1 + r) * 1.5);
+  const label = (e) => `${e.from} to ${e.to}: ${fmtRate(e.rate)} flows/s${e.dropped ? `, ${e.dropped} dropped (${Object.keys(e.drops).join(", ")})` : ""}${e.errRatio ? `, ${errPct(e.errRatio)} HTTP 5xx` : ""}`;
+  let layoutState = null, edgeIdx = new Map();
+
+  const tipFor = (e) => html`<div class="t-tip-v">${fmtRate(e.rate)} <small>flows/s</small></div>
+    <div class="t-tip-h">${e.from} → ${e.to}${e.ports.length ? ` · ${e.ports.join(", ")}` : ""}</div>
+    ${e.dropped ? html`<div><strong>${e.dropped}</strong> dropped: ${Object.entries(e.drops).map(([k, v]) => `${k} ×${v}`).join(", ")}</div>` : ""}
+    ${Object.keys(e.http).length ? html`<div>HTTP ${["2xx", "3xx", "4xx", "5xx"].filter((c) => e.http[c]).map((c) => `${c} ${e.http[c]}`).join(" · ")}${e.p95 != null ? ` · p95 ${Math.round(e.p95)} ms` : ""}</div>` : ""}
+    ${e.m && (e.m.rps || e.m.drops_ps) ? html`<div class="sub">Last 5 min: ${fmtRate(e.m.rps)} req/s, ${errPct(e.m.rps ? e.m.errors_rps / e.m.rps : 0)} 5xx${e.m.p95_ms != null ? `, p95 ${Math.round(e.m.p95_ms)} ms` : ""}${e.m.drops_ps ? `, ${fmtRate(e.m.drops_ps)} drops/s` : ""}</div>` : ""}`;
+  const showTip = (target, content) => {
+    draw(tip, content); tip.hidden = false;
+    const m = map.getBoundingClientRect(), t = target.getBoundingClientRect();
+    tip.style.left = `${Math.min(m.width - 280, Math.max(0, t.left - m.left + t.width / 2 - 140 + map.scrollLeft))}px`;
+    tip.style.top = `${t.bottom - m.top + 6 + map.scrollTop}px`;
+  };
+
+  const drawMap = ({ E, N }) => {
+    if (!E.length) { sig = ""; draw(map, html`<p class="muted">No flows in the last ${TWINDOW}s${workload ? ` to or from ${workload}` : ""}.</p>`); return; }
+    const s = [...N.keys()].sort().join("|") + "#" + E.map((e) => e.key).sort().join("|");
+    if (s !== sig) {
+      sig = s; layoutState = layout(N, E);
+      const { pos, w, h } = layoutState;
+      draw(map, html`<svg class="t-svg" width="100%" style="max-width:${w}px" viewBox="0 0 ${w} ${h + 40}" role="group" aria-label="Service map: ${N.size} endpoints, ${E.length} connections">
+        <defs>${["t-ok", "t-err", "t-drop"].map((c) => raw(`<marker id="m-${c}" viewBox="0 0 8 8" refX="7" refY="4" markerUnits="userSpaceOnUse" markerWidth="9" markerHeight="9" orient="auto-start-reverse"><path d="M0,0 L8,4 L0,8 z" class="${c}-head"/></marker>`))}</defs>
+        <g class="t-edges">${E.map((e) => { const d = pathOf(pos.get(e.from), pos.get(e.to)); return html`<g data-edge="${e.key}">
+          <path class="t-line ${e.cls}" d="${d}" stroke-width="${width(e.rate)}" marker-end="url(#m-${e.cls})"/>
+          <path class="t-hit" d="${d}" tabindex="0" role="img" aria-label="${label(e)}"/></g>`; })}</g>
+        <g class="t-pulses"></g>
+        <g class="t-nodes">${[...N.values()].map((n) => { const p = pos.get(n.id), ext = !n.ep.ns, focus = n.ep.ns === namespace && n.ep.name === workload;
+          const sub = ext ? (n.ep.ext === "world" ? "outside the cluster" : "cluster") : n.other ? n.ep.ns : n.ep.kind || "";
+          return html`<g class="t-node ${ext ? "ext" : ""} ${n.other ? "other" : ""} ${focus ? "focus" : ""}" data-node="${n.id}" transform="translate(${p.x},${p.y})" tabindex="0"
+            role="${n.ep.ns ? "link" : "img"}" aria-label="${n.id}${sub ? `, ${sub}` : ""}">
+            <rect width="${NODEW}" height="${NODEH}" rx="6"/><text x="10" y="17" class="t-name">${n.ep.name.length > 22 ? `${n.ep.name.slice(0, 21)}…` : n.ep.name}</text>
+            <text x="10" y="31" class="t-sub">${sub}</text></g>`; })}</g></svg>`);
+      map.appendChild(tip);
+      edgeIdx = new Map(E.map((e) => [e.key, e]));
+    } else {
+      edgeIdx = new Map(E.map((e) => [e.key, e]));
+      for (const e of E) {
+        const g = map.querySelector(`[data-edge="${CSS.escape(e.key)}"]`), line = g.firstElementChild;
+        line.setAttribute("class", `t-line ${e.cls}`); line.setAttribute("stroke-width", width(e.rate)); line.setAttribute("marker-end", `url(#m-${e.cls})`);
+        g.lastElementChild.setAttribute("aria-label", label(e));
+      }
+    }
+  };
+  const pulse = (batch) => {
+    if (reduceMotion.matches || !layoutState || paused) return;
+    const g = map.querySelector(".t-pulses"); if (!g) return;
+    for (const f of batch.filter((f) => !f.reply).slice(-40)) {
+      const a = nodeId(f.src), b = nodeId(f.dst), e = edgeIdx.get(`${a}→${b}`);
+      if (!e) continue;
+      const c = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+      c.setAttribute("r", "3"); c.setAttribute("class", `t-pulse ${f.verdict === "DROPPED" ? "t-drop" : f.http?.code >= 500 ? "t-err" : "t-ok"}`);
+      c.style.offsetPath = `path("${map.querySelector(`[data-edge="${CSS.escape(e.key)}"] .t-line`).getAttribute("d")}")`;
+      c.style.animationDelay = `${Math.random() * 0.8}s`;
+      c.addEventListener("animationend", () => c.remove());
+      g.appendChild(c);
+    }
+  };
+
+  const shown = (f) => (ui.verdict === "all" || (ui.verdict === "dropped" && f.verdict === "DROPPED") || (ui.verdict === "http-err" && f.http?.code >= 400)
+    || (ui.verdict === "dns-err" && f.dns?.rcode)) && (!ui.q || JSON.stringify([f.src, f.dst, f.summary]).toLowerCase().includes(ui.q));
+  const who = (e) => e.ns ? html`<span class="name">${e.name}</span><div class="sub">${e.pod || ""}${e.ns !== namespace ? ` · ${e.ns}` : ""}</div>` : html`<span class="muted">${e.name}</span>${e.ip && e.ip !== e.name ? html`<div class="sub">${e.ip}</div>` : ""}`;
+  const drawFlows = () => {
+    const rows = flows.filter(shown).slice(-200).reverse();
+    draw(list, html`<div class="table-wrap"><table class="t-flows"><thead><tr><th>Time</th><th>Source</th><th>Destination</th><th>Port</th><th>What</th><th>Verdict</th></tr></thead><tbody>
+      ${rows.length ? rows.map((f) => html`<tr class="${f.verdict === "DROPPED" ? "t-row-drop" : f.http?.code >= 500 ? "t-row-err" : ""}">
+        <td class="mono">${new Date(f.t * 1000).toLocaleTimeString([], { hour12: false })}</td><td>${who(f.src)}</td><td>${who(f.dst)}</td>
+        <td class="mono">${f.port ? `${f.port}/${f.proto}` : f.proto}${f.reply ? html`<div class="sub">reply</div>` : ""}</td><td class="wrap mono">${f.summary}</td>
+        <td>${f.verdict === "DROPPED" ? html`<span class="badge CRITICAL">dropped</span> <span class="sub">${f.drop}</span>` : f.http?.code >= 500 ? html`<span class="badge HIGH">${f.http.code}</span>` : html`<span class="muted">${f.verdict.toLowerCase()}</span>`}</td></tr>`)
+        : html`<tr><td colspan="6" class="empty">${flows.length ? "No flows match." : "No flows yet."}</td></tr>`}</tbody></table></div>`);
+  };
+  const drawFigs = (fs) => {
+    const secs = Math.min(TWINDOW, Date.now() / 1000 - started), resp = fs.filter((f) => f.http?.code), ms = resp.map((f) => f.http.ms).filter((x) => x != null);
+    const drops = fs.filter((f) => f.verdict === "DROPPED").length, errs = resp.filter((f) => f.http.code >= 500).length;
+    draw($("#t-figs", el), html`<div><dt>Flows/s</dt><dd>${fmtRate(rate(fs.length, secs))}</dd></div>
+      <div><dt>Dropped/s</dt><dd>${drops ? html`<span class="down-text">${fmtRate(rate(drops, secs))}</span>` : "0"}</dd></div>
+      <div><dt>HTTP 5xx</dt><dd>${resp.length ? errPct(errs / resp.length) : "–"}<small> of ${resp.length.toLocaleString()} responses</small></dd></div>
+      <div><dt>HTTP p95 latency</dt><dd>${ms.length ? `${Math.round(p95(ms))}` : "–"}<small>${ms.length ? " ms" : ""}</small></dd></div>`);
+  };
+  const refresh = () => {
+    const now = Date.now() / 1000;
+    flows = flows.filter((f) => f.t > now - TWINDOW).slice(-TMAX);
+    const g = edgesOf(flows);
+    drawFigs(flows); drawMap(g);
+    if (ui.tab === "flows") drawFlows();
+    else conns.set(g.E.map((e) => ({ ...e })));
+  };
+
+  es = new EventSource(`/api/traffic/${enc(cluster)}/${enc(namespace)}${workload ? `?workload=${enc(workload)}` : ""}`);
+  es.addEventListener("hello", (e) => { const d = JSON.parse(e.data); live.textContent = `Live · ${d.demo ? "demo flows" : "Hubble"} · ${namespace}${workload ? ` / ${workload}` : ""} · last ${TWINDOW}s`; live.classList.add("on"); });
+  es.addEventListener("flows", (e) => {
+    const batch = JSON.parse(e.data);
+    flows.push(...batch);
+    if (flows.length > TMAX * 1.5) flows = flows.slice(-TMAX);
+    if (!paused) { refresh(); pulse(batch); }
+    else $("#t-pause", el).textContent = `Resume (${flows.length.toLocaleString()} buffered)`;
+  });
+  es.addEventListener("metrics", (e) => { metrics = new Map((JSON.parse(e.data) || []).map((m) => [`${m.from}→${m.to}`, m])); });
+  es.addEventListener("error", (e) => {
+    if (ended) return;
+    if (e.data) { ended = true; es.close(); live.classList.remove("on"); draw(live, html`<span class="err-text">Hubble: ${JSON.parse(e.data)}</span>`); }
+    else if (es.readyState === EventSource.CONNECTING) { live.classList.remove("on"); live.textContent = "Reconnecting to Hubble…"; }
+  });
+
+  $("#t-pause", el).addEventListener("click", (e) => {
+    paused = !paused; e.currentTarget.setAttribute("aria-pressed", String(paused)); e.currentTarget.textContent = paused ? "Resume" : "Pause";
+    live.classList.toggle("on", !paused); if (!paused) refresh();
+  });
+  $("#t-verdict", el).addEventListener("change", (e) => { ui.verdict = e.target.value; refresh(); });
+  $("#t-q", el).addEventListener("input", (e) => { ui.q = e.target.value.trim().toLowerCase(); if (ui.tab === "flows") drawFlows(); });
+  $$("[data-ttab]", el).forEach((b) => b.addEventListener("click", () => {
+    ui.tab = b.dataset.ttab; $$("[data-ttab]", el).forEach((x) => x.setAttribute("aria-selected", String(x === b)));
+    $("#t-filters", el).hidden = ui.tab !== "flows"; refresh();
+  }));
+  const edgeOf = (t) => edgeIdx.get(t.closest("[data-edge]")?.dataset.edge);
+  const onEnter = (ev) => {
+    const hit = ev.target.closest?.(".t-hit"), nodeEl = ev.target.closest?.(".t-node");
+    if (hit && edgeOf(hit)) { hit.previousElementSibling.classList.add("hover"); showTip(hit, tipFor(edgeOf(hit))); }
+    else if (nodeEl) {
+      const id = nodeEl.dataset.node, ins = [...edgeIdx.values()].filter((e) => e.to === id), outs = [...edgeIdx.values()].filter((e) => e.from === id);
+      const sum = (es, k) => es.reduce((a, e) => a + e[k], 0);
+      showTip(nodeEl, html`<div class="t-tip-v">${fmtRate(sum(ins, "rate"))} <small>in</small> · ${fmtRate(sum(outs, "rate"))} <small>out flows/s</small></div>
+        <div class="t-tip-h">${id}</div>${sum(ins, "dropped") + sum(outs, "dropped") ? html`<div><strong>${sum(ins, "dropped") + sum(outs, "dropped")}</strong> dropped</div>` : ""}
+        ${nodeEl.getAttribute("role") === "link" ? html`<div class="sub">Click or Enter to open its traffic</div>` : ""}`);
+    }
+  };
+  const onLeave = (ev) => { ev.target.closest?.(".t-hit")?.previousElementSibling.classList.remove("hover"); tip.hidden = true; };
+  map.addEventListener("pointerover", onEnter); map.addEventListener("focusin", onEnter);
+  map.addEventListener("pointerout", onLeave); map.addEventListener("focusout", onLeave);
+  const open = (ev) => {
+    const n = ev.target.closest?.(".t-node[role=link]"); if (!n) return;
+    const f = flows.find((f) => [f.src, f.dst].some((e) => nodeId(e) === n.dataset.node && e.ns));
+    const ep = [f.src, f.dst].find((e) => nodeId(e) === n.dataset.node);
+    go(ep.kind ? `${wlHref({ cluster, namespace: ep.ns, kind: ep.kind, name: ep.name }, "traffic")}` : `#/traffic?cluster=${enc(cluster)}&ns=${enc(ep.ns)}&workload=${enc(ep.name)}`);
+  };
+  map.addEventListener("click", open);
+  map.addEventListener("keydown", (ev) => { if (ev.key === "Enter") open(ev); });
+  const tick = setInterval(() => !paused && !document.hidden && flows.length && refresh(), 5000);  // ages out old flows when traffic stops
+  return { stop: () => { ended = true; es.close(); clearInterval(tick); } };
+}
+
+views.traffic = async (_, q) => {
+  const clusters = me?.traffic || [];
+  if (!clusters.length) {
+    draw(view, html`<div class="head"><div><h1>Traffic</h1></div></div><p class="empty">No Hubble Relay is configured. Set <code>HUBBLE_RELAY_URL</code> (e.g. after
+      <code>kubectl port-forward -n kube-system svc/hubble-relay 4245:80</code>, <code>HUBBLE_RELAY_URL=localhost:4245</code>).</p>`);
+    return;
+  }
+  const cluster = clusters.includes(q.get("cluster")) ? q.get("cluster") : clusters.includes(state.cluster) ? state.cluster : clusters[0];
+  if (!cache.workloads) await loadWorkloads();
+  const counts = {};
+  cache.workloads.filter((w) => w.cluster === cluster).forEach((w) => { counts[w.namespace] = (counts[w.namespace] || 0) + 1; });
+  const namespaces = Object.keys(counts).sort();
+  const busiest = Object.entries(counts).filter(([n]) => !/^kube-|^cilium|^monitoring$/.test(n)).sort((a, b) => b[1] - a[1])[0]?.[0];
+  const ns = q.get("ns") || (state.ns && counts[state.ns] ? state.ns : busiest || namespaces[0] || "default");
+  const workload = q.get("workload") || "";
+  const names = cache.workloads.filter((w) => w.cluster === cluster && w.namespace === ns).map((w) => w.name).sort();
+  const nav = (patch) => go(`#/traffic?${new URLSearchParams({ cluster, ns, ...(workload ? { workload } : {}), ...patch })}`.replace(/&workload=(&|$)/, "$1"));
+  draw(view, html`<div class="head"><div><h1>Traffic</h1><p class="muted">Live flows from Hubble: who talks to whom, what's dropped, and HTTP errors and latency.</p></div>
+    <div class="filters">
+      <select id="tv-cluster" aria-label="Cluster">${clusters.map((c) => html`<option ${c === cluster ? raw("selected") : ""}>${c}</option>`)}</select>
+      <select id="tv-ns" aria-label="Namespace">${(namespaces.includes(ns) ? namespaces : [ns, ...namespaces]).map((n) => html`<option ${n === ns ? raw("selected") : ""}>${n}</option>`)}</select>
+      <select id="tv-wl" aria-label="Workload"><option value="">All workloads</option>${names.map((n) => html`<option ${n === workload ? raw("selected") : ""}>${n}</option>`)}</select></div></div>
+    <div id="tv"></div>`);
+  $("#tv-cluster").addEventListener("change", (e) => go(`#/traffic?cluster=${enc(e.target.value)}`));
+  $("#tv-ns").addEventListener("change", (e) => go(`#/traffic?cluster=${enc(cluster)}&ns=${enc(e.target.value)}`));
+  $("#tv-wl").addEventListener("change", (e) => nav({ workload: e.target.value }));
+  const p = trafficPanel($("#tv"), { cluster, namespace: ns, workload: workload || null });
+  return { cleanup: p.stop };
+};
+
 const routes = [
   [/^\/?$/, "overview", "overview"], [/^\/workloads$/, "workloads", "workloads"],
   [/^\/w\/([^/]+)\/([^/]+)\/([^/]+)\/([^/]+)$/, "workload", "workloads"],
@@ -734,7 +1000,7 @@ const routes = [
   [/^\/logs\/([^/]+)\/([^/]+)\/(Deployment|StatefulSet|DaemonSet|CronJob|Job)\/([^/]+)$/, "logs", "workloads"],
   [/^\/cost$/, "cost", "cost"], [/^\/security$/, "security", "security"],
   [/^\/pipelines$/, "pipelines", "pipelines"], [/^\/pipelines\/([^/]+)\/([^/]+)$/, "pipeline", "pipelines"],
-  [/^\/status$/, "status", "status"], [/^\/runbooks$/, "runbooks", "runbooks"], [/^\/runbooks\/([^/]+)$/, "runbook", "runbooks"],
+  [/^\/traffic$/, "traffic", "traffic"], [/^\/status$/, "status", "status"], [/^\/runbooks$/, "runbooks", "runbooks"], [/^\/runbooks\/([^/]+)$/, "runbook", "runbooks"],
 ];
 let current = {}, timer = null, seq = 0;
 
@@ -776,6 +1042,7 @@ const COMMANDS = [
   { name: "cost", alias: ["$", "spend"], hint: "Cost and rightsizing", run: () => go("#/cost") },
   { name: "security", alias: ["sec", "vulns", "cve"], hint: "Vulnerabilities", run: () => go("#/security") },
   { name: "pipelines", alias: ["pipe", "argo", "ci", "deploys"], hint: "Argo CD and GitHub Actions", run: () => go("#/pipelines") },
+  { name: "traffic", alias: ["tr", "net", "hubble", "flows"], hint: "Live traffic from Hubble (the rest: a workload)", run: (a) => go(`#/traffic${a ? `?workload=${enc(a)}` : ""}`) },
   { name: "status", alias: ["st", "health"], hint: "Service status and incidents", run: () => go("#/status") },
   { name: "runbook", alias: ["rb", "runbooks", "help-me"], hint: "Search runbooks", run: (a) => go(`#/runbooks${a ? `?q=${enc(a)}` : ""}`) },
   { name: "ctx", alias: ["context", "cluster"], hint: "Switch cluster (or all)", run: (a) => { setContext(!a || a === "all" ? "" : a); render(); } },
@@ -876,7 +1143,7 @@ document.addEventListener("keydown", (e) => {
     state.sel = rows[i].dataset.href;
   };
   const sel = rows.find((r) => r.classList.contains("sel"));
-  const nav = { 0: "#/", 1: "#/workloads", 2: "#/cost", 3: "#/security", 4: "#/pipelines", 5: "#/status", 6: "#/runbooks" };
+  const nav = { 0: "#/", 1: "#/workloads", 2: "#/cost", 3: "#/security", 4: "#/pipelines", 5: "#/status", 6: "#/runbooks", 7: "#/traffic" };
   if (e.key === ":") { e.preventDefault(); input.focus(); }
   else if (e.key === "/") { const f = $(current.filterEl || ".filter", view); if (f) { e.preventDefault(); f.focus(); f.select(); } }
   else if (e.key === "?") $("#help").showModal();

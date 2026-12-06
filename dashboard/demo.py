@@ -634,3 +634,75 @@ def gitops(method, path, body=None):
     if method == "GET" and route.endswith("/pulls"):
         return GITOPS["prs"]
     raise KeyError(f"demo GitHub doesn't do {method} {route}")
+
+
+# ---------- traffic (Hubble) ----------
+# (source, destination, port, requests/s, 5xx ratio, latency ms, drop reason) inside namespace shop; "world:host" is outside
+TRAFFIC = [("world:203.0.113.7", "web-frontend", 443, 18, 0, 0, None), ("web-frontend", "api-gateway", 8080, 20, 0.003, 25, None),
+           ("api-gateway", "catalog", 8080, 12, 0, 40, None), ("api-gateway", "search", 8080, 6, 0, 120, None),
+           ("api-gateway", "checkout", 8080, 3, 0.02, 180, None), ("api-gateway", "auth", 8080, 8, 0, 10, None),
+           ("checkout", "payments", 8080, 1.5, 0.04, 300, None), ("payments", "world:api.stripe.com", 443, 1.5, 0, 0, None),
+           ("search", "payments", 8080, 0.3, 0, 0, "POLICY_DENIED"), ("notifications", "world:smtp.sendgrid.net", 587, 0.4, 0, 0, None)]
+
+
+def _traffic_edges(cluster):
+    have = {d["metadata"]["name"] for d in _world(cluster)["deployments"] if d["metadata"]["namespace"] == "shop"}
+    ok = lambda n: n.startswith("world:") or n in have
+    edges = [e for e in TRAFFIC if ok(e[0]) and ok(e[1])]
+    return edges + [(n, "kube-system/coredns", 53, 0.5, 0, 2, None) for n in sorted(have) if n != "coredns"]
+
+
+def _ep(n, pod_seq):
+    if n.startswith("world:"):
+        return {"ext": "world", "name": n[6:] if not n[6].isdigit() else "world", "ip": n[6:] if n[6].isdigit() else "198.51.100.20"}
+    ns, name = n.split("/") if "/" in n else ("shop", n)
+    return {"ns": ns, "name": name, "kind": "Deployment", "pod": f"{name}-7d9f8-{'abcde'[pod_seq % 5]}x{pod_seq % 7}"}
+
+
+def flows(cluster, namespace, workload=None, history=0, now=None):
+    """One second of made-up flows (or `history` flows spread over the past) in the shape hubble.normalize gives."""
+    now = now or time.time()
+    edges = [e for e in _traffic_edges(cluster) if namespace in ("shop" if "/" not in e[0] else e[0].split("/")[0],
+                                                                   "shop" if "/" not in e[1] else e[1].split("/")[0])]
+    if workload:
+        edges = [e for e in edges if workload in (e[0].split("/")[-1], e[1].split("/")[-1])]
+    total = sum(e[3] for e in edges) or 1
+    span = max(1.0, history / total / 2) if history else 1.0
+    out = []
+    for src, dst, port, rps, err, ms, drop in edges:
+        for _ in range(int(rps * span) + (random.random() < rps * span % 1)):
+            t, seq = now - random.random() * span, random.randrange(100)
+            s, d = _ep(src, seq), _ep(dst, seq // 3)
+            proto = "UDP" if port == 53 else "TCP"
+            base = {"t": t, "src": s, "dst": d, "proto": proto, "port": port, "reply": False}
+            if drop:
+                out.append({**base, "verdict": "DROPPED", "drop": drop, "summary": "TCP Flags: SYN", "flags": ["SYN"]})
+                continue
+            if port == 53:
+                q = f"{'smtp.internal.acme' if src == 'notifications' and random.random() < 0.3 else 'payments.shop.svc.cluster.local'}."
+                rcode = 3 if q.startswith("smtp.internal") else 0
+                out.append({**base, "verdict": "FORWARDED", "summary": f"DNS Query {q} A", "dns": {"query": q, "rcode": 0, "type": "REQUEST"}})
+                out.append({**base, "t": t + 0.002, "src": d, "dst": s, "reply": True, "verdict": "FORWARDED",
+                            "summary": f"DNS Answer {'NXDOMAIN' if rcode else 'A'} {q}", "dns": {"query": q, "rcode": rcode, "type": "RESPONSE"}})
+            elif port == 8080:
+                path = random.choice(["/api/v1/items", "/api/v1/cart", "/healthz", "/api/v1/orders"])
+                code = 503 if random.random() < err else 200
+                lat = round(random.expovariate(1 / ms), 1)
+                out.append({**base, "verdict": "FORWARDED", "summary": f"HTTP/1.1 GET http://{d['name']}{path}",
+                            "http": {"method": "GET", "url": f"http://{d['name']}{path}", "code": None, "ms": None, "type": "REQUEST"}})
+                out.append({**base, "t": t + lat / 1000, "src": d, "dst": s, "reply": True, "verdict": "FORWARDED",
+                            "summary": f"HTTP/1.1 {code} {lat:.0f}ms (GET http://{d['name']}{path})",
+                            "http": {"method": "GET", "url": f"http://{d['name']}{path}", "code": code, "ms": lat, "type": "RESPONSE"}})
+            else:
+                out.append({**base, "verdict": "FORWARDED", "summary": "TCP Flags: ACK, PSH", "flags": ["ACK"]})
+    out.sort(key=lambda f: f["t"])
+    return out[-history:] if history else out
+
+
+def traffic_metrics(cluster, namespace):
+    if namespace != "shop":
+        return []
+    key = lambda n: _ep(n, 0)["name"] if n.startswith("world:") else n if "/" in n else f"shop/{n}"
+    return [{"from": key(s), "to": key(d), "rps": rps if port == 8080 else 0.0, "errors_rps": round(rps * err, 3) if port == 8080 else 0.0,
+             "p95_ms": round(ms * 3, 1) if port == 8080 else None, "drops_ps": rps if drop else 0.0, "drop_reasons": {drop: rps} if drop else {}}
+            for s, d, port, rps, err, ms, drop in _traffic_edges(cluster)]
