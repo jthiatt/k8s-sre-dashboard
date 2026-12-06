@@ -137,6 +137,8 @@ def test_bad_requests(api, monkeypatch):
     assert c.post("/api/actions/explode", json={}).status_code == 404
     assert c.post("/api/actions/restart", data="cluster=staging", content_type="text/plain").status_code == 415
     assert c.post("/api/actions/restart", json={"cluster": "staging"}, headers={"Origin": "https://evil.example"}).status_code == 403
+    # behind a TLS ingress the browser says https:// and the app sees http://: same site, so not refused as CSRF
+    assert c.post("/api/actions/restart", json={"cluster": "nowhere"}, headers={"Origin": "https://localhost"}).status_code == 400
     assert api("restart", cluster="nowhere", kind="Deployment", name="x")[0] == 400
     assert api("restart", kind="Deployment", name="")[0] == 400
 

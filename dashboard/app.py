@@ -5,6 +5,7 @@ import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import urlparse
 
 from flask import stream_with_context, Flask, Response, abort, g, jsonify, render_template, request
 
@@ -68,7 +69,7 @@ def api_explain():
     with the rendered HTML. POST only, so a link or prefetch can't spend tokens."""
     if not explain.ENABLED:
         return jsonify({"error": "Set ANTHROPIC_API_KEY to turn on explanations."}), 404
-    if request.headers.get("Origin") not in (None, request.host_url.rstrip("/")):
+    if cross_site():
         abort(403)
     b = request.get_json(silent=True)
     if not isinstance(b, dict) or not all(isinstance(b.get(k), str) and b[k] for k in ("cluster", "namespace", "kind", "name")):
@@ -86,6 +87,12 @@ def api_explain():
             yield f"event: error\ndata: {json.dumps(f'{type(e).__name__}: {e}'[:400])}\n\n"
 
     return Response(sse(), mimetype="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+def cross_site():
+    """A browser POST from another site (CSRF). Compares hosts only: behind a TLS ingress the app sees http://."""
+    origin = request.headers.get("Origin")
+    return origin is not None and urlparse(origin).netloc != request.host
 
 
 def _chat_sse(conv, can_act):
@@ -107,7 +114,7 @@ def _chat_sse(conv, can_act):
 def _chat_guard():
     if not explain.ENABLED:
         abort(404)
-    if request.headers.get("Origin") not in (None, request.host_url.rstrip("/")):
+    if cross_site():
         abort(403)
     if g.identity.get("user") is None:
         abort(401)
@@ -147,7 +154,7 @@ def api_chat_decide(cid, pid):
 
 @app.delete("/api/chat/<cid>")
 def api_chat_clear(cid):
-    if request.headers.get("Origin") not in (None, request.host_url.rstrip("/")):
+    if cross_site():
         abort(403)
     with chat._lock:
         c = chat._convs.get(cid)
@@ -162,7 +169,7 @@ def api_action(action):
     Every attempt is audited, including refused and denied ones."""
     if action not in actions.ACTIONS:
         abort(404)
-    if request.headers.get("Origin") not in (None, request.host_url.rstrip("/")):
+    if cross_site():
         abort(403)  # cross-site request (JSON-only already forces a CORS preflight we never answer)
     b = request.get_json(force=False, silent=True)
     if not isinstance(b, dict):
