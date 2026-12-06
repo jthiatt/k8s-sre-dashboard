@@ -89,9 +89,11 @@ class FakeGitHub:
             return {"html_url": "https://github.com/acme/gitops/pull/7", "number": 7}
         if method == "GET" and path.startswith("/repos/acme/gitops/pulls"):
             return [{"number": 7, "title": "x", "html_url": "u", "created_at": "t", "state": "closed", "merged_at": "m",
-                     "merge_commit_sha": "c" * 40, "head": {"ref": "sre-dashboard/checkout-2.0-1"}},
+                     "merge_commit_sha": "c" * 40, "head": {"ref": "sre-dashboard/checkout/2.0-1"}},
                     {"number": 8, "title": "y", "html_url": "u", "created_at": "t", "state": "open", "merged_at": None,
-                     "merge_commit_sha": None, "head": {"ref": "renovate/foo"}}]
+                     "merge_commit_sha": None, "head": {"ref": "renovate/foo"}},
+                    {"number": 9, "title": "z", "html_url": "u", "created_at": "t", "state": "open", "merged_at": None,
+                     "merge_commit_sha": None, "head": {"ref": "sre-dashboard/checkout-api/1.0-1"}}]  # another app
         raise AssertionError((method, path))
 
 
@@ -169,7 +171,7 @@ def test_open_pr_branches_commits_and_leaves_main_alone(github):
     g = github({"apps/checkout/overlays/prod/kustomization.yaml": KUSTOMIZATION})
     pr = gitops.open_pr(app("apps/checkout/overlays/prod"), WL, "app", "ghcr.io/acme/checkout:5bc4667", "ghcr.io/acme/checkout:6.0.1",
                         "alice@acme.dev", cves={"CRITICAL": 2, "HIGH": 5, "ids": ["CVE-2024-1", "CVE-2024-2"]})
-    assert pr["url"].endswith("/pull/7") and pr["branch"].startswith("sre-dashboard/checkout-6.0.1-") and pr["base"] == "main"
+    assert pr["url"].endswith("/pull/7") and pr["branch"].startswith("sre-dashboard/checkout/6.0.1-") and pr["base"] == "main"
     assert g.files["main"]["apps/checkout/overlays/prod/kustomization.yaml"] == KUSTOMIZATION  # main untouched
     changed = g.files[pr["branch"]]["apps/checkout/overlays/prod/kustomization.yaml"]
     assert changed == KUSTOMIZATION.replace('newTag: "5bc4667"', 'newTag: "6.0.1"')  # byte for byte otherwise
@@ -234,7 +236,7 @@ def test_action_opens_the_pr_and_lists_it(demo_repo, capsys):
                                                                      "name": "checkout", "image": "ghcr.io/acme/checkout:6.0.1", "confirm": "checkout"})
     assert r.status_code == 200 and "https://github.com/acme/gitops/pull/100" in r.json["message"]
     (pr,) = demo_repo["prs"]
-    assert pr["base"]["ref"] == "main" and pr["head"]["ref"].startswith("sre-dashboard/checkout-6.0.1-")
+    assert pr["base"]["ref"] == "main" and pr["head"]["ref"].startswith("sre-dashboard/checkout/6.0.1-")
     assert demo_repo["branches"]["main"]["apps/checkout/overlays/prod-us-east-1/kustomization.yaml"].count('"5bc4667"') == 1
     audit = [l for l in capsys.readouterr().out.splitlines() if '"gitops-pr"' in l][-1]
     assert '"result": "ok"' in audit and "pull/100" in audit and '"image": "ghcr.io/acme/checkout:6.0.1"' in audit
