@@ -10,7 +10,7 @@ like k9s, in a browser.
 |---|---|---|
 | **Overview** | What needs attention now: degraded workloads, active incidents, critical CVEs; per-cluster health, usage and cost | everything below |
 | **Workloads** | Deployments, StatefulSets, DaemonSets, CronJobs and Jobs per cluster: readiness, restarts, CPU/memory used vs requested, pods, events; a CronJob's recent runs and whether it's overdue | Kubernetes API, metrics-server |
-| **Cost** | Monthly estimate per workload, namespace and cluster; idle spend; rightsizing suggestions | requests + live usage × your prices |
+| **Cost** | Monthly cost per workload, namespace and cluster over 1, 7 or 30 days, with trends; idle spend; rightsizing from p95 | [OpenCost](https://www.opencost.io/), Prometheus, or requests + live usage × your prices |
 | **Security** | Image CVEs per workload, ranked by risk, with remediation steps ordered by what each one clears; failed Kubernetes security checks (root, privileged, no limits, hostPath…) with their fixes; secrets baked into images | [Trivy Operator](https://aquasecurity.github.io/trivy-operator/) `VulnerabilityReport`s, `ConfigAuditReport`s, `ExposedSecretReport`s |
 | **Pipelines** | Argo CD sync/health/history per app, joined to the GitHub Actions runs that built what's deployed | Argo CD `Application`s, GitHub API |
 | **Status** | The [k8s-health](https://github.com/jthiatt/k8s-health) status page: each service's state, 30-day uptime, incidents | Splunk Observability Cloud |
@@ -54,6 +54,7 @@ image, so on a laptop running it with `uv` is simpler.
 |---|---|---|
 | Workloads | read access to pods, events, apps/v1 | – |
 | Usage, efficiency | [metrics-server](https://github.com/kubernetes-sigs/metrics-server) | shows "no metrics"; cost uses requests only |
+| Cost history, trends | `OPENCOST_URL` and/or `PROMETHEUS_URL` | one live sample, with a note saying so |
 | Security | Trivy Operator in the cluster | "not scanned" |
 | Pipelines | Argo CD Applications in the cluster; `GITHUB_TOKEN` for CI runs | apps without CI history |
 | Status | `SPLUNK_REALM`, `SPLUNK_API_TOKEN` (API, read) and the k8s-health agents | a setup note |
@@ -69,6 +70,9 @@ image, so on a laptop running it with `uv` is simpler.
 | `COST_CPU_CORE_HOURLY` | `0.031611` | your blended price per core-hour (default: OpenCost's) |
 | `COST_MEM_GB_HOURLY` | `0.004237` | price per GiB-hour |
 | `RIGHTSIZE_HEADROOM` | `1.3` | suggested request = usage × this |
+| `OPENCOST_URL` | – | OpenCost's API (`http://opencost.opencost:9003`), or `context=url,context=url` for one per cluster |
+| `PROMETHEUS_URL` | – | Prometheus with cAdvisor metrics (`http://prometheus-server.monitoring`), same per-cluster form |
+| `HISTORY_CACHE_SECONDS` | `600` | how long OpenCost/Prometheus results are reused |
 | `GITHUB_TOKEN` | – | read access to Actions on your repos; without it, public repos only at 60 requests/hour |
 | `SPLUNK_REALM`, `SPLUNK_API_TOKEN` | – | turns on Status; the other k8s-health status variables (`DETECTOR_MATCH`, `HISTORY_DAYS`, …) work too |
 | `LOG_MAX_STREAMS` | `20` | most containers one merged log follows at once (one thread each) |
@@ -156,9 +160,20 @@ In GitOps the source is usually a config repo, so set the annotation to the **ap
 
 ### How cost is estimated
 
-Each resource is billed at the larger of its request and its current usage, the OpenCost allocation model.
-The difference between request and usage is idle spend. Usage is a point-in-time sample from metrics-server,
-so treat rightsizing suggestions as a starting point and check p95 usage before cutting requests.
+Pick a window (1d, 7d, 30d) on the Cost page. Each cluster uses the best source it has:
+
+| Source | Cost | Rightsizing | Trend |
+|---|---|---|---|
+| **OpenCost** (`OPENCOST_URL`) | its allocations (`/allocation/compute`, per controller), as a monthly rate | the window's average usage | daily (hourly for 1d) per cluster and namespace |
+| **Prometheus** (`PROMETHEUS_URL`) | max(request, average usage) × your prices | **p95** per pod over the window | daily usage cost |
+| **both** | OpenCost, falling back to Prometheus for workloads OpenCost hasn't attributed | p95 from Prometheus | OpenCost |
+| **neither** | max(request, current usage) × your prices, the OpenCost model on one metrics-server sample | current usage | – |
+
+Average usage is total core-seconds (and byte-seconds) divided by the time the workload could have run: the window,
+but no longer than it has existed or than Prometheus has data. So a Deployment created yesterday isn't averaged
+over 30 days. Pods are matched to workloads by name, so pods from old ReplicaSets still count. Each suggestion says
+which numbers it came from; one built on a single sample or an average says to check p95 before cutting requests.
+A container with a limit and no request is counted at its limit, as Kubernetes schedules it.
 
 ## Keyboard
 

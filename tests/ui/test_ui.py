@@ -261,3 +261,18 @@ def test_argo_rollback_on_a_manual_app(page, base_url, actions_on):
     dialog.get_by_role("button", name="Roll back").click()
     expect(page.locator("#toast")).to_contain_text(f"Rolling {app_['name']} back to {old['revision'][:7]}")
     assert actions_on[-1][3]["operation"]["sync"]["revision"] == old["revision"]
+
+
+def test_cost_window_and_trends(page, base_url, errors):
+    go(page, base_url, "/cost")
+    expect(page.locator("#view .head p")).to_contain_text("OpenCost over the last 7d")
+    expect(page.locator(".seg a.on")).to_have_text("7d")
+    expect(page.locator("svg.spark").first).to_be_visible()
+    page.locator(".seg a", has_text="30d").click()
+    expect(page.locator(".seg a.on")).to_have_text("30d")
+    expect(page.locator("#view .head p")).to_contain_text("last 30d")
+    assert page.locator("svg.spark").first.locator("circle").count() == 30
+    expect(page.locator("#cost-t")).to_contain_text("30d average (OpenCost)")
+    go(page, base_url, "/cost")  # the window sticks
+    expect(page.locator(".seg a.on")).to_have_text("30d")
+    assert errors == []

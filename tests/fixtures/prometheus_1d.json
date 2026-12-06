@@ -1,0 +1,1506 @@
+{
+"cpu_sum": {
+"status": "success",
+"data": {
+"resultType": "vector",
+"result": [
+{
+"metric": {
+"namespace": "k8s-health",
+"pod": "k8s-health-agent-5f4787b558-mfqpt"
+},
+"value": [
+1796518615.675,
+"0.04740250510009994"
+]
+},
+{
+"metric": {
+"namespace": "k8s-health",
+"pod": "k8s-health-agent-5f4787b558-cm4zw"
+},
+"value": [
+1796518615.675,
+"0.0026080179154333947"
+]
+},
+{
+"metric": {
+"namespace": "k8s-health",
+"pod": "k8s-health-agent-5f4787b558-5glbf"
+},
+"value": [
+1796518615.675,
+"0.0029387903882027093"
+]
+},
+{
+"metric": {
+"namespace": "argocd",
+"pod": "argocd-application-controller-0"
+},
+"value": [
+1796518615.675,
+"0.024107281460548934"
+]
+},
+{
+"metric": {
+"namespace": "argocd",
+"pod": "argocd-applicationset-controller-bd9b784f-n8qqb"
+},
+"value": [
+1796518615.675,
+"0.001937632922986612"
+]
+},
+{
+"metric": {
+"namespace": "sandbox",
+"pod": "chatty-686bc58dd5-6g7zq"
+},
+"value": [
+1796518615.675,
+"0.005088629632476155"
+]
+},
+{
+"metric": {
+"namespace": "sandbox",
+"pod": "chatty-686bc58dd5-2rdn5"
+},
+"value": [
+1796518615.675,
+"0.00522705060763244"
+]
+},
+{
+"metric": {
+"namespace": "ingress-nginx",
+"pod": "ingress-nginx-controller-d7cd8c989-6gmnb"
+},
+"value": [
+1796518615.675,
+"0.007332898220101256"
+]
+},
+{
+"metric": {
+"namespace": "kube-system",
+"pod": "coredns-559f6c778d-9pfht"
+},
+"value": [
+1796518615.675,
+"0.008469317244443185"
+]
+},
+{
+"metric": {
+"namespace": "sre",
+"pod": "sre-k8s-sre-dashboard-57fd7f95dc-nh86h"
+},
+"value": [
+1796518615.675,
+"0.005456425204234844"
+]
+},
+{
+"metric": {
+"namespace": "kube-system",
+"pod": "etcd-minikube"
+},
+"value": [
+1796518615.675,
+"0.08562841579195246"
+]
+},
+{
+"metric": {
+"namespace": "guestbook",
+"pod": "guestbook-ui-6d476cf4df-p9jnc"
+},
+"value": [
+1796518615.675,
+"0.00011347778650078193"
+]
+},
+{
+"metric": {
+"namespace": "kube-system",
+"pod": "kindnet-4hbk4"
+},
+"value": [
+1796518615.675,
+"0.13982840505392483"
+]
+},
+{
+"metric": {
+"namespace": "kube-system",
+"pod": "kube-apiserver-minikube"
+},
+"value": [
+1796518615.675,
+"0.24307043516917307"
+]
+},
+{
+"metric": {
+"namespace": "kube-system",
+"pod": "kube-controller-manager-minikube"
+},
+"value": [
+1796518615.675,
+"0.0759849558720328"
+]
+},
+{
+"metric": {
+"namespace": "kube-system",
+"pod": "kube-proxy-rtnd9"
+},
+"value": [
+1796518615.675,
+"0.00374792669197523"
+]
+},
+{
+"metric": {
+"namespace": "kube-system",
+"pod": "kube-scheduler-minikube"
+},
+"value": [
+1796518615.675,
+"0.018811057016003208"
+]
+},
+{
+"metric": {
+"namespace": "monitoring",
+"pod": "prom-kube-state-metrics-7f665f86b5-cmwkw"
+},
+"value": [
+1796518615.675,
+"0.004407272305811065"
+]
+},
+{
+"metric": {
+"namespace": "kube-system",
+"pod": "metrics-server-768f9f6999-frlsm"
+},
+"value": [
+1796518615.675,
+"0.007725386553280296"
+]
+},
+{
+"metric": {
+"namespace": "splunk-otel",
+"pod": "otel-splunk-otel-collector-k8s-cluster-receiver-7d59457b8946mj5"
+},
+"value": [
+1796518615.675,
+"0.018519046011484873"
+]
+},
+{
+"metric": {
+"namespace": "splunk-otel",
+"pod": "otel-splunk-otel-collector-agent-x7sq6"
+},
+"value": [
+1796518615.675,
+"0.041167460672727516"
+]
+},
+{
+"metric": {
+"namespace": "k8s-health",
+"pod": "k8s-health-status-page-7dcd9bc8b8-z9j6g"
+},
+"value": [
+1796518615.675,
+"0.0016572058082353527"
+]
+},
+{
+"metric": {
+"namespace": "monitoring",
+"pod": "prom-prometheus-server-78549fb996-rvz8p"
+},
+"value": [
+1796518615.675,
+"0.0647417141148126"
+]
+},
+{
+"metric": {
+"namespace": "argocd",
+"pod": "argocd-redis-78585bd56d-ll2cv"
+},
+"value": [
+1796518615.675,
+"0.0043062807169672555"
+]
+},
+{
+"metric": {
+"namespace": "argocd",
+"pod": "argocd-repo-server-647b79ffbb-57s8s"
+},
+"value": [
+1796518615.675,
+"0.0031916436561830065"
+]
+},
+{
+"metric": {
+"namespace": "argocd",
+"pod": "argocd-server-7f94596f6d-h852w"
+},
+"value": [
+1796518615.675,
+"0.004072263585580837"
+]
+},
+{
+"metric": {
+"namespace": "kube-system",
+"pod": "storage-provisioner"
+},
+"value": [
+1796518615.675,
+"0.006357947780450876"
+]
+},
+{
+"metric": {
+"namespace": "trivy-system",
+"pod": "trivy-operator-59f586d948-rkvqk"
+},
+"value": [
+1796518615.675,
+"0.01795000271370775"
+]
+},
+{
+"metric": {
+"namespace": "monitoring",
+"pod": "opencost-ffd568565-w8nsw"
+},
+"value": [
+1796518615.675,
+"0.004748182985363701"
+]
+}
+]
+}
+},
+"mem_sum": {
+"status": "success",
+"data": {
+"resultType": "vector",
+"result": [
+{
+"metric": {
+"namespace": "trivy-system",
+"pod": "scan-vulnerabilityreport-589bb9596b-65b8t"
+},
+"value": [
+1796518615.692,
+"63778816"
+]
+},
+{
+"metric": {
+"namespace": "k8s-health",
+"pod": "k8s-health-agent-5f4787b558-mfqpt"
+},
+"value": [
+1796518615.692,
+"53788672"
+]
+},
+{
+"metric": {
+"namespace": "k8s-health",
+"pod": "k8s-health-agent-5f4787b558-cm4zw"
+},
+"value": [
+1796518615.692,
+"55078912"
+]
+},
+{
+"metric": {
+"namespace": "k8s-health",
+"pod": "k8s-health-agent-5f4787b558-5glbf"
+},
+"value": [
+1796518615.692,
+"51699712"
+]
+},
+{
+"metric": {
+"namespace": "argocd",
+"pod": "argocd-application-controller-0"
+},
+"value": [
+1796518615.692,
+"346304512"
+]
+},
+{
+"metric": {
+"namespace": "argocd",
+"pod": "argocd-applicationset-controller-bd9b784f-n8qqb"
+},
+"value": [
+1796518615.692,
+"85323776"
+]
+},
+{
+"metric": {
+"namespace": "sandbox",
+"pod": "chatty-686bc58dd5-6g7zq"
+},
+"value": [
+1796518615.692,
+"1290240"
+]
+},
+{
+"metric": {
+"namespace": "sandbox",
+"pod": "chatty-686bc58dd5-2rdn5"
+},
+"value": [
+1796518615.692,
+"1277952"
+]
+},
+{
+"metric": {
+"namespace": "ingress-nginx",
+"pod": "ingress-nginx-controller-d7cd8c989-6gmnb"
+},
+"value": [
+1796518615.692,
+"321466368"
+]
+},
+{
+"metric": {
+"namespace": "kube-system",
+"pod": "coredns-559f6c778d-9pfht"
+},
+"value": [
+1796518615.692,
+"89620480"
+]
+},
+{
+"metric": {
+"namespace": "sre",
+"pod": "sre-k8s-sre-dashboard-57fd7f95dc-nh86h"
+},
+"value": [
+1796518615.692,
+"209534976"
+]
+},
+{
+"metric": {
+"namespace": "trivy-system",
+"pod": "scan-vulnerabilityreport-7455d6654c-gtfj8"
+},
+"value": [
+1796518615.692,
+"52932608"
+]
+},
+{
+"metric": {
+"namespace": "kube-system",
+"pod": "etcd-minikube"
+},
+"value": [
+1796518615.692,
+"512499712"
+]
+},
+{
+"metric": {
+"namespace": "guestbook",
+"pod": "guestbook-ui-6d476cf4df-p9jnc"
+},
+"value": [
+1796518615.692,
+"22282240"
+]
+},
+{
+"metric": {
+"namespace": "kube-system",
+"pod": "kindnet-4hbk4"
+},
+"value": [
+1796518615.692,
+"65544192"
+]
+},
+{
+"metric": {
+"namespace": "kube-system",
+"pod": "kube-apiserver-minikube"
+},
+"value": [
+1796518615.692,
+"2456027136"
+]
+},
+{
+"metric": {
+"namespace": "kube-system",
+"pod": "kube-controller-manager-minikube"
+},
+"value": [
+1796518615.692,
+"272842752"
+]
+},
+{
+"metric": {
+"namespace": "kube-system",
+"pod": "kube-proxy-rtnd9"
+},
+"value": [
+1796518615.692,
+"88641536"
+]
+},
+{
+"metric": {
+"namespace": "kube-system",
+"pod": "kube-scheduler-minikube"
+},
+"value": [
+1796518615.692,
+"95948800"
+]
+},
+{
+"metric": {
+"namespace": "monitoring",
+"pod": "prom-kube-state-metrics-7f665f86b5-cmwkw"
+},
+"value": [
+1796518615.692,
+"89784320"
+]
+},
+{
+"metric": {
+"namespace": "kube-system",
+"pod": "metrics-server-768f9f6999-frlsm"
+},
+"value": [
+1796518615.692,
+"92999680"
+]
+},
+{
+"metric": {
+"namespace": "splunk-otel",
+"pod": "otel-splunk-otel-collector-k8s-cluster-receiver-7d59457b8946mj5"
+},
+"value": [
+1796518615.692,
+"175800320"
+]
+},
+{
+"metric": {
+"namespace": "splunk-otel",
+"pod": "otel-splunk-otel-collector-agent-x7sq6"
+},
+"value": [
+1796518615.692,
+"484352000"
+]
+},
+{
+"metric": {
+"namespace": "k8s-health",
+"pod": "k8s-health-status-page-7dcd9bc8b8-z9j6g"
+},
+"value": [
+1796518615.692,
+"96985088"
+]
+},
+{
+"metric": {
+"namespace": "monitoring",
+"pod": "prom-prometheus-server-78549fb996-rvz8p"
+},
+"value": [
+1796518615.692,
+"719904768"
+]
+},
+{
+"metric": {
+"namespace": "argocd",
+"pod": "argocd-redis-78585bd56d-ll2cv"
+},
+"value": [
+1796518615.692,
+"46915584"
+]
+},
+{
+"metric": {
+"namespace": "argocd",
+"pod": "argocd-repo-server-647b79ffbb-57s8s"
+},
+"value": [
+1796518615.692,
+"86499328"
+]
+},
+{
+"metric": {
+"namespace": "argocd",
+"pod": "argocd-server-7f94596f6d-h852w"
+},
+"value": [
+1796518615.692,
+"86679552"
+]
+},
+{
+"metric": {
+"namespace": "kube-system",
+"pod": "storage-provisioner"
+},
+"value": [
+1796518615.692,
+"64876544"
+]
+},
+{
+"metric": {
+"namespace": "trivy-system",
+"pod": "trivy-operator-59f586d948-rkvqk"
+},
+"value": [
+1796518615.692,
+"597536768"
+]
+},
+{
+"metric": {
+"namespace": "trivy-system",
+"pod": "scan-vulnerabilityreport-6c87f48ff6-mldjn"
+},
+"value": [
+1796518615.692,
+"24592384"
+]
+},
+{
+"metric": {
+"namespace": "monitoring",
+"pod": "opencost-ffd568565-w8nsw"
+},
+"value": [
+1796518615.692,
+"142487552"
+]
+}
+]
+}
+},
+"cpu_p95": {
+"status": "success",
+"data": {
+"resultType": "vector",
+"result": [
+{
+"metric": {
+"namespace": "k8s-health",
+"pod": "k8s-health-agent-5f4787b558-mfqpt"
+},
+"value": [
+1796518615.708,
+"0.03160869102397568"
+]
+},
+{
+"metric": {
+"namespace": "k8s-health",
+"pod": "k8s-health-agent-5f4787b558-cm4zw"
+},
+"value": [
+1796518615.708,
+"0.0017638741643894685"
+]
+},
+{
+"metric": {
+"namespace": "k8s-health",
+"pod": "k8s-health-agent-5f4787b558-5glbf"
+},
+"value": [
+1796518615.708,
+"0.0019579755538167826"
+]
+},
+{
+"metric": {
+"namespace": "argocd",
+"pod": "argocd-application-controller-0"
+},
+"value": [
+1796518615.708,
+"0.013941177069762528"
+]
+},
+{
+"metric": {
+"namespace": "argocd",
+"pod": "argocd-applicationset-controller-bd9b784f-n8qqb"
+},
+"value": [
+1796518615.708,
+"0.001321521334050885"
+]
+},
+{
+"metric": {
+"namespace": "sandbox",
+"pod": "chatty-686bc58dd5-6g7zq"
+},
+"value": [
+1796518615.708,
+"0.0033066274239355"
+]
+},
+{
+"metric": {
+"namespace": "sandbox",
+"pod": "chatty-686bc58dd5-2rdn5"
+},
+"value": [
+1796518615.708,
+"0.003330435123992219"
+]
+},
+{
+"metric": {
+"namespace": "ingress-nginx",
+"pod": "ingress-nginx-controller-d7cd8c989-6gmnb"
+},
+"value": [
+1796518615.708,
+"0.004922335904793914"
+]
+},
+{
+"metric": {
+"namespace": "kube-system",
+"pod": "coredns-559f6c778d-9pfht"
+},
+"value": [
+1796518615.708,
+"0.004936642771002298"
+]
+},
+{
+"metric": {
+"namespace": "sre",
+"pod": "sre-k8s-sre-dashboard-57fd7f95dc-nh86h"
+},
+"value": [
+1796518615.708,
+"0.003750826566191861"
+]
+},
+{
+"metric": {
+"namespace": "kube-system",
+"pod": "etcd-minikube"
+},
+"value": [
+1796518615.708,
+"0.05631878069889328"
+]
+},
+{
+"metric": {
+"namespace": "guestbook",
+"pod": "guestbook-ui-6d476cf4df-p9jnc"
+},
+"value": [
+1796518615.708,
+"0.00008154669706147565"
+]
+},
+{
+"metric": {
+"namespace": "kube-system",
+"pod": "kindnet-4hbk4"
+},
+"value": [
+1796518615.708,
+"0.09689070931753865"
+]
+},
+{
+"metric": {
+"namespace": "kube-system",
+"pod": "kube-apiserver-minikube"
+},
+"value": [
+1796518615.708,
+"0.15553007145532463"
+]
+},
+{
+"metric": {
+"namespace": "kube-system",
+"pod": "kube-controller-manager-minikube"
+},
+"value": [
+1796518615.708,
+"0.05194147380721483"
+]
+},
+{
+"metric": {
+"namespace": "kube-system",
+"pod": "kube-proxy-rtnd9"
+},
+"value": [
+1796518615.708,
+"0.002059887407541728"
+]
+},
+{
+"metric": {
+"namespace": "kube-system",
+"pod": "kube-scheduler-minikube"
+},
+"value": [
+1796518615.708,
+"0.012502295915986675"
+]
+},
+{
+"metric": {
+"namespace": "monitoring",
+"pod": "prom-kube-state-metrics-7f665f86b5-cmwkw"
+},
+"value": [
+1796518615.708,
+"0.0024102741986056805"
+]
+},
+{
+"metric": {
+"namespace": "kube-system",
+"pod": "metrics-server-768f9f6999-frlsm"
+},
+"value": [
+1796518615.708,
+"0.005411191158951246"
+]
+},
+{
+"metric": {
+"namespace": "splunk-otel",
+"pod": "otel-splunk-otel-collector-k8s-cluster-receiver-7d59457b8946mj5"
+},
+"value": [
+1796518615.708,
+"0.011891718218919465"
+]
+},
+{
+"metric": {
+"namespace": "splunk-otel",
+"pod": "otel-splunk-otel-collector-agent-x7sq6"
+},
+"value": [
+1796518615.708,
+"0.027135416298851498"
+]
+},
+{
+"metric": {
+"namespace": "k8s-health",
+"pod": "k8s-health-status-page-7dcd9bc8b8-z9j6g"
+},
+"value": [
+1796518615.708,
+"0.0011456513093842451"
+]
+},
+{
+"metric": {
+"namespace": "monitoring",
+"pod": "prom-prometheus-server-78549fb996-rvz8p"
+},
+"value": [
+1796518615.708,
+"0.037995069432485706"
+]
+},
+{
+"metric": {
+"namespace": "argocd",
+"pod": "argocd-redis-78585bd56d-ll2cv"
+},
+"value": [
+1796518615.708,
+"0.003014960703045221"
+]
+},
+{
+"metric": {
+"namespace": "argocd",
+"pod": "argocd-repo-server-647b79ffbb-57s8s"
+},
+"value": [
+1796518615.708,
+"0.002015196037526062"
+]
+},
+{
+"metric": {
+"namespace": "argocd",
+"pod": "argocd-server-7f94596f6d-h852w"
+},
+"value": [
+1796518615.708,
+"0.0025698946069953013"
+]
+},
+{
+"metric": {
+"namespace": "kube-system",
+"pod": "storage-provisioner"
+},
+"value": [
+1796518615.708,
+"0.004292613075818408"
+]
+},
+{
+"metric": {
+"namespace": "trivy-system",
+"pod": "trivy-operator-59f586d948-rkvqk"
+},
+"value": [
+1796518615.708,
+"0.011469409316634507"
+]
+},
+{
+"metric": {
+"namespace": "monitoring",
+"pod": "opencost-ffd568565-w8nsw"
+},
+"value": [
+1796518615.708,
+"0.004271584078605526"
+]
+}
+]
+}
+},
+"mem_p95": {
+"status": "success",
+"data": {
+"resultType": "vector",
+"result": [
+{
+"metric": {
+"namespace": "trivy-system",
+"pod": "scan-vulnerabilityreport-589bb9596b-65b8t"
+},
+"value": [
+1796518615.724,
+"63778816"
+]
+},
+{
+"metric": {
+"namespace": "k8s-health",
+"pod": "k8s-health-agent-5f4787b558-mfqpt"
+},
+"value": [
+1796518615.724,
+"26898022.4"
+]
+},
+{
+"metric": {
+"namespace": "k8s-health",
+"pod": "k8s-health-agent-5f4787b558-cm4zw"
+},
+"value": [
+1796518615.724,
+"27541299.2"
+]
+},
+{
+"metric": {
+"namespace": "k8s-health",
+"pod": "k8s-health-agent-5f4787b558-5glbf"
+},
+"value": [
+1796518615.724,
+"25849856"
+]
+},
+{
+"metric": {
+"namespace": "argocd",
+"pod": "argocd-application-controller-0"
+},
+"value": [
+1796518615.724,
+"184574566.4"
+]
+},
+{
+"metric": {
+"namespace": "argocd",
+"pod": "argocd-applicationset-controller-bd9b784f-n8qqb"
+},
+"value": [
+1796518615.724,
+"42663731.199999996"
+]
+},
+{
+"metric": {
+"namespace": "sandbox",
+"pod": "chatty-686bc58dd5-6g7zq"
+},
+"value": [
+1796518615.724,
+"705945.6"
+]
+},
+{
+"metric": {
+"namespace": "sandbox",
+"pod": "chatty-686bc58dd5-2rdn5"
+},
+"value": [
+1796518615.724,
+"646348.8"
+]
+},
+{
+"metric": {
+"namespace": "ingress-nginx",
+"pod": "ingress-nginx-controller-d7cd8c989-6gmnb"
+},
+"value": [
+1796518615.724,
+"161114726.4"
+]
+},
+{
+"metric": {
+"namespace": "kube-system",
+"pod": "coredns-559f6c778d-9pfht"
+},
+"value": [
+1796518615.724,
+"46384332.8"
+]
+},
+{
+"metric": {
+"namespace": "sre",
+"pod": "sre-k8s-sre-dashboard-57fd7f95dc-nh86h"
+},
+"value": [
+1796518615.724,
+"104785920"
+]
+},
+{
+"metric": {
+"namespace": "trivy-system",
+"pod": "scan-vulnerabilityreport-7455d6654c-gtfj8"
+},
+"value": [
+1796518615.724,
+"52932608"
+]
+},
+{
+"metric": {
+"namespace": "kube-system",
+"pod": "etcd-minikube"
+},
+"value": [
+1796518615.724,
+"257252556.8"
+]
+},
+{
+"metric": {
+"namespace": "guestbook",
+"pod": "guestbook-ui-6d476cf4df-p9jnc"
+},
+"value": [
+1796518615.724,
+"11141120"
+]
+},
+{
+"metric": {
+"namespace": "kube-system",
+"pod": "kindnet-4hbk4"
+},
+"value": [
+1796518615.724,
+"35076096"
+]
+},
+{
+"metric": {
+"namespace": "kube-system",
+"pod": "kube-apiserver-minikube"
+},
+"value": [
+1796518615.724,
+"1244097331.2"
+]
+},
+{
+"metric": {
+"namespace": "kube-system",
+"pod": "kube-controller-manager-minikube"
+},
+"value": [
+1796518615.724,
+"139145625.6"
+]
+},
+{
+"metric": {
+"namespace": "kube-system",
+"pod": "kube-proxy-rtnd9"
+},
+"value": [
+1796518615.724,
+"45196288"
+]
+},
+{
+"metric": {
+"namespace": "kube-system",
+"pod": "kube-scheduler-minikube"
+},
+"value": [
+1796518615.724,
+"48761446.4"
+]
+},
+{
+"metric": {
+"namespace": "monitoring",
+"pod": "prom-kube-state-metrics-7f665f86b5-cmwkw"
+},
+"value": [
+1796518615.724,
+"47207219.2"
+]
+},
+{
+"metric": {
+"namespace": "kube-system",
+"pod": "metrics-server-768f9f6999-frlsm"
+},
+"value": [
+1796518615.724,
+"46619648"
+]
+},
+{
+"metric": {
+"namespace": "splunk-otel",
+"pod": "otel-splunk-otel-collector-k8s-cluster-receiver-7d59457b8946mj5"
+},
+"value": [
+1796518615.724,
+"88257740.8"
+]
+},
+{
+"metric": {
+"namespace": "splunk-otel",
+"pod": "otel-splunk-otel-collector-agent-x7sq6"
+},
+"value": [
+1796518615.724,
+"246404300.79999998"
+]
+},
+{
+"metric": {
+"namespace": "k8s-health",
+"pod": "k8s-health-status-page-7dcd9bc8b8-z9j6g"
+},
+"value": [
+1796518615.724,
+"48492544"
+]
+},
+{
+"metric": {
+"namespace": "monitoring",
+"pod": "prom-prometheus-server-78549fb996-rvz8p"
+},
+"value": [
+1796518615.724,
+"380323430.40000004"
+]
+},
+{
+"metric": {
+"namespace": "argocd",
+"pod": "argocd-redis-78585bd56d-ll2cv"
+},
+"value": [
+1796518615.724,
+"23457792"
+]
+},
+{
+"metric": {
+"namespace": "argocd",
+"pod": "argocd-repo-server-647b79ffbb-57s8s"
+},
+"value": [
+1796518615.724,
+"43975884.8"
+]
+},
+{
+"metric": {
+"namespace": "argocd",
+"pod": "argocd-server-7f94596f6d-h852w"
+},
+"value": [
+1796518615.724,
+"43575705.6"
+]
+},
+{
+"metric": {
+"namespace": "kube-system",
+"pod": "storage-provisioner"
+},
+"value": [
+1796518615.724,
+"32631808"
+]
+},
+{
+"metric": {
+"namespace": "trivy-system",
+"pod": "trivy-operator-59f586d948-rkvqk"
+},
+"value": [
+1796518615.724,
+"330889830.40000004"
+]
+},
+{
+"metric": {
+"namespace": "trivy-system",
+"pod": "scan-vulnerabilityreport-6c87f48ff6-mldjn"
+},
+"value": [
+1796518615.724,
+"24592384"
+]
+},
+{
+"metric": {
+"namespace": "monitoring",
+"pod": "opencost-ffd568565-w8nsw"
+},
+"value": [
+1796518615.724,
+"72572723.2"
+]
+}
+]
+}
+},
+"cpu_trend": {
+"status": "success",
+"data": {
+"resultType": "matrix",
+"result": [
+{
+"metric": {
+"namespace": "argocd"
+},
+"values": [
+[
+1796518615,
+"0.003536444433132255"
+]
+]
+},
+{
+"metric": {
+"namespace": "guestbook"
+},
+"values": [
+[
+1796518615,
+"0.000012080466496403209"
+]
+]
+},
+{
+"metric": {
+"namespace": "ingress-nginx"
+},
+"values": [
+[
+1796518615,
+"0.0007615207774321382"
+]
+]
+},
+{
+"metric": {
+"namespace": "k8s-health"
+},
+"values": [
+[
+1796518615,
+"0.006226873116218758"
+]
+]
+},
+{
+"metric": {
+"namespace": "kube-system"
+},
+"values": [
+[
+1796518615,
+"0.06107703108257683"
+]
+]
+},
+{
+"metric": {
+"namespace": "monitoring"
+},
+"values": [
+[
+1796518615,
+"0.008224703515082265"
+]
+]
+},
+{
+"metric": {
+"namespace": "sandbox"
+},
+"values": [
+[
+1796518615,
+"0.001081499274055145"
+]
+]
+},
+{
+"metric": {
+"namespace": "splunk-otel"
+},
+"values": [
+[
+1796518615,
+"0.006138436286534321"
+]
+]
+},
+{
+"metric": {
+"namespace": "sre"
+},
+"values": [
+[
+1796518615,
+"0.000665275774280087"
+]
+]
+},
+{
+"metric": {
+"namespace": "trivy-system"
+},
+"values": [
+[
+1796518615,
+"0.0016926417304626478"
+]
+]
+}
+]
+}
+},
+"mem_trend": {
+"status": "success",
+"data": {
+"resultType": "matrix",
+"result": [
+{
+"metric": {
+"namespace": "argocd"
+},
+"values": [
+[
+1796518615,
+"322189312"
+]
+]
+},
+{
+"metric": {
+"namespace": "guestbook"
+},
+"values": [
+[
+1796518615,
+"11141120"
+]
+]
+},
+{
+"metric": {
+"namespace": "ingress-nginx"
+},
+"values": [
+[
+1796518615,
+"160442823.1111111"
+]
+]
+},
+{
+"metric": {
+"namespace": "k8s-health"
+},
+"values": [
+[
+1796518615,
+"129147562.66666667"
+]
+]
+},
+{
+"metric": {
+"namespace": "kube-system"
+},
+"values": [
+[
+1796518615,
+"1863598535.111111"
+]
+]
+},
+{
+"metric": {
+"namespace": "monitoring"
+},
+"values": [
+[
+1796518615,
+"452336839.1111111"
+]
+]
+},
+{
+"metric": {
+"namespace": "sandbox"
+},
+"values": [
+[
+1796518615,
+"1401059.5555555555"
+]
+]
+},
+{
+"metric": {
+"namespace": "splunk-otel"
+},
+"values": [
+[
+1796518615,
+"327895950.2222222"
+]
+]
+},
+{
+"metric": {
+"namespace": "sre"
+},
+"values": [
+[
+1796518615,
+"104686023.1111111"
+]
+]
+},
+{
+"metric": {
+"namespace": "trivy-system"
+},
+"values": [
+[
+1796518615,
+"420549290.6666667"
+]
+]
+}
+]
+}
+},
+"span": {
+"status": "success",
+"data": {
+"resultType": "vector",
+"result": [
+{
+"metric": {},
+"value": [
+1796518615.767,
+"2"
+]
+}
+]
+}
+},
+"step": 300
+}

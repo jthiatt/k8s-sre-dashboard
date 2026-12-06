@@ -1,0 +1,210 @@
+[
+{
+"namespace": "argocd",
+"kind": "Deployment",
+"name": "argocd-applicationset-controller",
+"age": 13209,
+"cpu": 0.001072817,
+"memory": 42663936.0
+},
+{
+"namespace": "argocd",
+"kind": "Deployment",
+"name": "argocd-redis",
+"age": 13210,
+"cpu": 0.003049673,
+"memory": 23457792.0
+},
+{
+"namespace": "argocd",
+"kind": "Deployment",
+"name": "argocd-repo-server",
+"age": 13210,
+"cpu": 0.0019228530000000002,
+"memory": 45240320.0
+},
+{
+"namespace": "argocd",
+"kind": "Deployment",
+"name": "argocd-server",
+"age": 13210,
+"cpu": 0.002136657,
+"memory": 43339776.0
+},
+{
+"namespace": "guestbook",
+"kind": "Deployment",
+"name": "guestbook-ui",
+"age": 13134,
+"cpu": 6.2223e-05,
+"memory": 11141120.0
+},
+{
+"namespace": "ingress-nginx",
+"kind": "Deployment",
+"name": "ingress-nginx-controller",
+"age": 5431670,
+"cpu": 0.003576945,
+"memory": 160907264.0
+},
+{
+"namespace": "k8s-health",
+"kind": "Deployment",
+"name": "k8s-health-agent",
+"age": 5315736,
+"cpu": 0.035814376,
+"memory": 80277504.0
+},
+{
+"namespace": "k8s-health",
+"kind": "Deployment",
+"name": "k8s-health-status-page",
+"age": 5315692,
+"cpu": 0.0008868830000000001,
+"memory": 48492544.0
+},
+{
+"namespace": "kube-system",
+"kind": "Deployment",
+"name": "coredns",
+"age": 5996685,
+"cpu": 0.010935682,
+"memory": 45297664.0
+},
+{
+"namespace": "kube-system",
+"kind": "Deployment",
+"name": "metrics-server",
+"age": 13262,
+"cpu": 0.005281877,
+"memory": 46653440.0
+},
+{
+"namespace": "monitoring",
+"kind": "Deployment",
+"name": "opencost",
+"age": 494,
+"cpu": 0.021211293000000003,
+"memory": 80748544.0
+},
+{
+"namespace": "monitoring",
+"kind": "Deployment",
+"name": "prom-kube-state-metrics",
+"age": 573,
+"cpu": 0.0019988980000000003,
+"memory": 48168960.0
+},
+{
+"namespace": "monitoring",
+"kind": "Deployment",
+"name": "prom-prometheus-server",
+"age": 573,
+"cpu": 0.075395124,
+"memory": 377909248.0
+},
+{
+"namespace": "sandbox",
+"kind": "Deployment",
+"name": "chatty",
+"age": 1643,
+"cpu": 0.006470074000000001,
+"memory": 1224704.0
+},
+{
+"namespace": "sandbox",
+"kind": "Deployment",
+"name": "crashy",
+"age": 13138,
+"cpu": 0.0,
+"memory": 0.0
+},
+{
+"namespace": "splunk-otel",
+"kind": "Deployment",
+"name": "otel-splunk-otel-collector-k8s-cluster-receiver",
+"age": 5996456,
+"cpu": 0.011234448000000001,
+"memory": 88289280.0
+},
+{
+"namespace": "sre",
+"kind": "Deployment",
+"name": "sre-k8s-sre-dashboard",
+"age": 11468,
+"cpu": 0.003542214,
+"memory": 104566784.0
+},
+{
+"namespace": "trivy-system",
+"kind": "Deployment",
+"name": "trivy-operator",
+"age": 13199,
+"cpu": 0.006424792,
+"memory": 263077888.0
+},
+{
+"namespace": "argocd",
+"kind": "StatefulSet",
+"name": "argocd-application-controller",
+"age": 13209,
+"cpu": 0.007640161,
+"memory": 156999680.0
+},
+{
+"namespace": "kube-system",
+"kind": "DaemonSet",
+"name": "kindnet",
+"age": 5996684,
+"cpu": 0.10013493300000001,
+"memory": 21495808.0
+},
+{
+"namespace": "kube-system",
+"kind": "DaemonSet",
+"name": "kube-proxy",
+"age": 5996685,
+"cpu": 0.001983175,
+"memory": 44818432.0
+},
+{
+"namespace": "splunk-otel",
+"kind": "DaemonSet",
+"name": "otel-splunk-otel-collector-agent",
+"age": 5996456,
+"cpu": 0.025371242000000002,
+"memory": 247132160.0
+},
+{
+"namespace": "sandbox",
+"kind": "CronJob",
+"name": "export",
+"age": 12354,
+"cpu": 0.0,
+"memory": 0.0
+},
+{
+"namespace": "sandbox",
+"kind": "CronJob",
+"name": "heartbeat",
+"age": 12354,
+"cpu": 0.0,
+"memory": 0.0
+},
+{
+"namespace": "ingress-nginx",
+"kind": "Job",
+"name": "ingress-nginx-admission-create",
+"age": 5431670,
+"cpu": 0,
+"memory": 0
+},
+{
+"namespace": "ingress-nginx",
+"kind": "Job",
+"name": "ingress-nginx-admission-patch",
+"age": 5431670,
+"cpu": 0,
+"memory": 0
+}
+]

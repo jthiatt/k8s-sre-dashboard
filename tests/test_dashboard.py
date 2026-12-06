@@ -181,3 +181,11 @@ def test_newer_trivy_reports_classify_by_purl():
     titles = [s["title"] for s in vulns.remediation(report, report["vulnerabilities"])]
     assert any(t.startswith("Rebuild") and "ubuntu" in t for t in titles)
     assert "Upgrade github.com/containerd/containerd/v2 v2.4.1 to 2.4.2 in Go modules" in titles
+
+
+def test_a_limit_without_a_request_is_the_request():
+    spec = {"containers": [{"resources": {"limits": {"cpu": "200m", "memory": "500Mi"}}},
+                           {"resources": {"requests": {"cpu": "100m"}, "limits": {"cpu": "1", "memory": "1Gi"}}}]}
+    got = workloads.requests_limits(spec)
+    assert got["cpu_request"] == pytest.approx(0.3) and got["mem_request"] == 500 * 2**20 + 2**30
+    assert got["cpu_limit"] == pytest.approx(1.2)
