@@ -456,7 +456,7 @@ def r_count(pod):
     return _rng("rows", pod).randint(1_000, 90_000)
 
 
-def log_lines(cluster, namespace, pod, container=None, tail=500, follow=False):
+def log_lines(cluster, namespace, pod, container=None, tail=500, follow=False, since_time=None):
     stack = next((s for ns, n, *_, s in CATALOG if pod.startswith(n + "-") and ns == namespace), "default")
     svc = pod.split("-")[0]
     p = next((p for p in _world(cluster)["pods"] if p["metadata"]["name"] == pod), None)
@@ -465,6 +465,8 @@ def log_lines(cluster, namespace, pod, container=None, tail=500, follow=False):
         return
     crash = p and (p["status"]["containerStatuses"][0]["state"].get("waiting") or {}).get("reason") == "CrashLoopBackOff"
     done = p and p["status"]["containerStatuses"][0]["state"].get("terminated")
+    if since_time and (crash or done):  # nothing new after the backlog: the container isn't running
+        return
     if done:  # a finished batch pod: a short, complete log
         end = datetime.fromisoformat(done["finishedAt"].replace("Z", "+00:00"))
         stamp = lambda s: (end - timedelta(seconds=s)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
@@ -482,7 +484,7 @@ def log_lines(cluster, namespace, pod, container=None, tail=500, follow=False):
     line = lambda t, ts: t.format(ts=ts.strftime("%Y-%m-%dT%H:%M:%S.") + f"{ts.microsecond // 1000:03d}Z", svc=svc,
                                   n=r.randint(1, 12), ms=r.randint(3, 900 if r.random() < 0.1 else 120), id=r.randint(1000, 99999))
     now = datetime.now(timezone.utc)
-    count = min(int(tail or 500), 2000)
+    count = 0 if since_time else min(int(tail or 500), 2000)
     gaps = [r.uniform(0.2, 3) for _ in range(count)]
     for i in range(count):
         ts = now - timedelta(seconds=sum(gaps[i:]))

@@ -72,6 +72,9 @@ const isBatch = (w) => w.kind === "CronJob" || w.kind === "Job";
 const readyText = (w) => isBatch(w) ? w.health_reason : `${w.ready}/${w.desired} ready`;
 const reasonCls = (s) => /BackOff|Err|OOM|Error|Failed|Invalid/.test(s) ? "reason-bad" : /Running|Completed|Succeeded/.test(s) ? "" : "reason-warn";
 const wlHref = (w, tab) => `#/w/${enc(w.cluster)}/${enc(w.namespace)}/${w.kind}/${enc(w.name)}${tab ? `?tab=${tab}` : ""}`;
+const wlLogHref = (w) => `#/logs/${enc(w.cluster)}/${enc(w.namespace)}/${enc(w.kind)}/${enc(w.name)}`;
+// A short tag for a pod in merged logs: the ReplicaSet pod suffix, or the whole name.
+const podTag = (pod) => { const last = pod.split("-").pop(); return last.length >= 5 ? last : pod; };
 const logHref = (cluster, ns, pod, container) => `#/logs/${enc(cluster)}/${enc(ns)}/${enc(pod)}${container ? `?container=${enc(container)}` : ""}`;
 const enc = encodeURIComponent;
 const errBanner = (errors) => Object.entries(errors || {}).map(([c, e]) => html`<div class="banner err"><strong>${c}</strong> is unreachable: <span class="mono">${e}</span></div>`);
@@ -232,6 +235,7 @@ views.workload = async ([cluster, ns, kind, name], q) => {
     <div class="crumbs"><a href="#/workloads?ctx=${enc(cluster)}">${cluster}</a> / ${ns} / ${kind}</div>
     <div class="head"><div><h1 class="name">${name}</h1><p>${st(w.health)} <span class="muted">· ${readyText(w)}${w.batch?.schedule ? html` · <code>${w.batch.schedule}</code> · last success ${w.batch.last_success ? `${since(w.batch.last_success)} ago` : "never"}` : ` · up ${dur(w.age)}`}${w.argo_app ? ` · Argo app ${w.argo_app}` : ""}</span></p></div>
       <div class="filters">${firstBad ? html`<a class="btn primary" href="${logHref(cluster, ns, firstBad.name)}">View logs</a>` : ""}
+        ${w.pods.length > 1 ? html`<a class="btn" href="${wlLogHref({ cluster, namespace: ns, kind, name })}">All pods' logs</a>` : ""}
       ${w.runbooks.slice(0, 2).map((r) => html`<a class="btn" href="#/runbooks/${r.slug}">Runbook: ${r.title}</a>`)}</div></div>
     <dl class="figures">
       <div><dt>Restarts</dt><dd>${w.restarts}</dd></div>
@@ -518,20 +522,27 @@ views.runbook = async ([slug]) => {
   return {};
 };
 
-views.logs = async ([cluster, ns, pod], q) => {
+views.logs = async ([cluster, ns, a, b], q) => {
   if (!cache.workloads) await loadWorkloads().catch(() => {});
-  const wl = (cache.workloads || []).find((w) => w.cluster === cluster && w.namespace === ns && w.pods_brief.some((p) => p.name === pod));
-  const containers = wl?.pods_brief.find((p) => p.name === pod)?.containers || [];
+  const merged = b !== undefined;  // #/logs/<cluster>/<ns>/<kind>/<name>: every pod of the workload
+  const pod = merged ? b : a;
+  const wl = (cache.workloads || []).find((w) => w.cluster === cluster && w.namespace === ns
+    && (merged ? w.kind === a && w.name === b : w.pods_brief.some((p) => p.name === pod)));
+  const containers = merged ? [] : wl?.pods_brief.find((p) => p.name === pod)?.containers || [];
+  const multi = merged && (wl?.pods_brief || []).some((p) => p.containers.length > 1);
   const opts = { container: q.get("container") || containers[0] || "", tail: q.get("tail") || "500", previous: q.get("previous") === "1",
     follow: q.get("follow") !== "0", wrap: store.get("logwrap", innerWidth < 760 ? "1" : "0") === "1" };
   draw(view, html`<div class="crumbs"><a href="#/workloads?ctx=${enc(cluster)}">${cluster}</a> / ${ns}${wl ? html` / <a href="${wlHref(wl)}">${wl.name}</a>` : ""}</div>
-    <div class="head"><div><h1 class="name">${pod}</h1></div><span class="logstat" id="logstat" aria-live="polite">Connecting…</span></div>
+    <div class="head"><div><h1 class="name">${pod}</h1>${merged ? html`<div class="sub">all pods${wl ? html` · ${wl.pods_brief.length} now` : ""}</div>` : ""}</div>
+      <span class="logstat" id="logstat" aria-live="polite">Connecting…</span></div>
     <div class="logbar">
       ${containers.length > 1 ? html`<select class="filter" id="lg-c" aria-label="Container">${containers.map((c) => html`<option ${c === opts.container ? "selected" : ""}>${c}</option>`)}</select>` : ""}
       <input class="filter" id="lg-f" type="search" placeholder="Filter (regex)" aria-label="Filter log lines">
       <select class="filter" id="lg-t" aria-label="Lines of history">${["100", "500", "2000"].map((n) => html`<option value="${n}" ${n === opts.tail ? "selected" : ""}>last ${n}</option>`)}</select>
       <label><input type="checkbox" id="lg-follow" ${opts.follow ? "checked" : ""}> Follow</label>
-      <label><input type="checkbox" id="lg-prev" ${opts.previous ? "checked" : ""}> Previous container</label>
+      ${merged ? (wl ? html`<a class="btn" href="${logHref(cluster, ns, firstBadPod(wl.pods_brief)?.name || "")}">One pod</a>` : "")
+        : html`<label><input type="checkbox" id="lg-prev" ${opts.previous ? "checked" : ""}> Previous container</label>
+      ${wl && wl.pods_brief.length > 1 ? html`<a class="btn" href="${wlLogHref(wl)}">All pods</a>` : ""}`}
       <label><input type="checkbox" id="lg-wrap" ${opts.wrap ? "checked" : ""}> Wrap</label>
       <label><input type="checkbox" id="lg-err"> Errors only</label>
       <button class="btn" id="lg-dl" type="button">Download</button>
@@ -541,15 +552,21 @@ views.logs = async ([cluster, ns, pod], q) => {
   let filter = null, errorsOnly = false, pending = [], frame = null;
   const isErr = /\b(ERROR|FATAL|CRITICAL|PANIC|Exception|Error:|panic:|level=error|"level":"error")|^\s+at /;
   const isWarn = /\b(WARN|WARNING|level=warn|"level":"warn")/;
-  const shown = (l) => (!filter || filter.test(l)) && (!errorsOnly || isErr.test(l));
-  const lineEl = (l) => {
+  const hues = new Map(), PALETTE = [174, 38, 270, 120, 330, 205, 60, 15];  // distinct hues, in order of appearance
+  const podHue = (pod) => { if (!hues.has(pod)) hues.set(pod, PALETTE[hues.size % PALETTE.length]); return hues.get(pod); };
+  const tagOf = (o) => o.p ? (multi ? `${podTag(o.p)}/${o.c}` : podTag(o.p)) : "";
+  const textOf = (o) => (o.p ? `[${tagOf(o)}] ` : "") + o.t;
+  const shown = (o) => (!filter || filter.test(o.t) || (o.p && filter.test(o.p))) && (!errorsOnly || isErr.test(o.t));
+  const lineEl = (o) => {
+    const l = o.t;
     const d = document.createElement("div");
     const m = l.match(/^(\d{4}-\d\d-\d\dT[\d:.]+Z?)\s(.*)$/);
     const body = m ? m[2] : l;
     if (isErr.test(l)) d.className = "e"; else if (isWarn.test(l)) d.className = "w";
     let inner = esc(body);
     if (filter) inner = inner.replace(new RegExp(filter.source, filter.flags.includes("g") ? filter.flags : filter.flags + "g"), (x) => `<mark>${x}</mark>`);
-    d.innerHTML = (m ? `<span class="ts">${esc(m[1].replace("T", " ").replace(/\.\d+Z?$/, ""))}</span>` : "") + inner;
+    d.innerHTML = (m ? `<span class="ts">${esc(m[1].replace("T", " ").replace(/\.\d+Z?$/, ""))}</span>` : "")
+      + (o.p ? `<span class="pt" style="--h:${podHue(o.p)}" title="${esc(o.p)}${o.c ? ` / ${esc(o.c)}` : ""}">${esc(tagOf(o))}</span>` : "") + inner;
     return d;
   };
   const atBottom = () => box.scrollHeight - box.scrollTop - box.clientHeight < 40;
@@ -566,15 +583,19 @@ views.logs = async ([cluster, ns, pod], q) => {
   };
   const rerender = () => { box.textContent = ""; pending = [...lines]; flush(); box.scrollTop = box.scrollHeight; };
   const sys = (text) => { const d = document.createElement("div"); d.className = "sys"; d.textContent = text; box.appendChild(d); };
-  let es = new EventSource(`/api/logs/${enc(cluster)}/${enc(ns)}/${enc(pod)}?container=${enc(opts.container)}&tail=${opts.tail}&follow=${opts.follow && !opts.previous ? 1 : 0}&previous=${opts.previous ? 1 : 0}`);
+  let es = new EventSource(merged
+    ? `/api/logs/${enc(cluster)}/${enc(ns)}/${enc(a)}/${enc(b)}?tail=${opts.tail}&follow=${opts.follow ? 1 : 0}`
+    : `/api/logs/${enc(cluster)}/${enc(ns)}/${enc(pod)}?container=${enc(opts.container)}&tail=${opts.tail}&follow=${opts.follow && !opts.previous ? 1 : 0}&previous=${opts.previous ? 1 : 0}`);
   es.onmessage = (e) => {
-    const l = JSON.parse(e.data);
+    const d = JSON.parse(e.data);
+    const l = merged ? { t: d.line, p: d.pod, c: d.container } : { t: d };
     lines.push(l);
     if (lines.length > MAX) lines.shift();
     pending.push(l);
     frame ??= requestAnimationFrame(flush);
   };
   const stop = () => { es?.close(); es = null; };
+  es.addEventListener("sys", (e) => { flush(); sys(JSON.parse(e.data)); });
   es.addEventListener("end", () => { stop(); flush(); sys(lines.length ? "— end of log —" : "No log output."); });
   es.addEventListener("error", (e) => {
     if (e.data) sys(`Error: ${JSON.parse(e.data)}`);
@@ -584,12 +605,12 @@ views.logs = async ([cluster, ns, pod], q) => {
   const reopen = (patch) => {
     const p = { container: opts.container, tail: opts.tail, previous: opts.previous ? "1" : "", follow: opts.follow ? "" : "0", ...patch };
     const qs = Object.entries(p).filter(([, v]) => v).map(([k, v]) => `${k}=${enc(v)}`).join("&");
-    location.hash = `#/logs/${enc(cluster)}/${enc(ns)}/${enc(pod)}${qs ? `?${qs}` : ""}`;
+    location.hash = `#/logs/${enc(cluster)}/${enc(ns)}/${merged ? `${enc(a)}/${enc(b)}` : enc(pod)}${qs ? `?${qs}` : ""}`;
   };
   $("#lg-c")?.addEventListener("change", (e) => reopen({ container: e.target.value }));
   $("#lg-t").addEventListener("change", (e) => reopen({ tail: e.target.value }));
   $("#lg-follow").addEventListener("change", (e) => reopen({ follow: e.target.checked ? "" : "0" }));
-  $("#lg-prev").addEventListener("change", (e) => reopen({ previous: e.target.checked ? "1" : "" }));
+  $("#lg-prev")?.addEventListener("change", (e) => reopen({ previous: e.target.checked ? "1" : "" }));
   $("#lg-wrap").addEventListener("change", (e) => { box.classList.toggle("wrap", e.target.checked); store.set("logwrap", e.target.checked ? "1" : "0"); });
   $("#lg-err").addEventListener("change", (e) => { errorsOnly = e.target.checked; rerender(); });
   let ft;
@@ -602,11 +623,11 @@ views.logs = async ([cluster, ns, pod], q) => {
     }, 120);
   });
   $("#lg-dl").addEventListener("click", () => {
-    const a = document.createElement("a");
-    a.href = URL.createObjectURL(new Blob([lines.join("\n") + "\n"], { type: "text/plain" }));
-    a.download = `${pod}${opts.container ? `-${opts.container}` : ""}.log`;
-    a.click();
-    URL.revokeObjectURL(a.href);
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(new Blob([lines.map(textOf).join("\n") + "\n"], { type: "text/plain" }));
+    link.download = `${pod}${merged ? "-all-pods" : opts.container ? `-${opts.container}` : ""}.log`;
+    link.click();
+    URL.revokeObjectURL(link.href);
   });
   return { cleanup: stop, filterEl: "#lg-f" };
 };
@@ -616,6 +637,7 @@ const routes = [
   [/^\/?$/, "overview", "overview"], [/^\/workloads$/, "workloads", "workloads"],
   [/^\/w\/([^/]+)\/([^/]+)\/([^/]+)\/([^/]+)$/, "workload", "workloads"],
   [/^\/logs\/([^/]+)\/([^/]+)\/([^/]+)$/, "logs", "workloads"],
+  [/^\/logs\/([^/]+)\/([^/]+)\/(Deployment|StatefulSet|DaemonSet|CronJob|Job)\/([^/]+)$/, "logs", "workloads"],
   [/^\/cost$/, "cost", "cost"], [/^\/security$/, "security", "security"],
   [/^\/pipelines$/, "pipelines", "pipelines"], [/^\/pipelines\/([^/]+)\/([^/]+)$/, "pipeline", "pipelines"],
   [/^\/status$/, "status", "status"], [/^\/runbooks$/, "runbooks", "runbooks"], [/^\/runbooks\/([^/]+)$/, "runbook", "runbooks"],
@@ -671,10 +693,13 @@ async function openLogs(text) {
   if (!cache.workloads) await loadWorkloads();
   const t = (text || "").toLowerCase();
   const pods = cache.workloads.flatMap((w) => w.pods_brief.map((p) => ({ ...p, w })));
-  const pod = pods.find((p) => p.name.toLowerCase() === t)
-    || pods.filter((p) => p.name.toLowerCase().includes(t) || p.w.name.toLowerCase().includes(t))
-      .filter((p) => !state.cluster || p.w.cluster === state.cluster).sort((a, b) => podOk(a) - podOk(b))[0];
-  if (pod) go(logHref(pod.w.cluster, pod.w.namespace, pod.name));
+  const here = (w) => !state.cluster || w.cluster === state.cluster;
+  const exact = pods.find((p) => p.name.toLowerCase() === t);
+  const wl = !exact && t && (cache.workloads.filter(here).find((w) => w.name.toLowerCase() === t)
+    || cache.workloads.filter(here).find((w) => w.name.toLowerCase().includes(t)));
+  const pod = exact || pods.filter((p) => p.name.toLowerCase().includes(t)).filter((p) => here(p.w)).sort((a, b) => podOk(a) - podOk(b))[0];
+  if (wl && wl.pods_brief.length) go(wlLogHref(wl));
+  else if (pod) go(logHref(pod.w.cluster, pod.w.namespace, pod.name));
   else go(`#/workloads?filter=${enc(text)}`);
 }
 
@@ -690,8 +715,10 @@ function suggestions(text) {
     return ["all", ...new Set(ws.map((w) => w.namespace))].filter((n) => n.includes(arg)).map((n) => ({ label: `ns ${n}`, hint: "namespace", run: () => cmd.run(n) }));
   }
   if (cmd?.name === "logs" && text.includes(" ")) {
-    return ws.flatMap((w) => w.pods_brief.map((p) => ({ p, w }))).filter(({ p }) => p.name.includes(arg)).slice(0, 10)
-      .map(({ p, w }) => ({ label: `logs ${p.name}`, hint: `${w.cluster} · ${p.status}`, run: () => go(logHref(w.cluster, w.namespace, p.name)) }));
+    const all = ws.filter((w) => w.pods_brief.length && w.name.includes(arg)).slice(0, 4)
+      .map((w) => ({ label: `logs ${w.name}`, hint: `all ${w.pods_brief.length} pods · ${w.cluster}`, run: () => go(wlLogHref(w)) }));
+    return [...all, ...ws.flatMap((w) => w.pods_brief.map((p) => ({ p, w }))).filter(({ p }) => p.name.includes(arg)).slice(0, 10 - all.length)
+      .map(({ p, w }) => ({ label: `logs ${p.name}`, hint: `${w.cluster} · ${p.status}`, run: () => go(logHref(w.cluster, w.namespace, p.name)) }))];
   }
   if (cmd && text.includes(" ")) return [{ label: text.trim(), hint: cmd.hint, run: () => cmd.run(rest.join(" ")) }];
   const t = text.trim().toLowerCase();

@@ -91,14 +91,18 @@ def items(cluster, path, **query):
     return get(cluster, path, **query).get("items", [])
 
 
-def log_lines(cluster, namespace, pod, container=None, tail=500, follow=False, previous=False):
-    """Yield a pod's log lines (str). With follow, keeps yielding until the client goes away."""
+def log_lines(cluster, namespace, pod, container=None, tail=500, follow=False, previous=False, since_time=None,
+              on_open=None):
+    """Yield a pod's log lines (str). With follow, keeps yielding until the client goes away.
+    since_time (RFC 3339) replaces tail. on_open(resp) gets the HTTP response, so another thread can close it."""
     if DEMO:
-        yield from demo.log_lines(cluster, namespace, pod, container, tail, follow)
+        yield from demo.log_lines(cluster, namespace, pod, container, tail, follow, since_time)
         return
     resp = _call(cluster, f"/api/v1/namespaces/{namespace}/pods/{pod}/log",
-                 {"container": container, "tailLines": tail, "follow": str(follow).lower(),
-                  "previous": str(previous).lower(), "timestamps": "true"}, stream=follow)
+                 {"container": container, "tailLines": None if since_time else tail, "sinceTime": since_time,
+                  "follow": str(follow).lower(), "previous": str(previous).lower(), "timestamps": "true"}, stream=follow)
+    if on_open:
+        on_open(resp)
     buf = b""
     for chunk in resp.stream(4096):
         buf += chunk
