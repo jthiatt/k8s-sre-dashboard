@@ -321,6 +321,8 @@ def perform(ident, action, b, **audit):
         return done("denied", 403, "You don't have permission to make changes.")
     if not all(isinstance(v, str) and v for v in (cluster, namespace, name)) or cluster not in kube.clusters():
         return done("refused", 400, "cluster, namespace and name are required")
+    if not (kube.NAME.match(namespace) and kube.NAME.match(name)):  # they go into API paths: no "/", "..", "?"
+        return done("refused", 400, "namespace and name must be Kubernetes names")
     if needs_typed_name(cluster) and b.get("confirm") != name:
         return done("refused", 400, f"{cluster} looks like production: type the name ({name}) to confirm.")
     try:
@@ -329,4 +331,6 @@ def perform(ident, action, b, **audit):
         return done("refused", 409, str(e))
     except kube.ApiError as e:  # e.g. 403 from RBAC without deploy/rbac-actions.yaml
         return done("error", e.status if 400 <= e.status < 500 else 502, str(e))
+    except Exception as e:  # unreachable, timeout, NotFound, GitHub down: still audited, the change may have happened
+        return done("error", 502, f"{type(e).__name__}: {e}"[:400])
     return done("ok", 200, message + (" (demo data: nothing was changed)" if kube.DEMO else ""))
