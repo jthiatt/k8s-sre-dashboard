@@ -292,7 +292,7 @@ def open_pr(app, workload, container, old, new, user, cves=None):
         lines[i] = after
     text = "\n".join(lines)
     repo, name = hit["repo"], workload["name"]
-    branch = f"{BRANCH_PREFIX}{app['name']}-{re.sub(r'[^A-Za-z0-9._-]+', '-', split_image(new)[1] or 'digest')[:40]}-{int(time.time())}"
+    branch = f"{BRANCH_PREFIX}{app['name']}/{re.sub(r'[^A-Za-z0-9._-]+', '-', split_image(new)[1] or 'digest')[:40]}-{int(time.time())}"
     gh("POST", f"/repos/{repo}/git/refs", {"ref": f"refs/heads/{branch}", "sha": base_sha})
     title = f"Update {split_image(old)[0].rsplit('/', 1)[-1]} {split_image(old)[1] or ''} → {split_image(new)[1] or split_image(new)[2] or new} in {name}".replace("  ", " ")
     gh("PUT", f"/repos/{repo}/contents/{hit['path']}", {"message": title, "branch": branch, "sha": hit["sha"],
@@ -326,4 +326,4 @@ def prs(app):
     return [{"number": p["number"], "title": p["title"], "url": p["html_url"], "created": p["created_at"],
              "state": "merged" if p.get("merged_at") else p["state"], "merged": p.get("merged_at"),
              "deployed": bool(p.get("merge_commit_sha")) and p.get("merged_at") is not None and p["merge_commit_sha"] in deployed}
-            for p in listing if p["head"]["ref"].startswith(f"{BRANCH_PREFIX}{app['name']}-")][:10]
+            for p in listing if p["head"]["ref"].startswith(f"{BRANCH_PREFIX}{app['name']}/")][:10]
