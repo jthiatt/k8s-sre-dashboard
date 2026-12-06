@@ -83,6 +83,7 @@ image, so on a laptop running it with `uv` is simpler.
 | Cost history, trends | `OPENCOST_URL` and/or `PROMETHEUS_URL` | one live sample, with a note saying so |
 | Security | Trivy Operator in the cluster | "not scanned" |
 | Pipelines | Argo CD Applications in the cluster; `GITHUB_TOKEN` for CI runs | apps without CI history |
+| CPU throttling | `PROMETHEUS_URL` scraping the kubelet's cAdvisor metrics | "–", and an estimate on the Resources tab |
 | Traffic | Cilium with Hubble Relay, `HUBBLE_RELAY_URL`; Hubble metrics in `PROMETHEUS_URL` for 5-minute rates | the section says how to configure it; edge details without 5-minute numbers |
 | Status | `SPLUNK_REALM`, `SPLUNK_API_TOKEN` (API, read) and the k8s-health agents | a setup note |
 
@@ -203,6 +204,33 @@ switch it to Initial, Recreate or Auto, or remove it. Auto and Recreate are refu
 since the two would fight. Without the VPA, the tab says so and uses the dashboard's own numbers. The chat can
 propose a resize (e.g. more memory for an OOMKilled container) or a VPA, and you can adjust the numbers when
 approving.
+
+### CPU throttling
+
+A container with a CPU limit gets a quota every 100ms period. When it uses the quota up early, the kernel pauses it
+until the next period. Requests wait, health checks time out, and average CPU use can still look low. The dashboard
+measures this from cAdvisor's counters in Prometheus, per container:
+
+- **Throttled:** the share of CPU periods the container was paused in. The list shows the p95 over the last hour, so a
+  burst a few minutes ago still shows. "now" is the last 5 minutes.
+  `rate(container_cpu_cfs_throttled_periods_total[5m]) / rate(container_cpu_cfs_periods_total[5m])`
+- **CPU-seconds lost per second:** `rate(container_cpu_cfs_throttled_seconds_total[5m])`, summed over the pods.
+
+A workload shows its worst container on its worst pod. Only current pods count, so after a rollout removes a limit,
+the workload drops off the list. 5% of periods or more is a warning, 25% or more is serious.
+
+Where it shows:
+- **Overview:** the most throttled workloads.
+- **Workloads:** a sortable **CPU throttled** column, and a **CPU throttled** filter.
+- **Resources tab:** each container's numbers, with a warning and **Remove CPU limit…**, which keeps the request.
+- **Chat:** Claude sees it when it looks into latency or timeouts.
+
+A container without a CPU limit can't be throttled and shows "no limit". Some runtimes (cri-dockerd, for example
+minikube with the Docker driver) label only the pod's cgroup, so there the numbers are for the whole pod.
+
+Without Prometheus, throttling isn't measured, and the Resources tab falls back to an estimate (CPU use near the
+limit). The kubelet serves the same counters at `/metrics/cadvisor`, but reading them takes `nodes/proxy`, which is
+far more access than a read-only dashboard should have, so there's no fallback.
 
 ### Autoscaling
 

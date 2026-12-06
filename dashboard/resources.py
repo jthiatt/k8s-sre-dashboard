@@ -8,7 +8,7 @@ The dashboard's recommendation per container:
 """
 import math
 
-from dashboard import cost, kube
+from dashboard import cost, kube, throttling
 from dashboard.kube import cached, items
 from dashboard.workloads import qty
 
@@ -90,15 +90,28 @@ def vpa_recommendation(v, container):
     return out
 
 
-def panel(cluster, w, h=None):
-    """What the workload page's Resources tab and the chat need."""
+def panel(cluster, w, h=None, thr=None):
+    """What the workload page's Resources tab and the chat need. thr: throttling.for_cluster's result."""
     oom = any(p.get("last_termination") == "OOMKilled" for p in w["pods"])
     v = vpa_for(cluster, w["namespace"], w["kind"], w["name"])
     single = len(w["containers"]) == 1
+    t = ((thr or {}).get("workloads") or {}).get((w["namespace"], w["kind"], w["name"])) or {}
+    measured = bool((thr or {}).get("source"))
+    # per container: measured throttling ({} when it has a CPU limit and wasn't throttled), or None without a CPU limit
+    # or without Prometheus
+    cs = t.get("containers", {})  # "": measured for the whole pod only (see throttling.py): it applies to each limited container
+
+    def throttle(c):
+        if not (measured and c["cpu_limit"]):
+            return None
+        if c["name"] in cs:
+            return throttling.brief(cs[c["name"]])
+        return {**throttling.brief(cs[""]), "pod": True} if "" in cs else {"now": 0.0, "peak": 0.0, "secs": 0.0}
     containers = [{**c, "recommendation": recommend(c, h, oom, single), "vpa": vpa_recommendation(v, c["name"]),
-                   "vpa_bounds": ((v or {}).get("recommendations") or {}).get(c["name"])} for c in w["containers"]]
+                   "vpa_bounds": ((v or {}).get("recommendations") or {}).get(c["name"]), "throttle": throttle(c)} for c in w["containers"]]
     return {"containers": containers, "replicas": max(w["desired"], 1), "oom": oom,
-            "throttle_risk": any(c["cpu_limit"] and c["cpu_used"] and c["cpu_used"] > 0.8 * c["cpu_limit"] for c in w["containers"]),
+            "throttle_measured": measured, "throttle_levels": {"warn": throttling.WARN, "serious": throttling.SERIOUS},
+            "throttle_risk": not measured and any(c["cpu_limit"] and c["cpu_used"] and c["cpu_used"] > 0.8 * c["cpu_limit"] for c in w["containers"]),
             "vpa_supported": vpa_supported(cluster), "vpa": v, "hpa": hpa_for(cluster, w["namespace"], w["kind"], w["name"]),
             "argo_app": w.get("argo_app"),
             "prices": {"cpu_hourly": cost.CPU_HOURLY, "mem_gib_hourly": cost.MEM_HOURLY, "hours": cost.HOURS_PER_MONTH}}

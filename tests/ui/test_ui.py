@@ -466,6 +466,33 @@ def test_resources_tab_resize_with_warnings_and_rollback(page, base_url, errors,
     assert errors == []
 
 
+def test_cpu_throttling_in_overview_list_and_resources(page, base_url, errors, actions_on):
+    go(page, base_url, "/")
+    panel = page.locator("section.panel", has_text="CPU throttling")
+    expect(panel.locator("li").first).to_contain_text("api-gateway")
+    expect(panel.locator("li").first.locator(".badge.CRITICAL")).to_have_text("38%")
+    page.goto(f"{base_url}/#/workloads?throttled=1")
+    rows = page.locator("#wl tbody tr")
+    expect(rows.first).to_contain_text("api-gateway")
+    expect(rows).to_have_count(9)  # api-gateway, notifications, k8s-health-agent in 3 clusters; auth (1%) is under 5%
+    page.goto(f"{base_url}/#/w/prod-us-east-1/shop/Deployment/api-gateway?tab=resources")  # Argo auto-sync: no resize here
+    expect(page.locator(".banner", has_text="CPU throttled")).to_contain_text("paused in 38% of CPU periods")
+    page.goto(f"{base_url}/#/w/prod-us-east-1/observability/Deployment/k8s-health-agent?tab=resources")
+    banner = page.locator(".banner", has_text="CPU throttled")
+    expect(banner).to_contain_text("paused in 27% of CPU periods")
+    expect(page.locator("#tab tbody tr").first).to_contain_text("27%")
+    banner.get_by_role("button", name="Remove CPU limit…").click()
+    dialog = page.locator("dialog.confirm")
+    expect(dialog.locator("#cf-cpu_limit")).to_have_value("")
+    expect(dialog.locator("#cf-cpu_request")).to_have_value("50m")  # the request stays when the limit goes
+    dialog.locator("#cf-name").fill("k8s-health-agent")
+    dialog.get_by_role("button", name="Resize").click()
+    expect(page.locator("#toast")).to_contain_text("Resizing k8s-health-agent")
+    res = actions_on[-1][3]["spec"]["template"]["spec"]["containers"][0]["resources"]
+    assert res == {"limits": {"cpu": None}}  # only the CPU limit goes (null removes it); the request is untouched
+    assert errors == []
+
+
 def test_resources_tab_under_auto_sync_offers_the_vpa_not_a_resize(page, base_url, actions_on):
     go(page, base_url, "/w/prod-us-east-1/shop/Deployment/checkout?tab=resources")
     tab = page.locator("#tab")

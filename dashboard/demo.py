@@ -35,6 +35,9 @@ CATALOG = [
     ("observability", "k8s-health-agent", "Deployment", 3, "50m", 64, "python"),
 ]
 APP_NAMESPACES = {"shop", "data"}
+# workloads with a CPU limit, and how throttled they are: (now, peak) share of CFS periods, CPU-seconds lost per second
+THROTTLED = {"api-gateway": (0.22, 0.38, 0.41), "notifications": (0.04, 0.12, 0.03), "k8s-health-agent": (0.09, 0.27, 0.02),
+             "auth": (0.003, 0.01, 0.002)}
 IMAGES = {
     "coredns": "registry.k8s.io/coredns/coredns:v1.11.1", "cilium": "quay.io/cilium/cilium:v1.15.3",
     "argocd": "quay.io/argoproj/argocd:v2.10.4", "otel": "quay.io/signalfx/splunk-otel-collector:0.96.0",
@@ -142,7 +145,8 @@ def _world(cluster):
                "spec": {"replicas": replicas, "template": {"spec": {"containers": [{
                    "name": name, "image": image,
                    "resources": {"requests": {"cpu": cpu, "memory": f"{mem}Mi"},
-                                 "limits": {"memory": f"{mem}Mi"} if stack in ("java", "python", "go") else {}}}]}}},
+                                 "limits": {**({"memory": f"{mem}Mi"} if stack in ("java", "python", "go") else {}),
+                                            **({"cpu": cpu} if name in THROTTLED else {})}}}]}}},
                "status": {"readyReplicas": ready, "replicas": replicas, "availableReplicas": ready}}
         if kind == "DaemonSet":
             obj["status"] = {"desiredNumberScheduled": replicas, "numberReady": ready, "currentNumberScheduled": replicas}
@@ -707,3 +711,15 @@ def traffic_metrics(cluster, namespace):
     return [{"from": key(s), "to": key(d), "rps": rps if port == 8080 else 0.0, "errors_rps": round(rps * err, 3) if port == 8080 else 0.0,
              "p95_ms": round(ms * 3, 1) if port == 8080 else None, "drops_ps": rps if drop else 0.0, "drop_reasons": {drop: rps} if drop else {}}
             for s, d, port, rps, err, ms, drop in _traffic_edges(cluster)]
+
+
+def throttling(cluster):
+    """In the shape throttling.parse gives: the THROTTLED workloads, a little noise per refresh."""
+    out = {}
+    for ns, name, kind, *_ in CATALOG:
+        if name in THROTTLED:
+            now, peak, secs = THROTTLED[name]
+            now = min(peak, now * random.uniform(0.8, 1.2))
+            c = {"now": now, "peak": peak, "secs": secs}
+            out[(ns, kind, name)] = {**c, "containers": {name: dict(c)}}
+    return out

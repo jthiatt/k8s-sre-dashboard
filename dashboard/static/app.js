@@ -20,6 +20,19 @@ const money = (n) => n == null ? "–" : n >= 1000 ? `$${Math.round(n).toLocaleS
 const dur = (s) => s == null ? "–" : s < 60 ? `${s}s` : s < 3600 ? `${Math.round(s / 60)}m` : s < 172800 ? `${Math.round(s / 3600)}h` : `${Math.round(s / 86400)}d`;
 const since = (iso) => iso ? dur(Math.max(0, Math.round((Date.now() - Date.parse(iso)) / 1000))) : "–";
 const pct = (f) => f == null ? "–" : `${Math.round(f * 100)}%`;
+// CPU throttling: share of CFS periods a container was paused in. Same thresholds as dashboard/throttling.py.
+const THROTTLE = { warn: 0.05, serious: 0.25 };
+const thrPct = (f) => f > 0 && f < 0.01 ? `${(f * 100).toFixed(1)}%` : pct(f);
+const throttleLevel = (f) => f >= THROTTLE.serious ? "CRITICAL" : f >= THROTTLE.warn ? "HIGH" : "";
+const throttled = (w) => (w.throttle?.peak || 0) >= THROTTLE.warn;
+function throttleCell(t, hasLimit, measured) {
+  if (!measured) return html`<span class="muted" title="Needs Prometheus with cAdvisor metrics (PROMETHEUS_URL)">–</span>`;
+  if (!hasLimit) return html`<span class="muted" title="No CPU limit, so it can't be throttled">no limit</span>`;
+  if (!t?.peak) return html`<span class="muted">0%</span>`;
+  const lv = throttleLevel(t.peak);
+  return html`<span title="Paused in ${thrPct(t.peak)} of CPU periods (p95 over the last hour); ${thrPct(t.now)} in the last 5 minutes">${lv ? html`<span class="badge ${lv}">${thrPct(t.peak)}</span>` : thrPct(t.peak)}</span>
+    <div class="sub">now ${thrPct(t.now)}${t.pod ? " · whole pod" : ""}</div>`;
+}
 const uptime = (u) => u == null ? "no data" : `${(Math.floor(u * 10000) / 100).toFixed(2).replace(/\.?0+$/, "")}%`;
 const short = (sha) => sha ? sha.slice(0, 7) : "–";
 const plural = (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`;
@@ -145,6 +158,7 @@ views.overview = async () => {
     return g;
   }, {})).sort((a, b) => b.vulns.risk - a.vulns.risk);
   const sum = (k) => cs.reduce((a, c) => a + c[k], 0);
+  const hot = ws.filter(throttled).sort((a, b) => b.throttle.peak - a.throttle.peak), measured = ws.some((w) => w.throttle != null);
   draw(view, html`
     <div class="head"><div><h1>${problems.length ? `${plural(problems.length, "workload")} need${problems.length === 1 ? "s" : ""} attention` : "All workloads healthy"}</h1>
       <p class="muted">${plural(cs.length, "cluster")} · ${plural(ws.length, "workload")} · ${plural(sum("pods"), "pod")}</p></div></div>
@@ -173,6 +187,12 @@ views.overview = async () => {
           <span class="what"><a class="name" href="${wlHref(w, "security")}">${w.name}</a><span class="sub"> ${w.clusters.join(", ")} · ${w.vulns.fixable} fixable</span></span></li>`)}</ul>`
           : html`<p class="muted">No critical findings${ws.some((w) => w.vulns.scanned) ? "" : ". No Trivy reports found: is Trivy Operator installed?"}</p>`}
       </section>
+      <section class="panel"><h2>CPU throttling</h2>
+        ${hot.length ? html`<ul class="attention">${hot.slice(0, 8).map((w) => html`<li><span class="badge ${throttleLevel(w.throttle.peak)}">${thrPct(w.throttle.peak)}</span>
+          <span class="what"><a class="name" href="${wlHref(w, "resources")}">${w.name}</a><span class="sub"> ${w.cluster}/${w.namespace} · now ${thrPct(w.throttle.now)}, ${w.throttle.secs.toFixed(2)} CPU-s lost/s</span></span></li>`)}</ul>
+          ${hot.length > 8 ? html`<p><a href="#/workloads?throttled=1">All ${hot.length} throttled workloads</a></p>` : ""}`
+          : html`<p class="muted">${measured ? "No workload is paused in 5% or more of its CPU periods." : "Not measured: throttling needs Prometheus with cAdvisor metrics (PROMETHEUS_URL)."}</p>`}
+      </section>
     </div>
     <section><h2>Clusters</h2><div id="clusters"></div></section>`);
   makeTable($("#clusters"), [
@@ -194,12 +214,12 @@ views.overview = async () => {
 views.workloads = async (_, q) => {
   if (q.get("ctx")) { setContext(q.get("ctx")); history.replaceState(null, "", "#/workloads"); }
   if (q.get("filter") != null) state.filters.wl = q.get("filter");
-  const problemsOnly = q.get("problems") === "1";
+  const problemsOnly = q.get("problems") === "1", throttledOnly = q.get("throttled") === "1";
   draw(view, html`<div class="head"><div><h1>Workloads</h1><p class="muted" id="wl-sub">Loading…</p></div>
     <div class="filters">${filterBox("wl", "Filter by name, namespace, image")}
-      <span class="seg" role="group" aria-label="Show"><button type="button" data-show="all" aria-pressed="${!problemsOnly}">All</button><button type="button" data-show="problems" aria-pressed="${problemsOnly}">Problems</button></span></div></div>
+      <span class="seg" role="group" aria-label="Show"><button type="button" data-show="all" aria-pressed="${!problemsOnly && !throttledOnly}">All</button><button type="button" data-show="problems" aria-pressed="${problemsOnly}">Problems</button><button type="button" data-show="throttled" aria-pressed="${throttledOnly}">CPU throttled</button></span></div></div>
     <div id="wl-err"></div><div id="wl"></div>`);
-  $$("[data-show]").forEach((b) => b.addEventListener("click", () => { location.hash = b.dataset.show === "problems" ? "#/workloads?problems=1" : "#/workloads"; }));
+  $$("[data-show]").forEach((b) => b.addEventListener("click", () => { location.hash = { problems: "#/workloads?problems=1", throttled: "#/workloads?throttled=1" }[b.dataset.show] || "#/workloads"; }));
   const multi = !state.cluster;
   const table = makeTable($("#wl"), [
     { id: "health", label: "Health", sort: (w) => ({ down: 0, degraded: 1, healthy: 3 })[w.health] ?? 2, cell: (w) => st(w.health) },
@@ -210,14 +230,16 @@ views.workloads = async (_, q) => {
     { id: "restarts", label: "Restarts", cls: "num", sort: (w) => w.restarts, cell: (w) => w.restarts },
     { id: "cpu", label: "CPU", opt: true, sort: (w) => w.cpu, cell: (w) => meter(w.cpu, w.cpu_request, fmtCpu, w.has_metrics) },
     { id: "mem", label: "Memory", opt: true, sort: (w) => w.memory, cell: (w) => meter(w.memory, w.mem_request, fmtMem, w.has_metrics) },
+    { id: "throttle", label: "CPU throttled", cls: "num", sort: (w) => w.throttle?.peak ?? (w.throttle ? 0 : -1), cell: (w) => throttleCell(w.throttle, w.cpu_limit, w.throttle != null) },
     { id: "cost", label: "Est. / month", cls: "num", opt: true, sort: (w) => w.cost.monthly, cell: (w) => money(w.cost.monthly) },
     { id: "vulns", label: "Vulnerabilities", sort: (w) => w.vulns.risk, cell: (w) => w.vulns.scanned ? sev(w.vulns.counts) : html`<span class="muted">not scanned</span>` },
     { id: "age", label: "Age", cls: "num", opt: true, sort: (w) => w.age, cell: (w) => dur(w.age) },
-  ], { filterKey: "wl", match: (w) => `${w.name} ${w.namespace} ${w.cluster} ${w.kind} ${w.images.join(" ")}`, initialSort: { id: "health", dir: "asc" }, empty: "No workloads in this scope." });
+  ], { filterKey: "wl", match: (w) => `${w.name} ${w.namespace} ${w.cluster} ${w.kind} ${w.images.join(" ")}`, initialSort: throttledOnly ? { id: "throttle", dir: "desc" } : { id: "health", dir: "asc" },
+    empty: throttledOnly ? "No workload is paused in 5% or more of its CPU periods." : "No workloads in this scope." });
   view.addEventListener("refilter", table.render);
   const refresh = async () => {
     const d = await loadWorkloads();
-    const rows = d.workloads.filter((w) => (!state.cluster || w.cluster === state.cluster) && inNs(w) && (!problemsOnly || w.health === "down" || w.health === "degraded"))
+    const rows = d.workloads.filter((w) => (!state.cluster || w.cluster === state.cluster) && inNs(w) && (!problemsOnly || w.health === "down" || w.health === "degraded") && (!throttledOnly || throttled(w)))
       .map((w) => ({ ...w, href: wlHref(w), logs: w.pods_brief[0] ? logHref(w.cluster, w.namespace, firstBadPod(w.pods_brief).name) : null }));
     draw($("#wl-err"), html`${errBanner(d.errors)}`);
     $("#wl-sub").textContent = `${plural(rows.length, "workload")} in ${state.cluster || "all clusters"}${state.ns ? ` / ${state.ns}` : ""}`;
@@ -364,12 +386,17 @@ function resourcesPanel(w, t0) {
     ${rec.mem_request ? ` · mem ${rec.mem_request}` : ""}</span> <span class="sub">${src}: ${rec.why.join("; ")}</span> ${act ? rt(c, rec, "Apply…") : ""}</div>` : "";
   return html`
     ${r.oom ? html`<div class="banner err">OOMKilled recently: the container needs more memory than its limit. Usage stops at the limit, so the real peak is higher.</div>` : ""}
-    ${r.throttle_risk ? html`<div class="banner">CPU is near its limit: the container is likely being throttled.</div>` : ""}
+    ${r.containers.filter((c) => (c.throttle?.peak || 0) >= THROTTLE.warn).map((c) => html`<div class="banner ${c.throttle.peak >= THROTTLE.serious ? "err" : ""}">
+      ${c.name} is CPU throttled: paused in ${thrPct(c.throttle.peak)} of CPU periods (p95, last hour; ${thrPct(c.throttle.now)} now), losing ${c.throttle.secs.toFixed(2)} CPU-seconds per second.
+      Its CPU limit (${c.set.limits.cpu}) is the bottleneck even if average use looks low: remove it, or raise it above peak use.
+      ${act ? rt(c, { cpu_limit: "", cpu_request: c.set.requests.cpu || c.set.limits.cpu }, "Remove CPU limit…") : ""}</div>`)}
+    ${r.throttle_risk ? html`<div class="banner">CPU is near its limit: the container is likely being throttled (an estimate; Prometheus would measure it).</div>` : ""}
     ${w.pipeline?.auto_sync && canAct() ? html`<div class="banner">Argo CD app ${w.argo_app} has auto-sync on: change requests and limits in Git, or it puts them back.</div>` : ""}
-    <div class="table-wrap"><table><thead><tr><th>Container</th><th>CPU request / limit</th><th class="num">CPU peak</th><th>Memory request / limit</th><th class="num">Memory peak</th><th>Recommendation</th><th></th></tr></thead><tbody>
+    <div class="table-wrap"><table><thead><tr><th>Container</th><th>CPU request / limit</th><th class="num">CPU peak</th><th class="num">CPU throttled</th><th>Memory request / limit</th><th class="num">Memory peak</th><th>Recommendation</th><th></th></tr></thead><tbody>
     ${r.containers.map((c) => html`<tr><td class="name">${c.name}</td>
       <td class="mono">${c.set.requests.cpu || html`<span class="muted">${c.cpu_request ? "= limit" : "none"}</span>`} / ${c.set.limits.cpu || html`<span class="muted">none</span>`}</td>
       <td class="num">${fmtCpu(c.cpu_used)}</td>
+      <td class="num">${throttleCell(c.throttle, c.cpu_limit, r.throttle_measured)}</td>
       <td class="mono">${c.set.requests.memory || html`<span class="muted">${c.mem_request ? "= limit" : "none"}</span>`} / ${c.set.limits.memory || html`<span class="muted">none</span>`}</td>
       <td class="num">${fmtMem(c.mem_used)}${c.mem_limit && c.mem_used > 0.9 * c.mem_limit ? html` <span class="badge HIGH">near limit</span>` : ""}</td>
       <td class="wrap">${recCell(c, c.recommendation, "From usage")}${recCell(c, c.vpa, "VPA")}${!c.recommendation && !c.vpa ? html`<span class="muted">No usage data yet</span>` : ""}</td>
