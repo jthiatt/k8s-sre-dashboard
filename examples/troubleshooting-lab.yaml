@@ -1,0 +1,158 @@
+# Broken workloads for testing Explain and the troubleshooting chat.
+#   kubectl apply -f examples/troubleshooting-lab.yaml
+#   kubectl delete namespace troubleshoot        # clean up
+# Each one fails in a way a runbook covers (or deliberately doesn't), with the cause visible in logs, events or status.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: troubleshoot
+---
+# OOMKilled -> CrashLoopBackOff. Runbook: oomkilled. Cause: loads 300Mi into a 128Mi limit.
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: price-cache, namespace: troubleshoot, labels: {app: price-cache}}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: price-cache}}
+  template:
+    metadata: {labels: {app: price-cache}}
+    spec:
+      containers:
+      - name: app
+        image: python:3.12-alpine
+        command: ["python", "-u", "-c"]
+        args:
+        - |
+          import time
+          print("price-cache starting, warming cache from catalog snapshot", flush=True)
+          blocks = []
+          for i in range(1, 31):
+              blocks.append(bytearray(10 * 1024 * 1024))
+              print(f"warmed {i * 10}Mi of 300Mi", flush=True)
+              time.sleep(0.3)
+          print("cache warm, serving", flush=True)
+          time.sleep(3600)
+        resources:
+          requests: {cpu: 50m, memory: 128Mi}
+          limits: {memory: 128Mi}
+---
+# CrashLoopBackOff from missing configuration. Runbook: crashloopbackoff. Cause in the logs (the env itself is never read).
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: orders-api, namespace: troubleshoot, labels: {app: orders-api}}
+spec:
+  replicas: 2
+  selector: {matchLabels: {app: orders-api}}
+  template:
+    metadata: {labels: {app: orders-api}}
+    spec:
+      containers:
+      - name: app
+        image: busybox:1.36
+        command: ["sh", "-c"]
+        args:
+        - |
+          echo "orders-api v2.3.1 starting"
+          echo "reading config from environment"
+          if [ -z "$DATABASE_URL" ]; then
+            echo "FATAL: DATABASE_URL is not set; expected it from secret orders-db (key: url)" >&2
+            exit 1
+          fi
+        resources: {requests: {cpu: 10m, memory: 16Mi}, limits: {memory: 32Mi}}
+---
+# ImagePullBackOff. Runbook: imagepullbackoff. Cause: a tag that doesn't exist.
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: checkout-web, namespace: troubleshoot, labels: {app: checkout-web}}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: checkout-web}}
+  template:
+    metadata: {labels: {app: checkout-web}}
+    spec:
+      containers:
+      - name: web
+        image: nginx:1.27.99-does-not-exist
+        resources: {requests: {cpu: 10m, memory: 16Mi}}
+---
+# Pending. Runbook: pending-pods. Cause: asks for more CPU than the node has (8 cores).
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: report-builder, namespace: troubleshoot, labels: {app: report-builder}}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: report-builder}}
+  template:
+    metadata: {labels: {app: report-builder}}
+    spec:
+      containers:
+      - name: app
+        image: busybox:1.36
+        command: ["sleep", "infinity"]
+        resources: {requests: {cpu: "24", memory: 64Mi}}
+---
+# Failed Job. Runbook: failed-jobs. Cause in the logs.
+apiVersion: batch/v1
+kind: Job
+metadata: {name: db-migrate-42, namespace: troubleshoot}
+spec:
+  backoffLimit: 2
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+      - name: migrate
+        image: busybox:1.36
+        command: ["sh", "-c"]
+        args:
+        - |
+          echo "applying migration 0042_add_order_index"
+          echo "ERROR: relation \"orders_customer_id_idx\" already exists" >&2
+          echo "migration 0042 failed, rolling back" >&2
+          exit 1
+---
+# Wedged after a while: Running but not Ready, no restart. No runbook covers it (the chat should offer to draft one).
+# A restart is the right mitigation: each new pod works for 10 minutes. Good for testing propose -> approve -> verify.
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: inventory-worker, namespace: troubleshoot, labels: {app: inventory-worker}}
+spec:
+  replicas: 2
+  selector: {matchLabels: {app: inventory-worker}}
+  template:
+    metadata: {labels: {app: inventory-worker}}
+    spec:
+      containers:
+      - name: worker
+        image: busybox:1.36
+        command: ["sh", "-c"]
+        args:
+        - |
+          touch /tmp/healthy
+          echo "inventory-worker started, pool size 8"
+          i=0
+          while [ $i -lt 60 ]; do echo "processed batch $i"; i=$((i+1)); sleep 10; done
+          rm /tmp/healthy
+          echo "ERROR: all 8 workers blocked waiting on lock inventory_sync; deadlock detected, no progress since batch 59" >&2
+          sleep infinity
+        readinessProbe:
+          exec: {command: ["cat", "/tmp/healthy"]}
+          periodSeconds: 5
+        resources: {requests: {cpu: 10m, memory: 16Mi}, limits: {memory: 32Mi}}
+---
+# Vulnerable: nginx 1.16 on Debian 10 (end of life), many critical/high CVEs, runs as root. Trivy scans it within a few
+# minutes. Remediation: move to a current image (e.g. nginx:1.27-alpine) and run as non-root.
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: legacy-web, namespace: troubleshoot, labels: {app: legacy-web}}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: legacy-web}}
+  template:
+    metadata: {labels: {app: legacy-web}}
+    spec:
+      containers:
+      - name: web
+        image: nginx:1.16.0
+        ports: [{containerPort: 80}]
+        resources: {requests: {cpu: 10m, memory: 32Mi}, limits: {memory: 128Mi}}

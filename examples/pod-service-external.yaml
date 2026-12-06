@@ -1,0 +1,105 @@
+# A pod talking to a Service in the cluster and to the internet, for the Traffic view (Cilium + Hubble).
+#   kubectl apply -f examples/pod-service-external.yaml
+#   Traffic → namespace "demo"
+#
+# client  → backend (Service, HTTP)       every second:   GET /api/orders, now and then /api/fail (500)
+# client  → example.com (outside, HTTP)   every 5 seconds
+# client  → api.github.com (outside, TLS) every 10 seconds: only the connection is visible, named by DNS
+#
+# The CiliumNetworkPolicy on the client is what makes HTTP paths and DNS names visible (Cilium's L7 proxy). It's also
+# an allow list: anything else the client tries is dropped, which shows up as a red dashed line.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: demo
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: backend
+  namespace: demo
+data:
+  server.py: |
+    import json, random
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    class H(BaseHTTPRequestHandler):
+        def do_GET(self):
+            code = 500 if self.path == "/api/fail" else 200
+            body = json.dumps({"path": self.path, "orders": random.randint(1, 50)}).encode()
+            self.send_response(code); self.send_header("Content-Type", "application/json"); self.end_headers(); self.wfile.write(body)
+        def log_message(self, *a): pass
+    ThreadingHTTPServer(("", 8080), H).serve_forever()
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: backend
+  namespace: demo
+spec:
+  replicas: 2
+  selector: {matchLabels: {app: backend}}
+  template:
+    metadata: {labels: {app: backend}}
+    spec:
+      containers:
+      - name: backend
+        image: python:3.12-alpine
+        command: ["python", "-u", "/srv/server.py"]
+        ports: [{containerPort: 8080}]
+        volumeMounts: [{name: code, mountPath: /srv}]
+        resources: {requests: {cpu: 10m, memory: 32Mi}, limits: {memory: 64Mi}}
+      volumes: [{name: code, configMap: {name: backend}}]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: backend
+  namespace: demo
+spec:
+  selector: {app: backend}
+  ports: [{port: 80, targetPort: 8080}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: client
+  namespace: demo
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: client}}
+  template:
+    metadata: {labels: {app: client}}
+    spec:
+      containers:
+      - name: client
+        image: curlimages/curl:8.11.1
+        command: ["sh", "-c"]
+        args:
+        - |
+          i=0
+          while true; do
+            i=$((i+1))
+            curl -s -o /dev/null -m 3 http://backend/api/orders
+            [ $((i % 7)) = 0 ] && curl -s -o /dev/null -m 3 http://backend/api/fail
+            [ $((i % 5)) = 0 ] && curl -s -o /dev/null -m 5 http://example.com/
+            [ $((i % 10)) = 0 ] && curl -s -o /dev/null -m 5 https://api.github.com/zen
+            sleep 1
+          done
+        resources: {requests: {cpu: 10m, memory: 16Mi}, limits: {memory: 32Mi}}
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: client-egress
+  namespace: demo
+spec:
+  endpointSelector: {matchLabels: {app: client}}
+  egress:
+  - toEndpoints: [{matchLabels: {k8s:io.kubernetes.pod.namespace: kube-system, k8s-app: kube-dns}}]
+    toPorts: [{ports: [{port: "53", protocol: ANY}], rules: {dns: [{matchPattern: "*"}]}}]  # DNS names on flows
+  - toEndpoints: [{matchLabels: {app: backend}}]
+    toPorts: [{ports: [{port: "8080", protocol: TCP}], rules: {http: [{}]}}]                # HTTP method, path, status
+  - toFQDNs: [{matchName: example.com}]
+    toPorts: [{ports: [{port: "80", protocol: TCP}], rules: {http: [{}]}}]
+  - toFQDNs: [{matchName: api.github.com}]
+    toPorts: [{ports: [{port: "443", protocol: TCP}]}]
