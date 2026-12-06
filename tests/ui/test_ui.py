@@ -1,0 +1,112 @@
+import re
+
+import pytest
+from playwright.sync_api import expect
+
+ROUTES = ["/", "/workloads", "/workloads?problems=1", "/cost", "/security", "/pipelines", "/status", "/runbooks",
+          "/runbooks/coredns", "/w/prod-us-east-1/shop/Deployment/checkout", "/w/prod-us-east-1/shop/CronJob/nightly-report",
+          "/pipelines/prod-eu-west-1/notifications"]
+TABS = ["pods", "events", "cost", "security", "pipeline", "runbooks", "spec"]
+
+
+def go(page, base_url, route):
+    page.goto(f"{base_url}/#{route}")
+    expect(page.locator("#view .loading")).to_have_count(0)
+    # unreachable cluster / failed API call; other red banners (a deploy from a failed CI run) are content
+    expect(page.locator("#view .banner.err", has_text=re.compile("unreachable|Couldn't load"))).to_have_count(0)
+
+
+@pytest.mark.parametrize("route", ROUTES)
+def test_route_renders_without_errors(page, base_url, errors, route):
+    go(page, base_url, route)
+    expect(page.locator("#view h1").first).to_be_visible()
+    assert errors == []
+
+
+@pytest.mark.parametrize("tab", TABS)
+def test_workload_tabs(page, base_url, errors, tab):
+    go(page, base_url, f"/w/prod-eu-west-1/shop/Deployment/notifications?tab={tab}")
+    expect(page.locator(f'[data-tab="{tab}"]')).to_have_attribute("aria-selected", "true")
+    expect(page.locator("#tab")).not_to_be_empty()
+    assert "undefined" not in page.locator("#tab").inner_text()
+    assert errors == []
+
+
+def command(page, text):
+    page.keyboard.press(":")
+    expect(page.locator("#cmd-input")).to_be_focused()
+    page.locator("#cmd-input").fill(text)
+    page.keyboard.press("Enter")
+
+
+def test_command_workloads_filter(page, base_url):
+    go(page, base_url, "/")
+    command(page, "wl checkout")
+    expect(page).to_have_url(re.compile(r"#/workloads\?filter=checkout$"))
+    expect(page.locator("#wl tbody tr").first).to_be_visible()
+    rows = page.locator("#wl tbody tr").all_inner_texts()
+    assert any("checkout" in r.split("\n")[0] for r in rows)
+    # the filter also matches other columns (migrate-orders-v42 runs the checkout image), so check the count dropped
+    assert len(rows) < 20
+
+
+def test_command_logs(page, base_url):
+    go(page, base_url, "/")
+    command(page, "logs checkout")
+    expect(page).to_have_url(re.compile(r"#/logs/[^/]+/shop/checkout-"))
+    expect(page.locator("#logs div").first).to_be_visible()
+
+
+def test_command_ctx_and_runbook(page, base_url):
+    go(page, base_url, "/workloads")
+    command(page, "ctx staging")
+    expect(page.locator("#ctx-cluster")).to_have_text("staging")
+    expect(page.locator("#wl-sub")).to_contain_text("in staging")
+    command(page, "rb dns")
+    expect(page).to_have_url(re.compile(r"#/runbooks\?q=dns$"))
+    expect(page.locator(".rb-list li").first).to_contain_text("CoreDNS")
+
+
+def test_keyboard_navigation(page, base_url):
+    go(page, base_url, "/workloads")
+    rows = page.locator("#wl tr[data-href]")
+    expect(rows.first).to_be_visible()
+    page.locator("body").click(position={"x": 5, "y": 300})  # focus the page, not an input
+    page.keyboard.press("j")
+    page.keyboard.press("j")
+    page.keyboard.press("k")
+    expect(rows.nth(0)).to_have_class(re.compile(r"\bsel\b"))
+    href = rows.nth(0).get_attribute("data-href")
+    page.keyboard.press("Enter")
+    expect(page).to_have_url(re.compile(re.escape(href) + "$"))
+    page.keyboard.press("Escape")
+    expect(page).to_have_url(re.compile(r"#/workloads$"))
+    expect(rows.first).to_be_visible()
+    page.keyboard.press("j")
+    page.keyboard.press("l")
+    expect(page).to_have_url(re.compile(r"#/logs/"))
+    page.go_back()
+    page.keyboard.press("/")
+    expect(page.locator('[data-filter="wl"]')).to_be_focused()
+
+
+def test_logs_stream_and_filter(page, base_url, errors):
+    go(page, base_url, "/")
+    command(page, "logs checkout")
+    lines = page.locator("#logs > div:not(.sys)")
+    expect(lines.nth(100)).to_be_attached()
+    page.locator("#lg-f").fill("OutOfMemoryError|ERROR")
+    expect(page.locator("#logstat")).to_contain_text("shown")  # the filter is debounced
+    shown = lines.all_inner_texts()
+    assert shown and all(re.search("OutOfMemoryError|ERROR", t, re.I) for t in shown)
+    expect(page.locator("#logs mark").first).to_be_visible()
+    assert errors == []
+
+
+@pytest.mark.parametrize("route", ["/", "/workloads", "/w/prod-us-east-1/shop/Deployment/checkout", "/cost", "/security",
+                                   "/pipelines", "/status", "/runbooks/crashloopbackoff"])
+def test_phone_width_has_no_horizontal_scroll(page, base_url, route):
+    page.set_viewport_size({"width": 390, "height": 844})
+    go(page, base_url, route)
+    expect(page.locator("#view h1").first).to_be_visible()
+    assert page.evaluate("document.documentElement.scrollWidth") <= 390

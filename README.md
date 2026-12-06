@@ -113,7 +113,13 @@ tags: dns, networking
 
 ```bash
 uv run pytest --cov=dashboard   # CI requires 90% coverage
+uv run pytest -m ui --browser-channel chrome   # browser tests on the demo data, using your Chrome
 ```
+
+The browser tests (`tests/ui/`) load every view, the workload tabs, the `:` commands, keyboard navigation, log
+streaming and filtering, and check that no page scrolls sideways at phone width. They fail on any console error.
+Without Chrome, run `uv run playwright install chromium` once and drop `--browser-channel`. On failure in CI, the
+Playwright traces are uploaded as an artifact (open one with `uv run playwright show-trace`).
 
 The whole Kubernetes side goes through `kube.get(cluster, path)`, which returns the API's JSON. The demo source
 fakes only that function, so every parser runs the same code in demo and live mode.
