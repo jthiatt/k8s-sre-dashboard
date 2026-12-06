@@ -180,3 +180,16 @@ def test_newer_trivy_reports_classify_by_purl():
     titles = [s["title"] for s in vulns.remediation(report, report["vulnerabilities"])]
     assert any(t.startswith("Rebuild") and "ubuntu" in t for t in titles)
     assert "Upgrade github.com/containerd/containerd/v2 v2.4.1 to 2.4.2 in Go modules" in titles
+
+def test_dependabot_update_jobs_are_not_ci_runs(monkeypatch):
+    run = lambda i, event: {"id": i, "event": event, "status": "completed", "conclusion": "success", "head_sha": "abc",
+                            "created_at": "2026-12-01T00:00:00Z", "updated_at": "2026-12-01T00:01:00Z"}
+    rows = [run(i, "dynamic" if i % 2 else "push") for i in range(50)]
+    monkeypatch.setattr(pipelines, "github", lambda path: {"workflow_runs": rows})
+    got = pipelines.runs("me/real-ci")["runs"]
+    assert [r["id"] for r in got] == list(range(0, 40, 2))  # the dynamic ones dropped, capped at 20
+
+    # 30 Dependabot PR runs, then a main build: the main build still makes the list, after the newest 20
+    rows = [{**run(i, "pull_request"), "head_branch": "dependabot/x"} for i in range(30)] + [run(30, "push"), run(31, "push")]
+    got = pipelines.runs("me/busy-dependabot")["runs"]
+    assert len(got) == 21 and got[-1]["id"] == 30

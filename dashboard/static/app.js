@@ -410,7 +410,7 @@ views.pipelines = async () => {
     { id: "name", label: "Application", sort: (a) => a.name, cell: (a) => html`<span class="name">${a.name}</span><div class="sub">${a.project} · ${a.cluster}</div>` },
     { id: "sync", label: "Sync", sort: (a) => a.sync, cell: (a) => st(a.sync) },
     { id: "health", label: "Health", sort: (a) => a.health, cell: (a) => st(a.health) },
-    { id: "rev", label: "Deployed", opt: true, sort: (a) => a.history[0]?.deployed || "", cell: (a) => html`<span class="mono">${short(a.revision)}</span><div class="sub">${since(a.history[0]?.deployed)} ago</div>` },
+    { id: "rev", label: "Deployed", opt: true, sort: (a) => a.history[0]?.deployed || "", cell: (a) => html`<span class="mono">${short(a.revision)}</span><div class="sub">${a.history[0] ? html`${since(a.history[0].deployed)} ago` : "never synced"}</div>` },
     { id: "ci", label: "Latest CI on main", sort: (a) => latest(a)?.conclusion || "", cell: (a) => { const r = latest(a); return r ? html`${st(r.conclusion || r.status, r.conclusion || r.status.replace("_", " "))}<div class="sub">${r.workflow} · ${since(r.started)} ago</div>` : html`<span class="muted">${a.ci_error ? "unavailable" : "–"}</span>`; } },
     { id: "deploys", label: "Deploys / 7d", cls: "num", opt: true, sort: (a) => a.dora.deploys_7d, cell: (a) => a.dora.deploys_7d },
     { id: "rate", label: "CI success", cls: "num", opt: true, sort: (a) => a.dora.ci_success_rate ?? -1, cell: (a) => pct(a.dora.ci_success_rate) },
