@@ -1,11 +1,14 @@
 """SRE dashboard: one JSON API over every cluster, plus a single-page UI. Run with DEMO=1 to try it without a cluster."""
 import json
 import os
+import re
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 from flask import stream_with_context, Flask, Response, abort, g, jsonify, render_template, request
 
-from dashboard import actions, auth, chat, explain, gitops, resources, history, logs, misconfig, cost, kube, pipelines, runbooks, status, vulns, workloads
+from dashboard import actions, auth, chat, explain, gitops, hubble, resources, history, logs, misconfig, cost, kube, pipelines, runbooks, status, vulns, workloads
 
 app = Flask(__name__)
 pool = ThreadPoolExecutor(max_workers=16)
@@ -55,7 +58,8 @@ def who():
 @app.get("/api/me")
 def api_me():
     return jsonify({**g.identity, "auth_proxy": auth.AUTH_PROXY, "can_write": auth.can_write(g.identity),
-                    "actions": actions.ENABLED, "prod_pattern": actions.PROD.pattern, "explain": explain.ENABLED, "chat": explain.ENABLED and g.identity.get("user") is not None})
+                    "actions": actions.ENABLED, "prod_pattern": actions.PROD.pattern, "explain": explain.ENABLED, "chat": explain.ENABLED and g.identity.get("user") is not None,
+                    "traffic": [c for c in kube.clusters() if hubble.enabled(c)]})
 
 
 @app.post("/api/explain")
@@ -320,6 +324,42 @@ def api_runbooks():
 @app.get("/api/runbooks/<slug>")
 def api_runbook(slug):
     return jsonify(runbooks.get(slug) or abort(404))
+
+
+NAME = re.compile(r"^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$")
+METRICS_EVERY = 15
+
+
+@app.get("/api/traffic/<cluster>/<namespace>")
+def api_traffic(cluster, namespace):
+    """Live Hubble flows as SSE: `hello`, then `flows` (a list) about every second, `metrics` every 15s, `error`."""
+    workload = request.args.get("workload") or None
+    if cluster not in kube.clusters() or not NAME.match(namespace) or (workload and not NAME.match(workload)):
+        abort(404)
+    if not hubble.enabled(cluster):
+        return jsonify({"error": f"No Hubble Relay configured for {cluster} (HUBBLE_RELAY_URL)"}), 404
+    ev = lambda kind, data: f"event: {kind}\ndata: {json.dumps(data)}\n\n"
+
+    def gen():
+        yield ev("hello", {"cluster": cluster, "namespace": namespace, "workload": workload, "demo": kube.DEMO})
+        box, last = {}, 0.0
+
+        def fetch():
+            box["m"] = hubble.metrics(cluster, namespace)
+        try:
+            for batch in hubble.stream(cluster, namespace, workload):
+                yield ev("flows", batch)
+                if "m" in box:
+                    yield ev("metrics", box.pop("m"))
+                if time.time() - last > METRICS_EVERY:  # off-thread, so a slow Prometheus never stalls the flows
+                    last = time.time()
+                    threading.Thread(target=fetch, daemon=True).start()
+        except hubble.Busy as e:
+            yield ev("error", str(e))
+        except Exception as e:
+            yield ev("error", f"{type(e).__name__}: {e}"[:400])
+
+    return Response(gen(), mimetype="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
 @app.get("/api/logs/<cluster>/<namespace>/<pod>")

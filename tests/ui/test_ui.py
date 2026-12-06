@@ -510,3 +510,37 @@ def test_autoscale_a_workload_without_an_hpa(page, base_url, actions_on):
     dialog.get_by_role("button", name="Autoscale").click()
     expect(page.locator("#toast")).to_contain_text("Created HPA auth: 2–4 replicas on cpu 70%")
     assert actions_on[-1][1] == "POST"
+
+
+def test_traffic_view_live_map_flows_and_connections(page, base_url, errors):
+    go(page, base_url, "/traffic?cluster=prod-us-east-1&ns=shop")
+    expect(page.locator("#t-live")).to_contain_text("Live · demo flows · shop")
+    expect(page.locator(".t-node[data-node='api-gateway']")).to_be_visible()
+    expect(page.locator(".t-node[data-node='kube-system/coredns']")).to_contain_text("kube-system")
+    expect(page.locator(".t-node[data-node='api.stripe.com']")).to_contain_text("outside the cluster")
+    expect(page.locator("#t-figs")).to_contain_text("Dropped/s")
+    drop = page.locator("[data-edge='search→payments'] .t-line")
+    expect(drop).to_have_class("t-line t-drop")
+    page.locator("[data-edge='search→payments'] .t-hit").focus()  # keyboard gets the same details as hover
+    expect(page.locator(".t-tip")).to_contain_text("dropped: POLICY_DENIED")
+    page.locator("#t-verdict").select_option("dropped")
+    expect(page.locator(".t-flows tbody tr").first).to_contain_text("POLICY_DENIED")
+    page.get_by_role("tab", name="Connections").click()
+    expect(page.locator("#t-list")).to_contain_text("api-gateway")
+    expect(page.locator("#t-list tr", has_text="search").filter(has_text="POLICY_DENIED")).to_have_count(1)
+    page.get_by_role("button", name="Pause").click()
+    expect(page.locator("#t-pause")).to_have_attribute("aria-pressed", "true")
+    expect(page.locator("#t-pause")).to_contain_text("buffered", timeout=5000)
+    page.locator(".t-node[data-node='checkout']").click()  # opens that workload's Traffic tab
+    expect(page).to_have_url(re.compile(r"#/w/prod-us-east-1/shop/Deployment/checkout\?tab=traffic$"))
+    expect(page.locator("#t-live")).to_contain_text("shop / checkout")
+    expect(page.locator(".t-node.focus[data-node='checkout']")).to_be_visible()
+    assert errors == []
+
+
+def test_traffic_from_the_rail_and_command(page, base_url):
+    go(page, base_url, "/")
+    page.keyboard.press("7")
+    expect(page).to_have_url(re.compile(r"#/traffic$"))
+    expect(page.locator("#tv-ns")).to_have_value("shop")
+    expect(page.locator(".t-svg")).to_be_visible()
