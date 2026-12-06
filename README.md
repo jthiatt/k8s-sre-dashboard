@@ -399,6 +399,8 @@ Labs for trying features on a real cluster, in `examples/` (each one is a namesp
 - [`traffic-lab.yaml`](examples/traffic-lab.yaml): services with HTTP errors and a policy drop, for Traffic (Cilium).
 - [`pod-service-external.yaml`](examples/pod-service-external.yaml): one pod calling a Service in the cluster and two
   sites outside it, with the Cilium policy that makes HTTP paths and DNS names visible in Traffic.
+- [`throttle-lab.yaml`](examples/throttle-lab.yaml): a busy container, a bursty one and one without a CPU limit, for
+  CPU throttling (needs Prometheus scraping cAdvisor).
 
 The browser tests (`tests/ui/`) load every view, the workload tabs, the `:` commands, keyboard navigation, log
 streaming and filtering, and check that no page scrolls sideways at phone width. They fail on any console error.
