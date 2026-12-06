@@ -382,3 +382,26 @@ dialog button:disabled { opacity: .45; cursor: not-allowed; }
 .explain-body.streaming { white-space: pre-wrap; font-family: var(--mono); font-size: .85rem; color: var(--muted); }
 .explain-body h2 { font-size: .95rem; margin: 1rem 0 .35rem; }
 .explain-body code { overflow-wrap: anywhere; }
+
+.chat { position: fixed; right: 0; top: 0; bottom: 0; width: min(440px, 100vw); z-index: 20; display: flex; flex-direction: column;
+  background: var(--surface); border-left: 1px solid var(--rule); box-shadow: -8px 0 24px rgba(0,0,0,.3); padding: .75rem; gap: .5rem; }
+.chat[hidden] { display: none; }
+.chat header { display: flex; align-items: center; gap: .5rem; }
+.chat header .sub { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chat-log { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: .5rem; }
+.msg { padding: .5rem .7rem; border-radius: 8px; font-size: .9rem; overflow-wrap: anywhere; }
+.msg.me { align-self: flex-end; background: var(--accent); color: var(--accent-ink); max-width: 85%; }
+.msg.bot { background: var(--ink); border: 1px solid var(--rule); }
+.msg.bot.streaming { white-space: pre-wrap; color: var(--muted); }
+.msg.bot h2, .msg.bot h3 { font-size: .9rem; margin: .5rem 0 .25rem; }
+.msg.tool, .msg.status { color: var(--muted); font-size: .8rem; padding: 0 .2rem; }
+.msg.tool::before { content: "↳ "; }
+.msg.error { color: var(--down); border: 1px solid currentColor; }
+.msg.proposal { border: 2px solid var(--accent); background: var(--ink); }
+.msg.proposal h3 { margin: 0 0 .25rem; font-size: .95rem; }
+.msg.proposal dl { display: grid; grid-template-columns: max-content 1fr; gap: .25rem .6rem; margin: .5rem 0; }
+.msg.proposal dt { color: var(--muted); }
+.msg.proposal .actions { display: flex; gap: .5rem; align-items: center; }
+#chat-form { display: flex; gap: .5rem; }
+#chat-form textarea { flex: 1; resize: vertical; font: inherit; padding: .4rem; border: 1px solid var(--rule); border-radius: 6px; background: var(--ink); color: inherit; }
+.msg.bot > :first-child { margin-top: 0; } .msg.bot > :last-child { margin-bottom: 0; }

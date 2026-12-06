@@ -5,7 +5,7 @@ import os
 import re
 from datetime import datetime, timezone
 
-from dashboard import kube, pipelines
+from dashboard import auth, kube, pipelines
 
 ENABLED = os.environ.get("ACTIONS_ENABLED", "").lower() in ("1", "true", "yes")
 # Clusters whose actions need the object's name typed to confirm, not just a click
@@ -89,3 +89,31 @@ def argo_rollback(cluster, namespace, name, user, history_id=None, **_):
 # action -> (kind of object it acts on, function)
 ACTIONS = {"restart": (None, restart), "scale": (None, scale), "delete-pod": ("Pod", delete_pod),
            "argo-sync": ("Application", argo_sync), "argo-rollback": ("Application", argo_rollback)}
+
+
+def perform(ident, action, b, **audit):
+    """Check, run and audit one action -> ({"ok", "message"}, HTTP status). The endpoint and chat approvals share it.
+    b: cluster, namespace, kind, name, replicas / history_id, confirm. audit: extra fields for the audit line."""
+    kind = ACTIONS[action][0] or b.get("kind")
+    cluster, namespace, name = b.get("cluster"), b.get("namespace"), b.get("name")
+    extra = {k: b[k] for k in ("replicas", "history_id") if k in b}
+
+    def done(result, status, message):
+        auth.audit(ident, action, cluster, namespace, kind, name, result=result, message=message, **extra, **audit)
+        return {"ok": result == "ok", "message": message}, status
+
+    if not ENABLED:
+        return done("denied", 403, "Actions are turned off (ACTIONS_ENABLED).")
+    if not auth.can_write(ident):
+        return done("denied", 403, "You don't have permission to make changes.")
+    if not all(isinstance(v, str) and v for v in (cluster, namespace, name)) or cluster not in kube.clusters():
+        return done("refused", 400, "cluster, namespace and name are required")
+    if needs_typed_name(cluster) and b.get("confirm") != name:
+        return done("refused", 400, f"{cluster} looks like production: type the name ({name}) to confirm.")
+    try:
+        message = ACTIONS[action][1](cluster, namespace, name, ident["user"], kind=kind, **extra)
+    except Refused as e:
+        return done("refused", 409, str(e))
+    except kube.ApiError as e:  # e.g. 403 from RBAC without deploy/rbac-actions.yaml
+        return done("error", e.status if 400 <= e.status < 500 else 502, str(e))
+    return done("ok", 200, message + (" (demo data: nothing was changed)" if kube.DEMO else ""))

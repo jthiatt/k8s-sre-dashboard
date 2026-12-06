@@ -325,3 +325,65 @@ def test_explain_a_single_crashing_pod(page, base_url, fake_claude):
     page.locator("#tab").get_by_role("button", name="Explain").first.click()
     expect(page.locator("#explain h2").first).to_contain_text("checkout-")
     expect(page.locator("#explain .explain-body h2", has_text="Likely cause")).to_be_visible()
+
+
+@pytest.fixture
+def fake_chat(monkeypatch):
+    import re
+    from types import SimpleNamespace
+    from dashboard import actions, chat, demo, explain
+    from tests.test_chat import FakeStream, text, use
+    W = {"cluster": "prod-us-east-1", "namespace": "shop", "kind": "Deployment", "name": "checkout"}
+    script = [
+        ([use("describe_workload", W, 1), use("search_runbooks", {"query": "OOMKilled"}, 2)], "tool_use"),
+        ([text("**Heap exhaustion**: `java.lang.OutOfMemoryError: Java heap space`. See [Container OOMKilled](#/runbooks/oomkilled)."),
+          use("propose_action", {"action": "restart", **W, "root_cause": "The JVM runs out of heap", "evidence": "OutOfMemoryError in the previous container",
+                                 "runbook": "oomkilled, step 2", "expected_effect": "Pods restart cleanly", "risk": "Brief capacity drop"}, 3)], "tool_use"),
+        ([use("describe_workload", W, 4)], "tool_use"),
+        ([text("Restarted. New pods are starting.")], "end_turn"),
+    ]
+    requests = []
+    monkeypatch.setattr(explain, "ENABLED", True)
+    monkeypatch.setattr(actions, "ENABLED", True)
+    monkeypatch.setattr(actions, "PROD", re.compile("^$"))
+    monkeypatch.setattr(chat, "client", lambda: SimpleNamespace(beta=SimpleNamespace(messages=SimpleNamespace(
+        stream=lambda **kw: requests.append(kw) or FakeStream(*script.pop(0))))))
+    chat._convs.clear()
+    demo.WRITES.clear()
+    return SimpleNamespace(requests=requests, writes=demo.WRITES)
+
+
+def test_no_chat_without_a_key(page, base_url):
+    go(page, base_url, "/")
+    page.keyboard.press("c")
+    expect(page.locator("#chat")).to_be_hidden()
+
+
+def test_chat_investigates_proposes_and_runs_only_after_approval(page, base_url, errors, fake_chat):
+    go(page, base_url, "/w/prod-us-east-1/shop/Deployment/checkout")
+    page.keyboard.press("c")
+    chat = page.locator("#chat")
+    expect(chat).to_be_visible()
+    expect(page.locator("#chat-ctx")).to_have_text("prod-us-east-1 / shop / checkout")
+    page.locator("#chat-text").fill("why is checkout restarting?")
+    page.keyboard.press("Enter")
+    expect(chat.locator(".msg.tool")).to_have_count(2)
+    expect(chat.locator(".msg.bot strong")).to_have_text("Heap exhaustion")
+    card = chat.locator(".msg.proposal")
+    expect(card).to_contain_text("Proposed: Restart checkout")
+    expect(card).to_contain_text("The JVM runs out of heap")
+    assert fake_chat.writes == []
+    card.get_by_role("button", name="Approve…").click()
+    page.locator("dialog.confirm #cf-ok").click()
+    expect(card.locator(".actions")).to_contain_text("Done:")
+    expect(chat.locator(".msg.bot").last).to_contain_text("Restarted")
+    assert len(fake_chat.writes) == 1
+    assert errors == []
+
+
+def test_chat_command_with_a_question(page, base_url, fake_chat):
+    go(page, base_url, "/")
+    page.locator("#cmd-input").fill("chat anything degraded?")
+    page.keyboard.press("Enter")
+    expect(page.locator("#chat .msg.me")).to_have_text("anything degraded?")
+    expect(page.locator("#chat .msg.proposal")).to_be_visible()

@@ -723,6 +723,7 @@ const COMMANDS = [
   { name: "ctx", alias: ["context", "cluster"], hint: "Switch cluster (or all)", run: (a) => { setContext(!a || a === "all" ? "" : a); render(); } },
   { name: "ns", alias: ["namespace"], hint: "Switch namespace (or all)", run: (a) => { setContext(undefined, !a || a === "all" ? "" : a); render(); } },
   { name: "overview", alias: ["home", "0"], hint: "Overview", run: () => go("#/") },
+  { name: "chat", alias: ["ask", "c"], hint: "Ask Claude to troubleshoot (the rest is your question)", run: (a) => openChat(a) },
 ];
 const go = (h) => { if (location.hash === h) render(); else location.hash = h; };
 const findCmd = (w) => COMMANDS.find((c) => c.name === w || c.alias.includes(w));
@@ -821,6 +822,7 @@ document.addEventListener("keydown", (e) => {
   if (e.key === ":") { e.preventDefault(); input.focus(); }
   else if (e.key === "/") { const f = $(current.filterEl || ".filter", view); if (f) { e.preventDefault(); f.focus(); f.select(); } }
   else if (e.key === "?") $("#help").showModal();
+  else if (e.key === "c" && me?.chat) { e.preventDefault(); openChat(); }
   else if (nav[e.key]) location.hash = nav[e.key];
   else if (e.key === "j" || e.key === "ArrowDown" && rows.length) { e.preventDefault(); move(1); }
   else if (e.key === "k" || e.key === "ArrowUp" && rows.length) { e.preventDefault(); move(-1); }
@@ -840,6 +842,22 @@ const rowPod = (row) => { const m = decodeHash(row?.dataset.href, /^#\/logs\/([^
 view.addEventListener("click", (e) => { const b = e.target.closest("[data-act]"); if (b) { e.stopPropagation(); act(b.dataset.act, JSON.parse(b.dataset.t)); } });
 view.addEventListener("click", (e) => { const b = e.target.closest("[data-explain]"); if (b) { e.stopPropagation(); explainWorkload(JSON.parse(b.dataset.explain)); } });
 
+// Server-sent events from a POST (EventSource can only GET): calls onEvent(event, data) per message.
+async function readSSE(r, onEvent) {
+  const reader = r.body.getReader(), dec = new TextDecoder();
+  let buf = "";
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) return;
+    buf += dec.decode(value, { stream: true });
+    for (let i; (i = buf.indexOf("\n\n")) >= 0;) {
+      const chunk = buf.slice(0, i);
+      buf = buf.slice(i + 2);
+      onEvent(chunk.match(/^event: (.*)$/m)?.[1] || "message", JSON.parse(chunk.match(/^data: (.*)$/m)?.[1] || "null"));
+    }
+  }
+}
+
 // ---------- explain with Claude (ANTHROPIC_API_KEY) ----------
 const explainBtn = (t, label = "Explain this") => html`<button class="btn" type="button" data-explain="${JSON.stringify(t)}" title="Ask Claude what's wrong, from the logs, events and last deploy">${label}</button>`;
 
@@ -853,24 +871,15 @@ async function explainWorkload(t) {
   try {
     const r = await fetch("/api/explain", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(t), signal: navCtrl.signal });
     if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || `${r.status} ${r.statusText}`);
-    const reader = r.body.getReader(), dec = new TextDecoder();
-    let buf = "", text = "";
-    for (;;) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buf += dec.decode(value, { stream: true });
-      for (let i; (i = buf.indexOf("\n\n")) >= 0;) {
-        const chunk = buf.slice(0, i);
-        buf = buf.slice(i + 2);
-        const ev = chunk.match(/^event: (.*)$/m)?.[1] || "message", data = JSON.parse(chunk.match(/^data: (.*)$/m)?.[1] || "null");
-        if (ev === "message") { text += data.text; body.textContent = text; }
-        else if (ev === "done") {
-          body.innerHTML = data.html;  // rendered server-side from Markdown with raw HTML disabled
-          body.classList.remove("streaming");
-          meta.textContent = `${data.cached ? "Saved answer, no new request" : "Answered"} · ${data.model}${data.truncated ? " · cut off" : ""} · check the evidence before acting`;
-        } else if (ev === "error") throw new Error(data);
-      }
-    }
+    let text = "";
+    await readSSE(r, (ev, data) => {
+      if (ev === "message") { text += data.text; body.textContent = text; }
+      else if (ev === "done") {
+        body.innerHTML = data.html;  // rendered server-side from Markdown with raw HTML disabled
+        body.classList.remove("streaming");
+        meta.textContent = `${data.cached ? "Saved answer, no new request" : "Answered"} · ${data.model}${data.truncated ? " · cut off" : ""} · check the evidence before acting`;
+      } else if (ev === "error") throw new Error(data);
+    });
   } catch (e) {
     if (e.name === "AbortError") return;
     body.classList.remove("streaming");
@@ -956,3 +965,111 @@ $("#help-btn").addEventListener("click", () => $("#help").showModal());
 
 setContext();
 render();
+
+// ---------- troubleshooting chat (#25) ----------
+const chatEl = $("#chat"), chatLog = $("#chat-log"), chatForm = $("#chat-form"), chatText = $("#chat-text");
+let chatId = null, chatBusy = false;
+
+function chatContext() {
+  const t = current.target;
+  return t ? { cluster: t.cluster, namespace: t.namespace, kind: t.kind, name: t.name } : { cluster: state.cluster || "", namespace: state.ns || "" };
+}
+
+function openChat(question) {
+  if (!me?.chat) { toast("Chat needs ANTHROPIC_API_KEY on the server, and you signed in.", "err"); return; }
+  chatEl.hidden = false;
+  const c = chatContext();
+  $("#chat-ctx").textContent = c.name ? `${c.cluster} / ${c.namespace} / ${c.name}` : c.cluster ? `${c.cluster}${c.namespace ? ` / ${c.namespace}` : ""}` : "all clusters";
+  if (question) { chatText.value = question; chatForm.requestSubmit(); } else chatText.focus();
+}
+
+function chatAdd(cls, content, before = null) {
+  const el = document.createElement("div");
+  el.className = `msg ${cls}`;
+  if (typeof content === "string") el.textContent = content;
+  else if (content !== undefined) draw(el, content);
+  chatLog.insertBefore(el, before);  // before the "Thinking…" line while a reply streams
+  chatLog.scrollTop = chatLog.scrollHeight;
+  return el;
+}
+
+const TOOL_LABEL = { cluster_overview: "Checking cluster health", list_workloads: "Listing workloads", describe_workload: "Describing",
+  pod_logs: "Reading logs of", recent_changes: "Looking at recent deploys", security_findings: "Checking security findings for",
+  status_page: "Checking the status page", search_runbooks: "Searching runbooks for", read_runbook: "Reading runbook" };
+
+async function chatStream(r) {
+  chatBusy = true;
+  let bubble = null, text = "";
+  const status = chatAdd("status", "Thinking…");
+  try {
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || `${r.status} ${r.statusText}`);
+    await readSSE(r, (ev, d) => {
+      if (ev === "thinking") status.textContent = "Thinking…";
+      else if (ev === "text") { bubble ||= chatAdd("bot streaming", undefined, status); text += d; bubble.textContent = text; chatLog.scrollTop = chatLog.scrollHeight; }
+      else if (ev === "answer") { bubble ||= chatAdd("bot", undefined, status); bubble.innerHTML = d; bubble.classList.remove("streaming"); bubble = null; text = ""; }
+      else if (ev === "tool") {
+        const a = d.args || {};
+        status.textContent = `${TOOL_LABEL[d.name] || d.name} ${a.name || a.pod || a.slug || a.query || a.cluster || ""}…`;
+        chatAdd("tool", `${TOOL_LABEL[d.name] || d.name} ${a.name || a.pod || a.slug || a.query || ""}`.trim(), status);
+      } else if (ev === "proposal") chatLog.insertBefore(proposalCard(d), status);
+      else if (ev === "end") chatId = d.id;
+      else if (ev === "error") throw new Error(d);
+    });
+  } catch (e) {
+    chatAdd("error", e.message);
+  } finally {
+    status.remove();
+    chatBusy = false;
+  }
+}
+
+function proposalCard(p) {
+  const el = document.createElement("div");
+  el.className = "msg proposal";
+  el.dataset.pid = p.id;
+  const verb = { restart: "Restart", scale: `Scale to ${p.replicas}`, "delete-pod": "Delete pod", "argo-sync": "Sync", "argo-rollback": `Roll back to history ${p.history_id}` }[p.action] || p.action;
+  draw(el, html`<h3>Proposed: ${verb} <span class="mono">${p.name}</span></h3>
+    <p class="sub mono">${p.cluster} / ${p.namespace}</p>
+    <dl><dt>Root cause</dt><dd>${p.root_cause}</dd><dt>Evidence</dt><dd>${p.evidence}</dd>
+      ${p.runbook ? html`<dt>Runbook</dt><dd>${p.runbook}</dd>` : ""}<dt>Expected</dt><dd>${p.expected_effect}</dd><dt>Risk</dt><dd>${p.risk}</dd></dl>
+    <div class="actions">${canAct() && p.status === "pending" ? html`<button class="btn primary" data-decide="approve">Approve…</button><button class="btn ghost" data-decide="reject">Reject</button>`
+      : html`<span class="muted">${p.status === "invalid" ? "Not an action the dashboard can take." : "You can't approve changes."}</span>`}</div>`);
+  el.addEventListener("click", async (e) => {
+    const b = e.target.closest("[data-decide]");
+    if (!b || chatBusy) return;
+    let answer = {};
+    if (b.dataset.decide === "approve") {
+      answer = await confirmAction(p.action, { ...p, revision: `#${p.history_id}` });
+      if (!answer) return;
+    }
+    $(".actions", el).textContent = b.dataset.decide === "approve" ? "Approved" : "Rejected";
+    const r = await fetch(`/api/chat/${chatId}/proposals/${p.id}`, { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ decision: b.dataset.decide, ...answer }) });
+    const res = JSON.parse(r.headers.get("X-Proposal") || "null");
+    if (res) $(".actions", el).textContent = res.status === "done" ? `Done: ${res.result}` : res.status === "failed" ? `Didn't run: ${res.result}` : "Rejected";
+    if (res?.status === "done") cache.workloads = null;
+    await chatStream(r);
+  });
+  return el;
+}
+
+chatForm?.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const message = chatText.value.trim();
+  if (!message || chatBusy) return;
+  chatText.value = "";
+  chatAdd("me", message);
+  await chatStream(await fetch("/api/chat", { method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ conversation: chatId, message, context: chatContext() }) }));
+});
+chatText?.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); chatForm.requestSubmit(); }
+  else if (e.key === "Escape") { chatEl.hidden = true; }
+});
+$("#chat-close")?.addEventListener("click", () => { chatEl.hidden = true; });
+$("#chat-clear")?.addEventListener("click", async () => {
+  if (chatId) await fetch(`/api/chat/${chatId}`, { method: "DELETE" });
+  chatId = null;
+  chatLog.replaceChildren();
+  chatText.focus();
+});

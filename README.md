@@ -15,6 +15,7 @@ like k9s, in a browser.
 | **Pipelines** | Argo CD sync/health/history per app, joined to the GitHub Actions runs that built what's deployed | Argo CD `Application`s, GitHub API |
 | **Status** | The [k8s-health](https://github.com/jthiatt/k8s-health) status page: each service's state, 30-day uptime, incidents | Splunk Observability Cloud |
 | **Explain** | On a failing workload or pod, Claude reads its logs, events and last deploy and says what's wrong and what to do | Claude API (`ANTHROPIC_API_KEY`) |
+| **Chat** | Ask Claude to troubleshoot; it investigates with read-only tools, follows runbooks, and proposes fixes you approve | Claude API (`ANTHROPIC_API_KEY`) |
 | **Runbooks** | Searchable Markdown runbooks, linked from status services and from pod failure states | `runbooks/*.md` |
 | **Logs** | Live-tailing pod logs, one pod or every pod of a workload merged by timestamp; regex filter, errors-only, previous container, download | Kubernetes API |
 
@@ -86,6 +87,7 @@ image, so on a laptop running it with `uv` is simpler.
 | `MAX_REPLICAS` | `100` | the most a scale action may set |
 | `ANTHROPIC_API_KEY` | – | turns on **Explain this** (see [Explain with Claude](#explain-with-claude)) |
 | `EXPLAIN_MODEL` / `EXPLAIN_LOG_LINES` | `claude-opus-5-5` / `120` | model, and log lines per container sent |
+| `CHAT_MAX_TOOL_CALLS` / `CHAT_MAX_TOKENS` | `40` / `600000` | per-conversation limits for the troubleshooting chat |
 | `RUNBOOKS_DIR` | `./runbooks` | mount a ConfigMap or git-sync your runbook repo here |
 
 ### CronJobs and Jobs
@@ -164,6 +166,29 @@ until the pod restarts. The fixed instructions are marked for prompt caching. A 
 decline is retried on Anthropic's recommended fallback model (`fallbacks: "default"`).
 
 Explanations are a starting point; check the quoted evidence before acting.
+
+### Troubleshooting chat
+
+Press <kbd>c</kbd>, or type `:chat why is checkout restarting?`, to open a chat about whatever you're viewing (it
+starts with that cluster, namespace and workload). Claude investigates with read-only tools:
+- cluster overview and workload lists
+- one workload's status, pods, events, cost, and its last Argo CD sync and CI run
+- pod logs (bounded, credentials masked)
+- recent deploys, Trivy findings, the status page
+- runbook search and full runbooks
+
+It looks for a matching runbook before proposing a fix, cites the log lines and events it relied on, and offers to
+draft a runbook when none matches. No tool can read Secrets or environment variables.
+
+With a definite root cause, Claude can **propose** one of the actions below (restart, scale, delete pod, Argo CD sync or
+rollback), stating the cause, the evidence, the runbook step, and the expected effect and risk. Nothing runs until
+you approve it. Approval opens the same confirmation as the buttons (prod-looking clusters need the name typed) and
+goes through the same `ACTIONS_ENABLED` and write-allowlist checks. Proposals are only offered to people who can
+make changes. Every proposal, approval, rejection and result is in the audit log with the conversation id. After an
+action runs, Claude checks whether it worked.
+
+Conversations are kept in memory for 4 hours, belong to the person who started them, and stop at
+`CHAT_MAX_TOOL_CALLS` tool calls or `CHAT_MAX_TOKENS` tokens. The instructions and tool definitions are cached.
 
 ### Merged logs
 
