@@ -276,6 +276,7 @@ pre { background: var(--ink); border: 1px solid var(--rule); border-radius: 6px;
 .logs.wrap div { white-space: pre-wrap; overflow-wrap: anywhere; }
 .logs div:hover { background: rgba(255, 255, 255, .04); }
 .logs .ts { color: #6f8a9c; margin-right: .75rem; }
+.logs .pt { color: hsl(var(--h) 70% 68%); margin-right: .75rem; display: inline-block; min-width: 5ch; }
 .logs .e { color: #ff8a8d; }
 .logs .w { color: #f5c75b; }
 .logs mark { background: #00d1c1; color: #04201e; border-radius: 2px; }

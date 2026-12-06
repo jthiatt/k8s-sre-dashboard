@@ -15,7 +15,7 @@ like k9s, in a browser.
 | **Pipelines** | Argo CD sync/health/history per app, joined to the GitHub Actions runs that built what's deployed | Argo CD `Application`s, GitHub API |
 | **Status** | The [k8s-health](https://github.com/jthiatt/k8s-health) status page: each service's state, 30-day uptime, incidents | Splunk Observability Cloud |
 | **Runbooks** | Searchable Markdown runbooks, linked from status services and from pod failure states | `runbooks/*.md` |
-| **Logs** | Live-tailing pod logs with regex filter, errors-only, previous container, download | Kubernetes API |
+| **Logs** | Live-tailing pod logs, one pod or every pod of a workload merged by timestamp; regex filter, errors-only, previous container, download | Kubernetes API |
 
 ## Try it
 
@@ -70,6 +70,7 @@ image, so on a laptop running it with `uv` is simpler.
 | `RIGHTSIZE_HEADROOM` | `1.3` | suggested request = usage × this |
 | `GITHUB_TOKEN` | – | read access to Actions on your repos; without it, public repos only at 60 requests/hour |
 | `SPLUNK_REALM`, `SPLUNK_API_TOKEN` | – | turns on Status; the other k8s-health status variables (`DETECTOR_MATCH`, `HISTORY_DAYS`, …) work too |
+| `LOG_MAX_STREAMS` | `20` | most containers one merged log follows at once (one thread each) |
 | `RUNBOOKS_DIR` | `./runbooks` | mount a ConfigMap or git-sync your runbook repo here |
 
 ### CronJobs and Jobs
@@ -77,6 +78,13 @@ image, so on a laptop running it with `uv` is simpler.
 A CronJob is **degraded** when its last finished run failed, or when it hasn't succeeded for more than twice its
 usual interval (estimated from the gaps between its recent runs, plus 5 minutes). Its Jobs appear as runs on the
 CronJob, not as separate workloads. Batch pods only count toward cost while they're running.
+
+### Merged logs
+
+`logs <workload>` (or **All pods' logs** on a workload) streams every pod and container in one view, each line tagged
+with its pod. History is fetched per pod and merged by timestamp; after that, lines interleave as they arrive. Pods
+from a rollout or reschedule join within about 10 seconds, and deleted pods' streams end. Running pods are followed
+first when there are more than `LOG_MAX_STREAMS` containers.
 
 ### Linking CI to deploys
 
@@ -93,7 +101,7 @@ so treat rightsizing suggestions as a starting point and check p95 usage before 
 
 ## Keyboard
 
-`:` command line (`wl checkout`, `logs payments`, `rb dns`, `ctx staging`, `ns shop`) · `/` filter ·
+`:` command line (`wl checkout`, `logs payments` (every pod; a pod name for one), `rb dns`, `ctx staging`, `ns shop`) · `/` filter ·
 `0`–`6` sections · `j`/`k` move · `Enter` open · `l` logs for the selected row · `Esc` back · `?` help
 
 ## Runbooks

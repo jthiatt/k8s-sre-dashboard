@@ -5,7 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from flask import Flask, Response, abort, jsonify, render_template, request
 
-from dashboard import misconfig, cost, kube, pipelines, runbooks, status, vulns, workloads
+from dashboard import logs, misconfig, cost, kube, pipelines, runbooks, status, vulns, workloads
 
 app = Flask(__name__)
 pool = ThreadPoolExecutor(max_workers=16)
@@ -176,6 +176,30 @@ def api_logs(cluster, namespace, pod):
                 yield f"data: {json.dumps(line)}\n\n"
         except Exception as e:
             yield f"event: error\ndata: {json.dumps(str(e)[:500])}\n\n"
+        yield "event: end\ndata: \"\"\n\n"
+
+    return Response(stream(), mimetype="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+@app.get("/api/logs/<cluster>/<namespace>/<kind>/<name>")
+def api_workload_logs(cluster, namespace, kind, name):
+    """Every pod of a workload in one SSE stream: data is {"pod", "container", "line"}; `event: sys` for joins/ends."""
+    events = logs.merged(cluster, namespace, kind, name, tail=int(request.args.get("tail", 500)),
+                         follow=request.args.get("follow") != "0")
+
+    def stream():
+        try:
+            for ev in events:
+                if ev[0] == "line":
+                    yield f"data: {json.dumps({'pod': ev[1], 'container': ev[2], 'line': ev[3]})}\n\n"
+                elif ev[0] == "sys":
+                    yield f"event: sys\ndata: {json.dumps(ev[1])}\n\n"
+                else:
+                    yield ": ping\n\n"
+        except Exception as e:
+            yield f"event: error\ndata: {json.dumps(str(e)[:500])}\n\n"
+        finally:
+            events.close()
         yield "event: end\ndata: \"\"\n\n"
 
     return Response(stream(), mimetype="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})

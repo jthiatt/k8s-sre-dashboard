@@ -52,9 +52,33 @@ def test_command_workloads_filter(page, base_url):
 
 def test_command_logs(page, base_url):
     go(page, base_url, "/")
-    command(page, "logs checkout")
-    expect(page).to_have_url(re.compile(r"#/logs/[^/]+/shop/checkout-"))
+    command(page, "logs checkout")  # a workload name: every pod
+    expect(page).to_have_url(re.compile(r"#/logs/[^/]+/shop/Deployment/checkout$"))
     expect(page.locator("#logs div").first).to_be_visible()
+    page.get_by_role("link", name="One pod").click()
+    expect(page).to_have_url(re.compile(r"#/logs/[^/]+/shop/checkout-[^/]+$"))
+    expect(page.locator("#logs div").first).to_be_visible()
+    expect(page.locator("#logs .pt")).to_have_count(0)
+
+
+def test_merged_logs(page, base_url, errors):
+    go(page, base_url, "/logs/prod-us-east-1/shop/Deployment/catalog?tail=100")
+    tags = page.locator("#logs .pt")
+    expect(tags.nth(30)).to_be_attached()
+    names = {t.get_attribute("title") for t in tags.all()[:200]}
+    assert len(names) > 1  # several pods in one stream
+    one = tags.first.inner_text()
+    page.locator("#lg-f").fill(one)  # the filter matches the pod name too
+    expect(page.locator("#logstat")).to_contain_text("shown")
+    assert {t.inner_text() for t in tags.all()} == {one}
+    page.locator("#lg-f").fill("")
+    page.locator("#lg-err").check()
+    expect(page.locator("#logstat")).to_contain_text("shown")
+    with page.expect_download() as dl:
+        page.locator("#lg-dl").click()
+    text = open(dl.value.path()).read()
+    assert dl.value.suggested_filename == "catalog-all-pods.log" and re.search(r"^\[\w+\] \d{4}-", text, re.M)
+    assert errors == []
 
 
 def test_command_ctx_and_runbook(page, base_url):
