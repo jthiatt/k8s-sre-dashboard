@@ -320,6 +320,16 @@ def _argo_app(cluster, ns, name, image, broken):
                        "history": list(reversed(history))}}
 
 
+WRITES = []  # demo actions are recorded, not applied: the demo world is generated, not stored
+
+
+def write(cluster, method, path, body=None):
+    if cluster not in CLUSTERS:
+        raise KeyError(cluster)
+    WRITES.append((cluster, method, path, body))
+    return {}
+
+
 def get(cluster, path, **query):
     if cluster not in CLUSTERS:
         raise KeyError(cluster)

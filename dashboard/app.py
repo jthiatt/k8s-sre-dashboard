@@ -5,7 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from flask import Flask, Response, abort, g, jsonify, render_template, request
 
-from dashboard import auth, logs, misconfig, cost, kube, pipelines, runbooks, status, vulns, workloads
+from dashboard import actions, auth, logs, misconfig, cost, kube, pipelines, runbooks, status, vulns, workloads
 
 app = Flask(__name__)
 pool = ThreadPoolExecutor(max_workers=16)
@@ -44,7 +44,44 @@ def who():
 
 @app.get("/api/me")
 def api_me():
-    return jsonify({**g.identity, "auth_proxy": auth.AUTH_PROXY, "can_write": auth.can_write(g.identity)})
+    return jsonify({**g.identity, "auth_proxy": auth.AUTH_PROXY, "can_write": auth.can_write(g.identity),
+                    "actions": actions.ENABLED, "prod_pattern": actions.PROD.pattern})
+
+
+@app.post("/api/actions/<action>")
+def api_action(action):
+    """JSON body: cluster, namespace, kind, name, plus replicas / history_id, and confirm (the name) on prod clusters.
+    Every attempt is audited, including refused and denied ones."""
+    if action not in actions.ACTIONS:
+        abort(404)
+    if request.headers.get("Origin") not in (None, request.host_url.rstrip("/")):
+        abort(403)  # cross-site request (JSON-only already forces a CORS preflight we never answer)
+    b = request.get_json(force=False, silent=True)
+    if not isinstance(b, dict):
+        return jsonify({"error": "send a JSON object with Content-Type: application/json"}), 415
+    kind = actions.ACTIONS[action][0] or b.get("kind")
+    cluster, namespace, name = b.get("cluster"), b.get("namespace"), b.get("name")
+    extra = {k: b[k] for k in ("replicas", "history_id") if k in b}
+
+    def done(result, status, message):
+        auth.audit(g.identity, action, cluster, namespace, kind, name, result=result, message=message, **extra)
+        return jsonify({"ok": result == "ok", "message": message}), status
+
+    if not actions.ENABLED:
+        return done("denied", 403, "Actions are turned off (ACTIONS_ENABLED).")
+    if not auth.can_write(g.identity):
+        return done("denied", 403, "You don't have permission to make changes.")
+    if not all(isinstance(v, str) and v for v in (cluster, namespace, name)) or cluster not in kube.clusters():
+        return done("refused", 400, "cluster, namespace and name are required")
+    if actions.needs_typed_name(cluster) and b.get("confirm") != name:
+        return done("refused", 400, f"{cluster} looks like production: type the name ({name}) to confirm.")
+    try:
+        message = actions.ACTIONS[action][1](cluster, namespace, name, g.identity["user"], kind=kind, **extra)
+    except actions.Refused as e:
+        return done("refused", 409, str(e))
+    except kube.ApiError as e:  # e.g. 403 from RBAC without deploy/rbac-actions.yaml
+        return done("error", e.status if 400 <= e.status < 500 else 502, str(e))
+    return done("ok", 200, message + (" (demo data: nothing was changed)" if kube.DEMO else ""))
 
 
 @app.get("/healthz")

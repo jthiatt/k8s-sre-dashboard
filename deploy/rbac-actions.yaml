@@ -1,0 +1,33 @@
+# Opt-in write access for the dashboard's actions (ACTIONS_ENABLED=true). Apply on top of rbac.yaml.
+# Only the verbs the actions use: no create, no Secrets, no exec. To limit actions to some namespaces, bind the
+# ClusterRole with a RoleBinding in each of them instead of the ClusterRoleBinding.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: sre-dashboard-actions
+rules:
+  - apiGroups: [apps]  # rollout restart (pod-template annotation)
+    resources: [deployments, statefulsets, daemonsets]
+    verbs: [patch]
+  - apiGroups: [apps]  # scale
+    resources: [deployments/scale, statefulsets/scale]
+    verbs: [patch]
+  - apiGroups: [""]    # delete pod
+    resources: [pods]
+    verbs: [delete]
+  - apiGroups: [argoproj.io]  # sync and rollback (sets the Application's operation field)
+    resources: [applications]
+    verbs: [patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: sre-dashboard-actions
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: sre-dashboard-actions
+subjects:
+  - kind: ServiceAccount
+    name: sre-dashboard
+    namespace: sre-dashboard

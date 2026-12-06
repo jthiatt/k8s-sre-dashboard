@@ -354,3 +354,16 @@ kbd { border: 1px solid var(--rule); border-bottom-width: 2px; border-radius: 4p
 @media (max-width: 760px) { .user { display: none; } }
 .empty-state { max-width: 32rem; margin: 4rem auto; text-align: center; }
 .empty-state p { margin: .75rem 0 1.25rem; }
+
+.btn.danger, dialog button.danger { color: #fff; background: #c9343b; border-color: #c9343b; }
+dialog.confirm h2 { overflow-wrap: anywhere; }
+dialog .field { display: block; margin: .75rem 0; }
+dialog .field input { display: block; width: 100%; margin-top: .35rem; padding: .45rem .6rem; font: inherit; font-family: var(--mono);
+  background: var(--ink); color: var(--fg); border: 1px solid var(--rule); border-radius: 5px; }
+dialog .actions { display: flex; gap: .5rem; justify-content: flex-end; margin-top: 1rem; }
+dialog button.ghost { background: none; color: var(--fg); border: 1px solid var(--rule); }
+dialog button:disabled { opacity: .45; cursor: not-allowed; }
+.toast { position: fixed; bottom: 1.25rem; left: 50%; transform: translateX(-50%); max-width: min(40rem, calc(100% - 32px));
+  padding: .7rem 1rem; border-radius: 8px; background: var(--surface); border: 1px solid var(--rule); box-shadow: 0 6px 24px rgba(0,0,0,.3); z-index: 20; }
+.toast.ok { border-left: 4px solid var(--up); }
+.toast.err { border-left: 4px solid var(--down); }

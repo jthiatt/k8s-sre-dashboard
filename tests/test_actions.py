@@ -1,0 +1,156 @@
+"""Each action against a fake Kubernetes API (kube.write recorded), through the HTTP endpoint."""
+import json
+
+import pytest
+
+from dashboard import actions, auth, kube
+from dashboard.app import app
+
+APPS = [{"cluster": "staging", "namespace": "argocd", "name": "web", "auto_sync": False, "target_revision": "main",
+         "revision": "c" * 40, "operation": {"phase": "Succeeded"},
+         "history": [{"id": 7, "revision": "c" * 40}, {"id": 6, "revision": "b" * 40}]},
+        {"cluster": "staging", "namespace": "argocd", "name": "auto", "auto_sync": True, "target_revision": "HEAD",
+         "revision": "a" * 40, "operation": None, "history": [{"id": 1, "revision": "9" * 40}]},
+        {"cluster": "staging", "namespace": "argocd", "name": "busy", "auto_sync": False, "target_revision": "HEAD",
+         "revision": "a" * 40, "operation": {"phase": "Running"}, "history": []}]
+
+
+@pytest.fixture
+def api(monkeypatch):
+    """POST an action; returns (status, json, writes, audit lines)."""
+    monkeypatch.setattr(actions, "ENABLED", True)
+    monkeypatch.setattr(auth, "IN_CLUSTER", False)
+    monkeypatch.setattr(kube, "DEMO", False)
+    monkeypatch.setattr(kube, "clusters", lambda: ["staging", "prod-us"])
+    monkeypatch.setattr(actions.pipelines, "apps", lambda c: APPS)
+    writes = []
+    monkeypatch.setattr(kube, "write", lambda c, method, path, body=None, patch="merge": writes.append((c, method, path, body, patch)) or {})
+    client = app.test_client()
+
+    def post(action, capsys=None, **body):
+        r = client.post(f"/api/actions/{action}", json={"cluster": "staging", "namespace": "shop", **body})
+        return r.status_code, r.json, writes
+    return post
+
+
+def test_restart_patches_the_pod_template(api):
+    status, body, writes = api("restart", kind="Deployment", name="checkout")
+    assert status == 200 and body == {"ok": True, "message": "Restarting Deployment shop/checkout"}
+    (c, method, path, patch_body, patch), = writes
+    assert (c, method, path, patch) == ("staging", "PATCH", "/apis/apps/v1/namespaces/shop/deployments/checkout", "strategic")
+    assert "kubectl.kubernetes.io/restartedAt" in patch_body["spec"]["template"]["metadata"]["annotations"]
+
+
+def test_restart_refuses_kinds_without_a_rollout(api):
+    status, body, writes = api("restart", kind="CronJob", name="nightly")
+    assert status == 409 and "only Deployment, StatefulSet, DaemonSet" in body["message"] and writes == []
+
+
+def test_scale(api):
+    status, body, writes = api("scale", kind="StatefulSet", name="postgres", replicas=3)
+    assert status == 200 and writes == [("staging", "PATCH", "/apis/apps/v1/namespaces/shop/statefulsets/postgres/scale",
+                                         {"spec": {"replicas": 3}}, "merge")]
+
+
+@pytest.mark.parametrize("replicas", [-1, 101, "3", 2.5, True, None])
+def test_scale_rejects_bad_counts(api, replicas):
+    status, body, writes = api("scale", kind="Deployment", name="checkout", replicas=replicas)
+    assert status == 409 and "0 to 100" in body["message"] and writes == []
+
+
+def test_scale_refuses_daemonsets(api):
+    assert api("scale", kind="DaemonSet", name="cilium", replicas=2)[0] == 409
+
+
+def test_delete_pod(api):
+    status, body, writes = api("delete-pod", name="checkout-abc12")
+    assert status == 200 and writes == [("staging", "DELETE", "/api/v1/namespaces/shop/pods/checkout-abc12", None, "merge")]
+
+
+def test_argo_sync_sets_the_operation(api):
+    status, body, writes = api("argo-sync", namespace="argocd", name="web")
+    assert status == 200 and body["message"] == "Syncing web to main"
+    (_, method, path, patch_body, _), = writes
+    assert path == "/apis/argoproj.io/v1alpha1/namespaces/argocd/applications/web"
+    assert patch_body == {"operation": {"initiatedBy": {"username": patch_body["operation"]["initiatedBy"]["username"]},
+                                        "sync": {"revision": "main"}}}
+    assert patch_body["operation"]["initiatedBy"]["username"].startswith("local:")
+
+
+def test_argo_sync_refused_while_running(api):
+    status, body, _ = api("argo-sync", namespace="argocd", name="busy")
+    assert status == 409 and "already running" in body["message"]
+
+
+def test_argo_rollback(api):
+    status, body, writes = api("argo-rollback", namespace="argocd", name="web", history_id=6)
+    assert status == 200 and body["message"] == "Rolling web back to bbbbbbb"
+    assert writes[0][3]["operation"]["sync"] == {"revision": "b" * 40}
+
+
+@pytest.mark.parametrize("name,history_id,why", [("auto", 1, "auto-sync on"), ("web", 7, "already deployed"),
+                                                 ("web", 99, "No history entry"), ("nope", 1, "No Argo CD application")])
+def test_argo_rollback_refusals(api, name, history_id, why):
+    status, body, writes = api("argo-rollback", namespace="argocd", name=name, history_id=history_id)
+    assert status == 409 and why in body["message"] and writes == []
+
+
+def test_prod_needs_the_name_typed(api):
+    status, body, writes = api("delete-pod", cluster="prod-us", name="checkout-abc12")
+    assert status == 400 and "type the name (checkout-abc12)" in body["message"] and writes == []
+    status, _, writes = api("delete-pod", cluster="prod-us", name="checkout-abc12", confirm="checkout-abc12")
+    assert status == 200 and len(writes) == 1
+
+
+def test_off_by_default_and_audited(api, monkeypatch, capsys):
+    monkeypatch.setattr(actions, "ENABLED", False)
+    status, body, writes = api("restart", kind="Deployment", name="checkout")
+    assert status == 403 and "turned off" in body["message"] and writes == []
+    entry = json.loads(capsys.readouterr().out)
+    assert entry["result"] == "denied" and entry["action"] == "restart" and entry["name"] == "checkout"
+
+
+def test_users_outside_the_allowlist_cannot_act(api, monkeypatch, capsys):
+    monkeypatch.setattr(auth, "AUTH_PROXY", True)
+    monkeypatch.setattr(auth, "WRITE_ALLOW", {"sre"})
+    c = app.test_client()
+    r = c.post("/api/actions/delete-pod", json={"cluster": "staging", "namespace": "shop", "name": "p"},
+               headers={"X-Forwarded-Email": "dev@acme.io"})
+    assert r.status_code == 403
+    assert json.loads(capsys.readouterr().out)["user"] == "dev@acme.io"
+    r = c.post("/api/actions/delete-pod", json={"cluster": "staging", "namespace": "shop", "name": "p"},
+               headers={"X-Forwarded-Email": "ana@acme.io", "X-Forwarded-Groups": "sre"})
+    assert r.status_code == 200
+
+
+def test_every_success_is_audited(api, capsys):
+    api("scale", kind="Deployment", name="checkout", replicas=0)
+    entry = json.loads(capsys.readouterr().out)
+    assert entry | {"ts": None} == {"ts": None, "audit": True, "user": entry["user"], "groups": [], "action": "scale",
+                                    "cluster": "staging", "namespace": "shop", "kind": "Deployment", "name": "checkout",
+                                    "result": "ok", "message": "Scaled Deployment shop/checkout to 0", "replicas": 0}
+
+
+def test_bad_requests(api, monkeypatch):
+    c = app.test_client()
+    assert c.post("/api/actions/explode", json={}).status_code == 404
+    assert c.post("/api/actions/restart", data="cluster=staging", content_type="text/plain").status_code == 415
+    assert c.post("/api/actions/restart", json={"cluster": "staging"}, headers={"Origin": "https://evil.example"}).status_code == 403
+    assert api("restart", cluster="nowhere", kind="Deployment", name="x")[0] == 400
+    assert api("restart", kind="Deployment", name="")[0] == 400
+
+
+def test_rbac_errors_are_passed_on(api, monkeypatch):
+    def forbidden(*a, **k):
+        raise kube.ApiError(403, "Forbidden", b'deployments.apps "checkout" is forbidden')
+    monkeypatch.setattr(kube, "write", forbidden)
+    status, body, _ = api("restart", kind="Deployment", name="checkout")
+    assert status == 403 and "forbidden" in body["message"]
+
+
+def test_demo_records_instead_of_changing(monkeypatch):
+    monkeypatch.setattr(actions, "ENABLED", True)
+    monkeypatch.setattr(auth, "IN_CLUSTER", False)
+    r = app.test_client().post("/api/actions/restart", json={"cluster": "staging", "namespace": "shop", "kind": "Deployment", "name": "checkout"})
+    assert r.status_code == 200 and r.json["message"].endswith("(demo data: nothing was changed)")
+    assert kube.demo.WRITES[-1][:3] == ("staging", "PATCH", "/apis/apps/v1/namespaces/shop/deployments/checkout")

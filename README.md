@@ -76,6 +76,9 @@ image, so on a laptop running it with `uv` is simpler.
 | `AUTH_USER_HEADERS` / `AUTH_GROUPS_HEADERS` | `X-Forwarded-Email,X-Auth-Request-Email` / `X-Forwarded-Groups,X-Auth-Request-Groups` | first header present wins |
 | `AUTH_SIGN_IN_URL` | `/oauth2/start` | where the UI sends you when you're not signed in (`?rd=` is added) |
 | `WRITE_ALLOW` | everyone signed in | emails and groups allowed to make changes, comma-separated |
+| `ACTIONS_ENABLED` | off | `true`: restart, scale, delete pod, Argo CD sync and rollback (see [Actions](#actions)) |
+| `PROD_CONTEXT_PATTERN` | `prod` | regex; on matching clusters an action needs the object's name typed |
+| `MAX_REPLICAS` | `100` | the most a scale action may set |
 | `RUNBOOKS_DIR` | `./runbooks` | mount a ConfigMap or git-sync your runbook repo here |
 
 ### CronJobs and Jobs
@@ -118,6 +121,24 @@ ingress:
 ```
 
 oauth2-proxy only sends groups with `--set-xauthrequest` and a provider that returns them (`--oidc-groups-claim`).
+
+### Actions
+
+With `ACTIONS_ENABLED=true`, people [allowed to make changes](#sign-in-and-audit) can act on what they're looking at:
+
+| Action | Where | Key | Does |
+|---|---|---|---|
+| Restart | Deployment, StatefulSet, DaemonSet | `r` | `kubectl rollout restart` (bumps the pod template's `restartedAt`) |
+| Scale | Deployment, StatefulSet | `s` | sets replicas through the `scale` subresource |
+| Delete pod | a workload's Pods tab | `d` | its controller replaces it |
+| Sync | Argo CD app | | syncs to the target revision (sets the Application's `operation`, as the Argo CD API does) |
+| Roll back | Argo CD app, a deploy-history entry | | syncs to that revision. Refused while auto-sync is on, since Argo CD would undo it |
+
+Every action asks first, naming the cluster, namespace and object. On clusters matching `PROD_CONTEXT_PATTERN` you
+type the name to confirm (the API checks this too). Every attempt is written to the [audit log](#sign-in-and-audit).
+In a cluster, also apply [`deploy/rbac-actions.yaml`](deploy/rbac-actions.yaml): `patch` on workloads, their `scale`
+and Argo CD Applications, `delete` on pods, nothing else. Bind it per namespace with RoleBindings to limit where
+actions work.
 
 ### Merged logs
 
