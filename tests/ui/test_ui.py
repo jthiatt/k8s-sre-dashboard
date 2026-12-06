@@ -276,3 +276,52 @@ def test_cost_window_and_trends(page, base_url, errors):
     go(page, base_url, "/cost")  # the window sticks
     expect(page.locator(".seg a.on")).to_have_text("30d")
     assert errors == []
+
+
+@pytest.fixture
+def fake_claude(monkeypatch):
+    from types import SimpleNamespace
+    from dashboard import explain
+    calls = []
+
+    class Stream:
+        text_stream = iter(["## Likely cause\nThe JVM runs out of heap warming the price cache.\n\n",
+                            "## Evidence\n- `java.lang.OutOfMemoryError: Java heap space`\n\n## Next steps\n1. Raise the memory limit.\n"])
+        __enter__ = lambda self: self
+        __exit__ = lambda self, *a: False
+        get_final_message = lambda self: SimpleNamespace(stop_reason="end_turn", model="claude-opus-5-5")
+
+    def stream(**kw):
+        calls.append(kw)
+        s = Stream()
+        s.text_stream = iter(list(Stream.text_stream)) if not calls[1:] else iter([])
+        return s
+    monkeypatch.setattr(explain, "ENABLED", True)
+    monkeypatch.setattr(explain, "client", lambda: SimpleNamespace(beta=SimpleNamespace(messages=SimpleNamespace(stream=stream))))
+    explain._answers.clear()
+    return calls
+
+
+def test_no_explain_button_without_a_key(page, base_url):
+    go(page, base_url, "/w/prod-us-east-1/shop/Deployment/checkout")
+    expect(page.locator("[data-explain]")).to_have_count(0)
+
+
+def test_explain_streams_into_the_page_and_reuses_the_answer(page, base_url, errors, fake_claude):
+    go(page, base_url, "/w/prod-us-east-1/shop/Deployment/checkout")
+    page.get_by_role("button", name="Explain this").click()
+    panel = page.locator("#explain")
+    expect(panel.locator("h2", has_text="Likely cause")).to_be_visible()
+    expect(panel.locator("code")).to_contain_text("OutOfMemoryError")
+    expect(panel.locator("#explain-meta")).to_contain_text("claude-opus-5-5")
+    page.get_by_role("button", name="Explain this").click()
+    expect(panel.locator("#explain-meta")).to_contain_text("Saved answer, no new request")
+    assert len(fake_claude) == 1
+    assert errors == []
+
+
+def test_explain_a_single_crashing_pod(page, base_url, fake_claude):
+    go(page, base_url, "/w/prod-us-east-1/shop/Deployment/checkout?tab=pods")
+    page.locator("#tab").get_by_role("button", name="Explain").first.click()
+    expect(page.locator("#explain h2").first).to_contain_text("checkout-")
+    expect(page.locator("#explain .explain-body h2", has_text="Likely cause")).to_be_visible()

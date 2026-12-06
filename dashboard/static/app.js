@@ -242,6 +242,7 @@ views.workload = async ([cluster, ns, kind, name], q) => {
         ${w.pods.length > 1 ? html`<a class="btn" href="${wlLogHref({ cluster, namespace: ns, kind, name })}">All pods' logs</a>` : ""}
         ${canAct() && RESTARTABLE.includes(kind) ? actBtn("restart", { cluster, namespace: ns, kind, name }, "Restart", "r") : ""}
         ${canAct() && SCALABLE.includes(kind) ? actBtn("scale", { cluster, namespace: ns, kind, name, replicas: w.desired }, "Scale", "s") : ""}
+      ${me?.explain && ["degraded", "down"].includes(w.health) ? explainBtn({ cluster, namespace: ns, kind, name }) : ""}
       ${w.runbooks.slice(0, 2).map((r) => html`<a class="btn" href="#/runbooks/${r.slug}">Runbook: ${r.title}</a>`)}</div></div>
     <dl class="figures">
       <div><dt>Restarts</dt><dd>${w.restarts}</dd></div>
@@ -274,6 +275,7 @@ views.workload = async ([cluster, ns, kind, name], q) => {
       { id: "age", label: "Age", cls: "num", opt: true, sort: (p) => p.age, cell: (p) => dur(p.age) },
       { id: "logs", label: "", cell: (p) => html`<a class="btn" href="${logHref(cluster, ns, p.name)}">Logs</a>
         ${p.restarts ? html`<a class="btn" href="${logHref(cluster, ns, p.name)}${"?previous=1"}">Previous</a>` : ""}
+        ${me?.explain && !["Running", "Completed"].includes(p.status) ? explainBtn({ cluster, namespace: ns, kind, name, pod: p.name }, "Explain") : ""}
         ${canAct() ? actBtn("delete-pod", { cluster, namespace: ns, name: p.name }, "Delete", "d") : ""}` },
     ], { empty: "No pods." }).set(w.pods.map((p) => ({ ...p, href: logHref(cluster, ns, p.name), logs: logHref(cluster, ns, p.name) }))),
     events: () => makeTable(el, [
@@ -836,6 +838,46 @@ const decodeHash = (h, re) => (h || "").match(re)?.slice(1).map(decodeURICompone
 const rowWorkload = (row) => { const m = decodeHash(row?.dataset.href, /^#\/w\/([^/]+)\/([^/]+)\/([^/]+)\/([^/?]+)$/); return m && { cluster: m[0], namespace: m[1], kind: m[2], name: m[3] }; };
 const rowPod = (row) => { const m = decodeHash(row?.dataset.href, /^#\/logs\/([^/]+)\/([^/]+)\/([^/?]+)$/); return m && { cluster: m[0], namespace: m[1], name: m[2] }; };
 view.addEventListener("click", (e) => { const b = e.target.closest("[data-act]"); if (b) { e.stopPropagation(); act(b.dataset.act, JSON.parse(b.dataset.t)); } });
+view.addEventListener("click", (e) => { const b = e.target.closest("[data-explain]"); if (b) { e.stopPropagation(); explainWorkload(JSON.parse(b.dataset.explain)); } });
+
+// ---------- explain with Claude (ANTHROPIC_API_KEY) ----------
+const explainBtn = (t, label = "Explain this") => html`<button class="btn" type="button" data-explain="${JSON.stringify(t)}" title="Ask Claude what's wrong, from the logs, events and last deploy">${label}</button>`;
+
+async function explainWorkload(t) {
+  let box = $("#explain", view);
+  if (!box) { box = document.createElement("section"); box.id = "explain"; box.className = "panel explain"; $(".head", view).after(box); }
+  draw(box, html`<h2>Claude's read${t.pod ? html` on <span class="mono">${t.pod}</span>` : ""}</h2>
+    <div class="explain-body streaming" aria-live="polite"></div><p class="sub" id="explain-meta">Reading logs, events and the last deploy…</p>`);
+  const body = $(".explain-body", box), meta = $("#explain-meta", box);
+  box.scrollIntoView({ block: "nearest" });
+  try {
+    const r = await fetch("/api/explain", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(t), signal: navCtrl.signal });
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || `${r.status} ${r.statusText}`);
+    const reader = r.body.getReader(), dec = new TextDecoder();
+    let buf = "", text = "";
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      for (let i; (i = buf.indexOf("\n\n")) >= 0;) {
+        const chunk = buf.slice(0, i);
+        buf = buf.slice(i + 2);
+        const ev = chunk.match(/^event: (.*)$/m)?.[1] || "message", data = JSON.parse(chunk.match(/^data: (.*)$/m)?.[1] || "null");
+        if (ev === "message") { text += data.text; body.textContent = text; }
+        else if (ev === "done") {
+          body.innerHTML = data.html;  // rendered server-side from Markdown with raw HTML disabled
+          body.classList.remove("streaming");
+          meta.textContent = `${data.cached ? "Saved answer, no new request" : "Answered"} · ${data.model}${data.truncated ? " · cut off" : ""} · check the evidence before acting`;
+        } else if (ev === "error") throw new Error(data);
+      }
+    }
+  } catch (e) {
+    if (e.name === "AbortError") return;
+    body.classList.remove("streaming");
+    meta.textContent = "";
+    draw(body, html`<div class="banner err">${e.message}</div>`);
+  }
+}
 
 function toast(text, kind = "ok") {
   const t = $("#toast");

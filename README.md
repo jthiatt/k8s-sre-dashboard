@@ -14,6 +14,7 @@ like k9s, in a browser.
 | **Security** | Image CVEs per workload, ranked by risk, with remediation steps ordered by what each one clears; failed Kubernetes security checks (root, privileged, no limits, hostPath…) with their fixes; secrets baked into images | [Trivy Operator](https://aquasecurity.github.io/trivy-operator/) `VulnerabilityReport`s, `ConfigAuditReport`s, `ExposedSecretReport`s |
 | **Pipelines** | Argo CD sync/health/history per app, joined to the GitHub Actions runs that built what's deployed | Argo CD `Application`s, GitHub API |
 | **Status** | The [k8s-health](https://github.com/jthiatt/k8s-health) status page: each service's state, 30-day uptime, incidents | Splunk Observability Cloud |
+| **Explain** | On a failing workload or pod, Claude reads its logs, events and last deploy and says what's wrong and what to do | Claude API (`ANTHROPIC_API_KEY`) |
 | **Runbooks** | Searchable Markdown runbooks, linked from status services and from pod failure states | `runbooks/*.md` |
 | **Logs** | Live-tailing pod logs, one pod or every pod of a workload merged by timestamp; regex filter, errors-only, previous container, download | Kubernetes API |
 
@@ -83,6 +84,8 @@ image, so on a laptop running it with `uv` is simpler.
 | `ACTIONS_ENABLED` | off | `true`: restart, scale, delete pod, Argo CD sync and rollback (see [Actions](#actions)) |
 | `PROD_CONTEXT_PATTERN` | `prod` | regex; on matching clusters an action needs the object's name typed |
 | `MAX_REPLICAS` | `100` | the most a scale action may set |
+| `ANTHROPIC_API_KEY` | – | turns on **Explain this** (see [Explain with Claude](#explain-with-claude)) |
+| `EXPLAIN_MODEL` / `EXPLAIN_LOG_LINES` | `claude-opus-5-5` / `120` | model, and log lines per container sent |
 | `RUNBOOKS_DIR` | `./runbooks` | mount a ConfigMap or git-sync your runbook repo here |
 
 ### CronJobs and Jobs
@@ -143,6 +146,24 @@ type the name to confirm (the API checks this too). Every attempt is written to 
 In a cluster, also apply [`deploy/rbac-actions.yaml`](deploy/rbac-actions.yaml): `patch` on workloads, their `scale`
 and Argo CD Applications, `delete` on pods, nothing else. Bind it per namespace with RoleBindings to limit where
 actions work.
+
+### Explain with Claude
+
+With `ANTHROPIC_API_KEY` set, degraded or down workloads and pods that aren't running get an **Explain this** button.
+The dashboard sends Claude one bounded snapshot:
+- the workload's status, replicas, resources and conditions
+- its pods' states and recent events
+- the failing pod's last 120 log lines, for the current and the previous container
+- its last Argo CD sync and CI run
+- the runbooks that match
+
+It never sends Secrets or environment variables (the dashboard doesn't read them), and log values that look like
+credentials (`password=…`, `Authorization: Bearer …`) are masked. The answer streams in as likely cause, evidence
+(quoted lines), next steps and runbook links. It's kept per pod and restart count, so clicking again costs nothing
+until the pod restarts. The fixed instructions are marked for prompt caching. A request Claude's safety checks
+decline is retried on Anthropic's recommended fallback model (`fallbacks: "default"`).
+
+Explanations are a starting point; check the quoted evidence before acting.
 
 ### Merged logs
 
