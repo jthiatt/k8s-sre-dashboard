@@ -1,0 +1,115 @@
+# Traffic for testing the Traffic view on a cluster running Cilium with Hubble Relay (and, for L7, Envoy).
+#   kubectl apply -f examples/traffic-lab.yaml      # clean up: kubectl delete namespace shop-lab
+# web -> api (HTTP: 404s, 503s from /broken; random 500s mostly hidden by Envoy's retries), api -> payments (allowed), web -> payments (dropped by policy),
+# batch -> the internet (world) and DNS. The CiliumNetworkPolicy's empty HTTP rules make L7 visible in Hubble.
+apiVersion: v1
+kind: Namespace
+metadata: {name: shop-lab}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: server, namespace: shop-lab}
+data:
+  server.py: |
+    import random, time
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    class H(BaseHTTPRequestHandler):
+        def do_GET(self):
+            time.sleep(random.expovariate(1 / 0.03))
+            code = 404 if self.path.startswith("/missing") else 503 if self.path.startswith("/broken") else 500 if random.random() < 0.1 else 200
+            self.send_response(code); self.end_headers(); self.wfile.write(b"ok\n")
+        def log_message(self, *a): pass
+    ThreadingHTTPServer(("", 8080), H).serve_forever()
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: api, namespace: shop-lab}
+spec:
+  replicas: 2
+  selector: {matchLabels: {app: api}}
+  template:
+    metadata: {labels: {app: api}}
+    spec:
+      containers:
+      - name: api
+        image: python:3.12-alpine
+        command: ["sh", "-c", "python -u /srv/server.py & while true; do wget -q -T 2 -O- http://payments/charge >/dev/null 2>&1; sleep 2; done"]
+        volumeMounts: [{name: srv, mountPath: /srv}]
+        resources: {requests: {cpu: 20m, memory: 32Mi}}
+      volumes: [{name: srv, configMap: {name: server}}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: api, namespace: shop-lab}
+spec: {selector: {app: api}, ports: [{port: 80, targetPort: 8080}]}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: payments, namespace: shop-lab}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: payments}}
+  template:
+    metadata: {labels: {app: payments}}
+    spec:
+      containers:
+      - name: payments
+        image: python:3.12-alpine
+        command: ["python", "-u", "/srv/server.py"]
+        volumeMounts: [{name: srv, mountPath: /srv}]
+        resources: {requests: {cpu: 20m, memory: 32Mi}}
+      volumes: [{name: srv, configMap: {name: server}}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: payments, namespace: shop-lab}
+spec: {selector: {app: payments}, ports: [{port: 80, targetPort: 8080}]}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: web, namespace: shop-lab}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: web}}
+  template:
+    metadata: {labels: {app: web}}
+    spec:
+      containers:
+      - name: web
+        image: busybox:1.36
+        command: ["sh", "-c", "while true; do wget -q -T 2 -O- http://api/ >/dev/null 2>&1; wget -q -T 2 -O- http://api/missing >/dev/null 2>&1; i=$((i+1)); [ $((i % 10)) = 0 ] && wget -q -T 1 -O- http://payments/ >/dev/null 2>&1; [ $((i % 4)) = 0 ] && wget -q -T 2 -O- http://api/broken >/dev/null 2>&1; sleep 0.5; done"]
+        resources: {requests: {cpu: 10m, memory: 16Mi}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: batch, namespace: shop-lab}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: batch}}
+  template:
+    metadata: {labels: {app: batch}}
+    spec:
+      containers:
+      - name: batch
+        image: busybox:1.36
+        command: ["sh", "-c", "while true; do wget -q -T 5 -O- http://example.com/ >/dev/null 2>&1; sleep 15; done"]
+        resources: {requests: {cpu: 10m, memory: 16Mi}}
+---
+# payments only accepts api; L7 HTTP visibility (empty rule = allow all requests, but parsed by Envoy)
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata: {name: payments-from-api, namespace: shop-lab}
+spec:
+  endpointSelector: {matchLabels: {app: payments}}
+  ingress:
+  - fromEndpoints: [{matchLabels: {app: api}}]
+    toPorts: [{ports: [{port: "8080", protocol: TCP}], rules: {http: [{}]}}]
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata: {name: api-l7, namespace: shop-lab}
+spec:
+  endpointSelector: {matchLabels: {app: api}}
+  ingress:
+  - fromEndpoints: [{}]
+    toPorts: [{ports: [{port: "8080", protocol: TCP}], rules: {http: [{}]}}]

@@ -7,7 +7,9 @@ from datetime import datetime, timezone
 from dashboard.kube import cached, items
 
 CACHE_SECONDS = int(os.environ.get("WORKLOAD_CACHE_SECONDS", "15"))
-KINDS = {"Deployment": "deployments", "StatefulSet": "statefulsets", "DaemonSet": "daemonsets"}
+KINDS = {"Deployment": "/apis/apps/v1/deployments", "StatefulSet": "/apis/apps/v1/statefulsets",
+         "DaemonSet": "/apis/apps/v1/daemonsets", "CronJob": "/apis/batch/v1/cronjobs", "Job": "/apis/batch/v1/jobs"}
+BATCH = ("CronJob", "Job")
 _SUFFIX = {"n": 1e-9, "u": 1e-6, "m": 1e-3, "": 1, "k": 1e3, "K": 1e3, "M": 1e6, "G": 1e9, "T": 1e12, "P": 1e15, "E": 1e18,
            "Ki": 2**10, "Mi": 2**20, "Gi": 2**30, "Ti": 2**40, "Pi": 2**50, "Ei": 2**60}
 
@@ -28,7 +30,8 @@ def age_seconds(ts, now=None):
 
 
 def owner(pod):
-    """-> (kind, name) of the workload that owns a pod, or None for bare/job pods."""
+    """-> (kind, name) of the workload that owns a pod, or None for bare pods. Job pods map to their Job;
+    build() then folds a CronJob's Jobs into the CronJob."""
     labels = pod["metadata"].get("labels") or {}
     for ref in pod["metadata"].get("ownerReferences") or []:
         if ref["kind"] == "ReplicaSet":
@@ -79,10 +82,12 @@ def requests_limits(template_spec):
     out = {"cpu_request": 0.0, "cpu_limit": 0.0, "mem_request": 0.0, "mem_limit": 0.0}
     for c in template_spec.get("containers", []):
         r = c.get("resources") or {}
-        out["cpu_request"] += qty((r.get("requests") or {}).get("cpu"))
-        out["mem_request"] += qty((r.get("requests") or {}).get("memory"))
-        out["cpu_limit"] += qty((r.get("limits") or {}).get("cpu"))
-        out["mem_limit"] += qty((r.get("limits") or {}).get("memory"))
+        req, lim = r.get("requests") or {}, r.get("limits") or {}
+        # a limit without a request: Kubernetes sets the request to the limit
+        out["cpu_request"] += qty(req.get("cpu") or lim.get("cpu"))
+        out["mem_request"] += qty(req.get("memory") or lim.get("memory"))
+        out["cpu_limit"] += qty(lim.get("cpu"))
+        out["mem_limit"] += qty(lim.get("memory"))
     return out
 
 
@@ -95,11 +100,63 @@ def health(desired, ready, pods):
     return "degraded" if ready < desired or bad else "healthy"
 
 
+def job_state(job):
+    """-> (state, reason): Complete, Failed or Running."""
+    st = job.get("status") or {}
+    for c in st.get("conditions") or []:
+        if c.get("status") == "True" and c["type"] in ("Complete", "SuccessCriteriaMet"):
+            return "Complete", None
+        if c.get("status") == "True" and c["type"] in ("Failed", "FailureTarget"):
+            return "Failed", c.get("reason")
+    return "Running", None
+
+
+def _ts(s):
+    return datetime.fromisoformat(s.replace("Z", "+00:00")) if s else None
+
+
+def batch_info(kind, obj, jobs, now=None):
+    """Health of a Job or CronJob -> (health, reason, info for the UI). jobs: a CronJob's child Jobs."""
+    now = now or datetime.now(timezone.utc)
+    spec, st = obj.get("spec") or {}, obj.get("status") or {}
+    if kind == "Job":
+        state, why = job_state(obj)
+        health_ = {"Complete": "healthy", "Failed": "down"}.get(state, "healthy")
+        return health_, f"failed: {why}" if why else state.lower(), {
+            "state": state, "started": st.get("startTime"), "finished": st.get("completionTime"),
+            "succeeded": st.get("succeeded", 0), "failed": st.get("failed", 0), "active": st.get("active", 0)}
+    runs = []
+    for j in sorted(jobs, key=lambda j: j["metadata"].get("creationTimestamp") or "", reverse=True):
+        state, why = job_state(j)
+        js = j.get("status") or {}
+        start, end = _ts(js.get("startTime")), _ts(js.get("completionTime"))
+        runs.append({"name": j["metadata"]["name"], "state": state, "reason": why, "started": js.get("startTime"),
+                     "duration": int((end - start).total_seconds()) if start and end else None})
+    info = {"schedule": spec.get("schedule"), "suspended": bool(spec.get("suspend")),
+            "last_schedule": st.get("lastScheduleTime"), "last_success": st.get("lastSuccessfulTime"),
+            "active": len(st.get("active") or []), "runs": runs}
+    finished = [r for r in runs if r["state"] != "Running"]
+    if info["suspended"]:
+        return "suspended", "suspended", info
+    if finished and finished[0]["state"] == "Failed":
+        why = finished[0]["reason"]
+        return "degraded", f"last run failed ({why})" if why else "last run failed", info
+    # No cron parser: estimate the period from the gaps between recent runs; overdue past twice that, plus slack
+    starts = sorted(t for t in (_ts(j["metadata"].get("creationTimestamp")) for j in jobs) if t)
+    gaps = sorted((b - a).total_seconds() for a, b in zip(starts, starts[1:]))
+    last_ok = _ts(info["last_success"])
+    if gaps and last_ok and (now - last_ok).total_seconds() > 2 * gaps[len(gaps) // 2] + 300:
+        return "degraded", f"no successful run in {int((now - last_ok).total_seconds() // 3600)}h", info
+    return "healthy", f"last run {finished[0]['state'].lower()}" if finished else "not run yet", info
+
+
 def build(cluster, objs, pods, metrics, argo_apps=None):
     """Raw API lists -> [workload]. Kept separate from fetching so it can be tested on fixtures.
     argo_apps: names of the cluster's Argo CD Applications, to confirm label-based tracking."""
-    usage = {}
+    usage, cusage = {}, {}
     for m in metrics:
+        for c in m.get("containers", []):
+            cusage[(m["metadata"]["namespace"], m["metadata"]["name"], c.get("name"))] = (qty(c["usage"].get("cpu")), qty(c["usage"].get("memory")))
         key = (m["metadata"]["namespace"], m["metadata"]["name"])
         usage[key] = {"cpu": sum(qty(c["usage"].get("cpu")) for c in m.get("containers", [])),
                       "memory": sum(qty(c["usage"].get("memory")) for c in m.get("containers", []))}
@@ -108,33 +165,64 @@ def build(cluster, objs, pods, metrics, argo_apps=None):
         o = owner(p)
         if o:
             by_owner.setdefault((p["metadata"]["namespace"], *o), []).append(pod_summary(p, usage))
+    # A CronJob's Jobs are its runs, not workloads of their own: fold their pods into the CronJob
+    cron_of = {(o["metadata"]["namespace"], o["metadata"]["name"]): ref["name"] for k, o in objs if k == "Job"
+               for ref in o["metadata"].get("ownerReferences") or [] if ref["kind"] == "CronJob"}
+    jobs_of = {}
+    for (ns, job), cron in cron_of.items():
+        jobs_of.setdefault((ns, cron), []).append(next(o for k, o in objs if k == "Job" and (o["metadata"]["namespace"], o["metadata"]["name"]) == (ns, job)))
+        by_owner.setdefault((ns, "CronJob", cron), []).extend(by_owner.pop((ns, "Job", job), []))
     out = []
     for kind, obj in objs:
         md, spec, st = obj["metadata"], obj.get("spec") or {}, obj.get("status") or {}
-        if kind == "DaemonSet":
-            desired, ready = st.get("desiredNumberScheduled", 0), st.get("numberReady", 0)
-        else:
-            desired, ready = spec.get("replicas", 1), st.get("readyReplicas", 0)
+        if kind == "Job" and (md["namespace"], md["name"]) in cron_of:
+            continue
         wpods = by_owner.get((md["namespace"], kind, md["name"]), [])
-        tmpl = (spec.get("template") or {}).get("spec") or {}
+        batch, reason = None, None
+        if kind in BATCH:
+            tmpl_owner = ((spec.get("jobTemplate") or {}).get("spec") or {}) if kind == "CronJob" else spec
+            health_, reason, batch = batch_info(kind, obj, jobs_of.get((md["namespace"], md["name"]), []))
+            running = [p for p in wpods if p["status"] in ("Running", "Pending", "ContainerCreating")]
+            desired, ready, replicas = len(running), len(running), len(running)  # batch pods only cost while they run
+        else:
+            tmpl_owner = spec
+            if kind == "DaemonSet":
+                desired, ready = st.get("desiredNumberScheduled", 0), st.get("numberReady", 0)
+            else:
+                desired, ready = spec.get("replicas", 1), st.get("readyReplicas", 0)
+            health_, replicas = health(desired, ready, wpods), max(desired, len(wpods))
+        tmpl = (tmpl_owner.get("template") or {}).get("spec") or {}
         per_pod = requests_limits(tmpl)
         labels = md.get("labels") or {}
         out.append({
             "cluster": cluster, "namespace": md["namespace"], "kind": kind, "name": md["name"],
-            "desired": desired, "ready": ready, "health": health(desired, ready, wpods),
+            "desired": desired, "ready": ready, "health": health_, "health_reason": reason, "batch": batch,
             "images": [c["image"] for c in tmpl.get("containers", [])],
+            "containers": [container_info(c, [cusage[k] for p in wpods if (k := (md["namespace"], p["name"], c["name"])) in cusage])
+                           for c in tmpl.get("containers", [])],
             "age": age_seconds(md.get("creationTimestamp")),
             "labels": labels,
             "argo_app": argo_app(md, argo_apps),
             "restarts": sum(p["restarts"] for p in wpods),
             "cpu": sum(p["cpu"] for p in wpods), "memory": sum(p["memory"] for p in wpods),
-            **{k: v * max(desired, len(wpods)) for k, v in per_pod.items()},
+            **{k: v * replicas for k, v in per_pod.items()},
             "has_metrics": any(p["has_metrics"] for p in wpods),
             "conditions": [{"type": c["type"], "status": c["status"], "message": c.get("message", "")}
                            for c in st.get("conditions") or []],
             "pods": sorted(wpods, key=lambda p: p["name"]),
         })
     return out
+
+
+def container_info(c, samples):
+    """Name, image, what's set (raw), effective request (a limit alone is the request) and peak usage across pods."""
+    res = c.get("resources") or {}
+    req, lim = res.get("requests") or {}, res.get("limits") or {}
+    num = lambda v: qty(v) if v not in (None, "") else None
+    return {"name": c["name"], "image": c["image"], "set": {"requests": req, "limits": lim},
+            "cpu_request": num(req.get("cpu") or lim.get("cpu")), "cpu_limit": num(lim.get("cpu")),
+            "mem_request": num(req.get("memory") or lim.get("memory")), "mem_limit": num(lim.get("memory")),
+            "cpu_used": max((s[0] for s in samples), default=None), "mem_used": max((s[1] for s in samples), default=None)}
 
 
 def argo_app(metadata, argo_apps=None):
@@ -149,7 +237,7 @@ def argo_app(metadata, argo_apps=None):
 
 def workloads(cluster):
     def fetch():
-        objs = [(kind, o) for kind, plural in KINDS.items() for o in items(cluster, f"/apis/apps/v1/{plural}")]
+        objs = [(kind, o) for kind, path in KINDS.items() for o in items(cluster, path)]
         apps = {a["metadata"]["name"] for a in items(cluster, "/apis/argoproj.io/v1alpha1/applications")}
         return build(cluster, objs, items(cluster, "/api/v1/pods"), items(cluster, "/apis/metrics.k8s.io/v1beta1/pods"), apps)
     return cached(("workloads", cluster), CACHE_SECONDS, fetch)

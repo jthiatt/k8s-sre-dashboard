@@ -30,7 +30,8 @@ def parse_app(cluster, app):
     repo = sources[0].get("repoURL", "")
     return {
         "cluster": cluster, "name": md["name"], "namespace": md["namespace"], "project": spec.get("project"),
-        "repo": repo, "path": sources[0].get("path") or sources[0].get("chart"),
+        "repo": repo, "path": sources[0].get("path") or sources[0].get("chart"), "chart": sources[0].get("chart"),
+        "value_files": (sources[0].get("helm") or {}).get("valueFiles") or [],
         "target_revision": sources[0].get("targetRevision", "HEAD"),
         "destination": (spec.get("destination") or {}).get("namespace"),
         "sync": (st.get("sync") or {}).get("status", "Unknown"),

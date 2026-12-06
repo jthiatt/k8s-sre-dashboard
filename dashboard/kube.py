@@ -51,8 +51,8 @@ class ApiError(Exception):
         super().__init__(f"{status} {reason}: {body[:300].decode('utf-8', 'replace')}".strip())
 
 
-def _call(cluster, path, query, stream=False):
-    """GET path -> the raw urllib3 response (body not read yet). Raises ApiError on a non-2xx status."""
+def _call(cluster, path, query, stream=False, method="GET", body=None, content_type=None):
+    """Request path -> the raw urllib3 response (body not read yet). Raises ApiError on a non-2xx status."""
     if cluster not in clusters():
         raise NotFound(f"unknown cluster {cluster}")
     if cluster in _down and time.time() - _down[cluster][0] < DOWN_SECONDS:
@@ -60,8 +60,9 @@ def _call(cluster, path, query, stream=False):
     api = _client(cluster)
     # kubernetes client 37+ (new OpenAPI generator): build the request, then send it; call_api no longer raises on errors
     method, url, headers, body, post = api.param_serialize(
-        "GET", path, query_params=[(k, v) for k, v in query.items() if v not in (None, "")],
-        header_params={"Accept": "application/json"}, auth_settings=["BearerToken"])
+        method, path, query_params=[(k, v) for k, v in query.items() if v not in (None, "")],
+        header_params={"Accept": "application/json", **({"Content-Type": content_type} if content_type else {})},
+        body=body, auth_settings=["BearerToken"])
     from urllib3.exceptions import HTTPError
     try:
         resp = api.call_api(method, url, header_params=headers, body=body, post_params=post,
@@ -87,18 +88,34 @@ def get(cluster, path, **query):
         raise
 
 
+PATCH_TYPES = {"merge": "application/merge-patch+json", "strategic": "application/strategic-merge-patch+json"}
+
+
+def write(cluster, method, path, body=None, patch="merge"):
+    """POST/PATCH/DELETE -> the API's JSON. Clears the read cache so the next page load shows the change."""
+    if DEMO:
+        return demo.write(cluster, method, path, body)
+    resp = _call(cluster, path, {}, method=method, body=body, content_type=(PATCH_TYPES[patch] if method == "PATCH" else "application/json") if body is not None else None)
+    _cache.clear()
+    return json.loads(resp.data or b"{}")
+
+
 def items(cluster, path, **query):
     return get(cluster, path, **query).get("items", [])
 
 
-def log_lines(cluster, namespace, pod, container=None, tail=500, follow=False, previous=False):
-    """Yield a pod's log lines (str). With follow, keeps yielding until the client goes away."""
+def log_lines(cluster, namespace, pod, container=None, tail=500, follow=False, previous=False, since_time=None,
+              on_open=None):
+    """Yield a pod's log lines (str). With follow, keeps yielding until the client goes away.
+    since_time (RFC 3339) replaces tail. on_open(resp) gets the HTTP response, so another thread can close it."""
     if DEMO:
-        yield from demo.log_lines(cluster, namespace, pod, container, tail, follow)
+        yield from demo.log_lines(cluster, namespace, pod, container, tail, follow, since_time)
         return
     resp = _call(cluster, f"/api/v1/namespaces/{namespace}/pods/{pod}/log",
-                 {"container": container, "tailLines": tail, "follow": str(follow).lower(),
-                  "previous": str(previous).lower(), "timestamps": "true"}, stream=follow)
+                 {"container": container, "tailLines": None if since_time else tail, "sinceTime": since_time,
+                  "follow": str(follow).lower(), "previous": str(previous).lower(), "timestamps": "true"}, stream=follow)
+    if on_open:
+        on_open(resp)
     buf = b""
     for chunk in resp.stream(4096):
         buf += chunk
