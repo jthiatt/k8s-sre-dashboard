@@ -68,9 +68,9 @@ def api(monkeypatch):
     monkeypatch.setattr(actions.pipelines, "apps", lambda c: [{"name": "gitops", "auto_sync": True}])
     monkeypatch.setattr(actions.workloads, "find", lambda c, ns, k, n: {**WL, "argo_app": "gitops"} if n == "synced" else WL if n == "web" else None)
     monkeypatch.setattr(resources, "vpa_supported", lambda c: True)
-    state = {"vpa": None, "hpas": []}
+    state = {"vpa": None, "hpa": None}
     monkeypatch.setattr(resources, "vpa_for", lambda c, ns, k, n: state["vpa"])
-    monkeypatch.setattr(kube, "items", lambda c, path: state["hpas"])
+    monkeypatch.setattr(resources, "hpa_for", lambda c, ns, k, n: state["hpa"])
     writes = []
     monkeypatch.setattr(kube, "write", lambda c, method, path, body=None, patch="merge": writes.append((method, path, body, patch)) or {})
 
@@ -134,7 +134,7 @@ def test_vpa_bounds_update_and_remove(api):
 def test_vpa_refusals(api, monkeypatch):
     assert "no VPA" in api("vpa", mode="remove")[1]
     assert "mode is one of" in api("vpa", mode="Sometimes")[1]
-    api.state["hpas"] = [{"metadata": {"name": "web"}, "spec": {"scaleTargetRef": {"kind": "Deployment", "name": "web"}, "metrics": [{"type": "Resource"}]}}]
+    api.state["hpa"] = {"name": "web", "metrics": [{"type": "Resource"}]}
     status, msg, writes = api("vpa", mode="Auto")
     assert status == 409 and "HPA web" in msg and writes == []
     assert api("vpa", mode="Off")[0] == 200  # recommend-only is fine beside an HPA

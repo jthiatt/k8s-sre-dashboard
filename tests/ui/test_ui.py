@@ -480,3 +480,33 @@ def test_resources_tab_under_auto_sync_offers_the_vpa_not_a_resize(page, base_ur
     dialog.get_by_role("button", name="Set VPA for").click()
     expect(page.locator("#toast")).to_contain_text("now in Initial mode")
     assert actions_on[-1][1:3] == ("PATCH", "/apis/autoscaling.k8s.io/v1/namespaces/shop/verticalpodautoscalers/checkout")
+
+
+def test_hpa_at_max_shown_in_list_and_raised_from_resources_tab(page, base_url, errors, actions_on):
+    go(page, base_url, "/workloads?filter=api-gateway")
+    expect(page.locator("#wl tbody tr").first).to_contain_text("at max")
+    go(page, base_url, "/w/prod-us-east-1/shop/Deployment/api-gateway?tab=resources")
+    tab = page.locator("#tab")
+    expect(tab).to_contain_text("At its maximum of 3 replicas")
+    expect(tab).to_contain_text("cpu: 96% of requests, target 70%")
+    tab.get_by_role("button", name="Change…").click()
+    dialog = page.locator("dialog.confirm")
+    expect(dialog.locator("#cf-max")).to_have_value("3")
+    dialog.locator("#cf-max").fill("6")
+    dialog.locator("#cf-name").fill("api-gateway")
+    dialog.get_by_role("button", name="Change autoscaler of").click()
+    expect(page.locator("#toast")).to_contain_text("now scales api-gateway between 1 and 6")
+    assert actions_on[-1][3]["spec"]["maxReplicas"] == 6
+    page.get_by_role("button", name="Scale").first.click()
+    expect(page.locator("dialog.confirm")).to_contain_text("An HPA manages replicas (1–3)")
+    assert errors == []
+
+
+def test_autoscale_a_workload_without_an_hpa(page, base_url, actions_on):
+    go(page, base_url, "/w/staging/shop/Deployment/auth?tab=resources")
+    page.locator("#tab").get_by_role("button", name="Autoscale…").click()
+    dialog = page.locator("dialog.confirm")
+    expect(dialog.locator("#cf-cpu")).to_have_value("70")
+    dialog.get_by_role("button", name="Autoscale").click()
+    expect(page.locator("#toast")).to_contain_text("Created HPA auth: 2–4 replicas on cpu 70%")
+    assert actions_on[-1][1] == "POST"

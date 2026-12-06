@@ -32,6 +32,7 @@ def enriched(cluster):
     """Workloads with their cost and vulnerability summary attached."""
     reports = vulns.reports(cluster)
     ws = workloads.workloads(cluster)
+    hpas = resources.hpas(cluster)
     hist = cost_history(cluster, ws)
     rows = []
     for w in ws:
@@ -39,7 +40,8 @@ def enriched(cluster):
         rows.append({**{k: v for k, v in w.items() if k != "pods"}, "pod_count": len(w["pods"]),
                      "pods_brief": [{k: p[k] for k in ("name", "status", "containers")} for p in w["pods"]],
                      "cost": cost.workload_cost(w, h, hist["window"]),
-                     "vulns": vulns.summary(reports.get((w["namespace"], w["kind"], w["name"]), []))})
+                     "vulns": vulns.summary(reports.get((w["namespace"], w["kind"], w["name"]), [])),
+                     "hpa": {k: h[k] for k in ("min", "max", "current", "at_max")} if (h := hpas.get((w["namespace"], w["kind"], w["name"]))) else None})
     return rows
 
 

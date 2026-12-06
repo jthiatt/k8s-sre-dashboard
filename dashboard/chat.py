@@ -47,7 +47,11 @@ needs nginxinc/nginx-unprivileged). After approval, check the rollout finished a
 set-resources from observed usage plus headroom; never below peak usage. For an OOMKilled container, raise the memory \
 limit above the limit it died at (usage stops there, so the real peak is higher) and set the memory request to match. \
 Prefer no CPU limit (it throttles). With little usage data and VPA installed, propose a vpa in Off mode to gather \
-recommendations first. Never a VPA in Auto/Recreate mode alongside an HPA on CPU or memory.
+recommendations first. Never a VPA in Auto/Recreate mode alongside an HPA on CPU or memory. \
+- Autoscaling (describe_workload resources.hpa): an HPA pinned at its maximum (at_max, ScalingLimited) under load \
+means it needs a higher max_replicas, or the pods are undersized: propose autoscale with a higher max, not scale (the \
+HPA would undo a manual scale). For a workload with steady load swings and no HPA, propose autoscale (min ≥ 2 for \
+availability, CPU ~70%). It needs requests on every container; autoscale-off removes it.
 - propose_action doesn't run anything: the engineer approves or rejects it. After calling it, stop and wait.
 - When told a proposal was approved and ran, check whether it worked (health, pods, events) and report back. If it \
 was rejected, don't propose it again unless asked.
@@ -108,7 +112,8 @@ def describe_workload(cluster, namespace, kind, name):
         r = resources.panel(cluster, w)
         snap["resources"] = {"containers": [{k: c[k] for k in ("name", "set", "cpu_used", "mem_used", "recommendation", "vpa")} for c in r["containers"]],
                              "oom_killed_recently": r["oom"], "vpa_installed": r["vpa_supported"],
-                             "vpa": {k: r["vpa"][k] for k in ("name", "mode")} if r["vpa"] else None}
+                             "vpa": {k: r["vpa"][k] for k in ("name", "mode")} if r["vpa"] else None,
+                             "hpa": {k: r["hpa"][k] for k in ("name", "min", "max", "current", "metrics", "at_max", "conditions")} if r["hpa"] else None}
     return snap
 
 
@@ -207,6 +212,9 @@ PROPOSE = {
                       cpu_limit=OPT("string", "for set-resources"), mem_request=OPT("string", "for set-resources: e.g. 512Mi"),
                       mem_limit=OPT("string", "for set-resources"),
                       mode=OPT("string", "for vpa: Off (recommend only), Initial, Recreate, Auto, or remove"),
+                      min_replicas=OPT("integer", "for autoscale"), max_replicas=OPT("integer", "for autoscale"),
+                      cpu_percent=OPT("integer", "for autoscale: target CPU utilization, % of the request (e.g. 70)"),
+                      memory_percent=OPT("integer", "for autoscale: optional memory target %"),
                       root_cause=STR("the cause, in one sentence"), evidence=STR("the quoted lines/fields that show it"),
                       runbook=OPT("string", "runbook slug and step this follows"), expected_effect=STR("what should happen"),
                       risk=STR("what could go wrong")),
@@ -367,8 +375,8 @@ def decide(conv, ident, pid, decision, confirm=None, replicas=None, edits=None):
         return p, f"[The engineer rejected proposal {pid} ({p['action']} {p['name']}).]"
     if p["action"] == "scale" and isinstance(replicas, int):
         p["replicas"] = replicas  # the engineer can change the count in the confirmation
-    if p["action"] in ("set-resources", "vpa"):  # ...and the sizes or mode
-        p.update({k: v for k, v in (edits or {}).items() if k in (*actions.FIELDS, "mode")})
+    if p["action"] in ("set-resources", "vpa", "autoscale"):  # ...and the sizes, mode or bounds
+        p.update({k: v for k, v in (edits or {}).items() if k in (*actions.FIELDS, "mode", "min_replicas", "max_replicas", "cpu_percent", "memory_percent")})
     body = {k: p[k] for k in ("cluster", "namespace", "kind", "name", *actions.PARAMS) if p.get(k) is not None}
     payload, code = actions.perform(ident, p["action"], {**body, "confirm": confirm}, conversation=conv["id"], proposal=pid)
     p["status"], p["result"] = ("done" if payload["ok"] else "failed"), payload["message"]

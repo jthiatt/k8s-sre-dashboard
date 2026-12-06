@@ -99,5 +99,34 @@ def panel(cluster, w, h=None):
                    "vpa_bounds": ((v or {}).get("recommendations") or {}).get(c["name"])} for c in w["containers"]]
     return {"containers": containers, "replicas": max(w["desired"], 1), "oom": oom,
             "throttle_risk": any(c["cpu_limit"] and c["cpu_used"] and c["cpu_used"] > 0.8 * c["cpu_limit"] for c in w["containers"]),
-            "vpa_supported": vpa_supported(cluster), "vpa": v,
+            "vpa_supported": vpa_supported(cluster), "vpa": v, "hpa": hpa_for(cluster, w["namespace"], w["kind"], w["name"]),
+            "argo_app": w.get("argo_app"),
             "prices": {"cpu_hourly": cost.CPU_HOURLY, "mem_gib_hourly": cost.MEM_HOURLY, "hours": cost.HOURS_PER_MONTH}}
+
+
+# ---------- HorizontalPodAutoscalers (#32) ----------
+HPA_API = "/apis/autoscaling/v2"
+
+
+def parse_hpa(h):
+    spec, st = h.get("spec") or {}, h.get("status") or {}
+    ref = spec.get("scaleTargetRef") or {}
+    current = {(m.get("resource") or {}).get("name"): (m.get("resource") or {}).get("current", {}).get("averageUtilization")
+               for m in st.get("currentMetrics") or [] if m.get("type") == "Resource"}
+    metrics = [{"type": m["type"], "resource": (m.get("resource") or {}).get("name"),
+                "target": ((m.get("resource") or {}).get("target") or {}).get("averageUtilization"),
+                "current": current.get((m.get("resource") or {}).get("name"))} for m in spec.get("metrics") or []]
+    conds = [{"type": c["type"], "status": c["status"], "reason": c.get("reason", ""), "message": c.get("message", "")} for c in st.get("conditions") or []]
+    mx, cur = spec.get("maxReplicas"), st.get("currentReplicas")
+    return {"name": h["metadata"]["name"], "namespace": h["metadata"]["namespace"], "target": (ref.get("kind"), ref.get("name")),
+            "min": spec.get("minReplicas", 1), "max": mx, "current": cur, "desired": st.get("desiredReplicas"), "metrics": metrics,
+            "conditions": conds, "at_max": bool(mx and cur is not None and cur >= mx),
+            "managed": (h["metadata"].get("labels") or {}).get("app.kubernetes.io/managed-by") == "sre-dashboard"}
+
+
+def hpas(cluster):
+    return cached(("hpas", cluster), 60, lambda: {(h["namespace"], *h["target"]): h for h in map(parse_hpa, items(cluster, f"{HPA_API}/horizontalpodautoscalers"))})
+
+
+def hpa_for(cluster, namespace, kind, name):
+    return hpas(cluster).get((namespace, kind, name))
