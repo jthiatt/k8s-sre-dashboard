@@ -96,10 +96,16 @@ def cross_site():
 
 
 def _chat_sse(conv, can_act):
+    """The caller holds conv["busy"]; it's released once, when the stream ends or the response closes (also when the
+    tab went away before the stream started)."""
+    held = [True]
+
+    def release():
+        if held[0]:
+            held[0] = False
+            conv["busy"].release()
+
     def gen():
-        if not conv["busy"].acquire(blocking=False):
-            yield f"event: error\ndata: {json.dumps('Still answering the last message.')}\n\n"
-            return
         try:
             for kind, data in chat.turn(conv, g.identity, can_act):
                 yield f"event: {kind}\ndata: {json.dumps(data, default=str)}\n\n"
@@ -107,8 +113,16 @@ def _chat_sse(conv, can_act):
         except Exception as e:  # limit, rate limit, auth, refusal: show it in the chat
             yield f"event: error\ndata: {json.dumps(f'{type(e).__name__}: {e}'[:400] if not isinstance(e, chat.Limit) else str(e))}\n\n"
         finally:
-            conv["busy"].release()
-    return Response(stream_with_context(gen()), mimetype="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+            release()
+    resp = Response(stream_with_context(gen()), mimetype="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+    resp.call_on_close(release)
+    return resp
+
+
+def _hold(conv):
+    """Take the conversation before changing it: a second tab or a double-click gets 409 instead of a corrupt history."""
+    if not conv["busy"].acquire(blocking=False):
+        abort(Response(json.dumps({"error": "Still answering the last message."}), 409, mimetype="application/json"))
 
 
 def _chat_guard():
@@ -131,6 +145,7 @@ def api_chat():
     if not isinstance(b.get("message"), str) or not b["message"].strip():
         return jsonify({"error": "message is required"}), 400
     conv = chat.conversation(b.get("conversation"), g.identity["user"], create=True)
+    _hold(conv)
     conv["messages"].append({"role": "user", "content": chat.context_note(b.get("context")) + b["message"][:8000]})
     return _chat_sse(conv, actions.ENABLED and auth.can_write(g.identity))
 
@@ -142,10 +157,14 @@ def api_chat_decide(cid, pid):
     conv = chat.conversation(cid, g.identity["user"])
     if not conv or b.get("decision") not in ("approve", "reject"):
         abort(404 if not conv else 400)
+    _hold(conv)
     try:
         p, note = chat.decide(conv, g.identity, pid, b["decision"], b.get("confirm"), b.get("replicas"), b)
-    except chat.Limit as e:
-        return jsonify({"error": str(e)}), 409
+    except BaseException as e:
+        conv["busy"].release()
+        if isinstance(e, chat.Limit):
+            return jsonify({"error": str(e)}), 409
+        raise
     conv["messages"].append({"role": "user", "content": note})
     resp = _chat_sse(conv, actions.ENABLED and auth.can_write(g.identity))
     resp.headers["X-Proposal"] = json.dumps({"status": p["status"], "result": p.get("result")})
