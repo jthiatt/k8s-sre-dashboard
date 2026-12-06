@@ -3,9 +3,9 @@ import json
 import os
 from concurrent.futures import ThreadPoolExecutor
 
-from flask import Flask, Response, abort, g, jsonify, render_template, request
+from flask import stream_with_context, Flask, Response, abort, g, jsonify, render_template, request
 
-from dashboard import actions, auth, explain, history, logs, misconfig, cost, kube, pipelines, runbooks, status, vulns, workloads
+from dashboard import actions, auth, chat, explain, history, logs, misconfig, cost, kube, pipelines, runbooks, status, vulns, workloads
 
 app = Flask(__name__)
 pool = ThreadPoolExecutor(max_workers=16)
@@ -53,7 +53,7 @@ def who():
 @app.get("/api/me")
 def api_me():
     return jsonify({**g.identity, "auth_proxy": auth.AUTH_PROXY, "can_write": auth.can_write(g.identity),
-                    "actions": actions.ENABLED, "prod_pattern": actions.PROD.pattern, "explain": explain.ENABLED})
+                    "actions": actions.ENABLED, "prod_pattern": actions.PROD.pattern, "explain": explain.ENABLED, "chat": explain.ENABLED and g.identity.get("user") is not None})
 
 
 @app.post("/api/explain")
@@ -82,6 +82,74 @@ def api_explain():
     return Response(sse(), mimetype="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
+def _chat_sse(conv, can_act):
+    def gen():
+        if not conv["busy"].acquire(blocking=False):
+            yield f"event: error\ndata: {json.dumps('Still answering the last message.')}\n\n"
+            return
+        try:
+            for kind, data in chat.turn(conv, g.identity, can_act):
+                yield f"event: {kind}\ndata: {json.dumps(data, default=str)}\n\n"
+            yield f"event: end\ndata: {json.dumps({'id': conv['id'], 'tool_calls': conv['tool_calls'], 'tokens': conv['tokens']})}\n\n"
+        except Exception as e:  # limit, rate limit, auth, refusal: show it in the chat
+            yield f"event: error\ndata: {json.dumps(f'{type(e).__name__}: {e}'[:400] if not isinstance(e, chat.Limit) else str(e))}\n\n"
+        finally:
+            conv["busy"].release()
+    return Response(stream_with_context(gen()), mimetype="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+def _chat_guard():
+    if not explain.ENABLED:
+        abort(404)
+    if request.headers.get("Origin") not in (None, request.host_url.rstrip("/")):
+        abort(403)
+    if g.identity.get("user") is None:
+        abort(401)
+    b = request.get_json(silent=True)
+    if not isinstance(b, dict):
+        abort(400)
+    return b
+
+
+@app.post("/api/chat")
+def api_chat():
+    """JSON {conversation?, message, context?} -> SSE: thinking, text, tool, proposal, answer, end | error."""
+    b = _chat_guard()
+    if not isinstance(b.get("message"), str) or not b["message"].strip():
+        return jsonify({"error": "message is required"}), 400
+    conv = chat.conversation(b.get("conversation"), g.identity["user"], create=True)
+    conv["messages"].append({"role": "user", "content": chat.context_note(b.get("context")) + b["message"][:8000]})
+    return _chat_sse(conv, actions.ENABLED and auth.can_write(g.identity))
+
+
+@app.post("/api/chat/<cid>/proposals/<pid>")
+def api_chat_decide(cid, pid):
+    """JSON {decision: approve|reject, confirm?} -> runs or rejects the proposal, then Claude follows up (SSE)."""
+    b = _chat_guard()
+    conv = chat.conversation(cid, g.identity["user"])
+    if not conv or b.get("decision") not in ("approve", "reject"):
+        abort(404 if not conv else 400)
+    try:
+        p, note = chat.decide(conv, g.identity, pid, b["decision"], b.get("confirm"), b.get("replicas"))
+    except chat.Limit as e:
+        return jsonify({"error": str(e)}), 409
+    conv["messages"].append({"role": "user", "content": note})
+    resp = _chat_sse(conv, actions.ENABLED and auth.can_write(g.identity))
+    resp.headers["X-Proposal"] = json.dumps({"status": p["status"], "result": p.get("result")})
+    return resp
+
+
+@app.delete("/api/chat/<cid>")
+def api_chat_clear(cid):
+    if request.headers.get("Origin") not in (None, request.host_url.rstrip("/")):
+        abort(403)
+    with chat._lock:
+        c = chat._convs.get(cid)
+        if c and c["user"] == g.identity.get("user"):
+            del chat._convs[cid]
+    return "", 204
+
+
 @app.post("/api/actions/<action>")
 def api_action(action):
     """JSON body: cluster, namespace, kind, name, plus replicas / history_id, and confirm (the name) on prod clusters.
@@ -93,29 +161,8 @@ def api_action(action):
     b = request.get_json(force=False, silent=True)
     if not isinstance(b, dict):
         return jsonify({"error": "send a JSON object with Content-Type: application/json"}), 415
-    kind = actions.ACTIONS[action][0] or b.get("kind")
-    cluster, namespace, name = b.get("cluster"), b.get("namespace"), b.get("name")
-    extra = {k: b[k] for k in ("replicas", "history_id") if k in b}
-
-    def done(result, status, message):
-        auth.audit(g.identity, action, cluster, namespace, kind, name, result=result, message=message, **extra)
-        return jsonify({"ok": result == "ok", "message": message}), status
-
-    if not actions.ENABLED:
-        return done("denied", 403, "Actions are turned off (ACTIONS_ENABLED).")
-    if not auth.can_write(g.identity):
-        return done("denied", 403, "You don't have permission to make changes.")
-    if not all(isinstance(v, str) and v for v in (cluster, namespace, name)) or cluster not in kube.clusters():
-        return done("refused", 400, "cluster, namespace and name are required")
-    if actions.needs_typed_name(cluster) and b.get("confirm") != name:
-        return done("refused", 400, f"{cluster} looks like production: type the name ({name}) to confirm.")
-    try:
-        message = actions.ACTIONS[action][1](cluster, namespace, name, g.identity["user"], kind=kind, **extra)
-    except actions.Refused as e:
-        return done("refused", 409, str(e))
-    except kube.ApiError as e:  # e.g. 403 from RBAC without deploy/rbac-actions.yaml
-        return done("error", e.status if 400 <= e.status < 500 else 502, str(e))
-    return done("ok", 200, message + (" (demo data: nothing was changed)" if kube.DEMO else ""))
+    payload, status_code = actions.perform(g.identity, action, b)
+    return jsonify(payload), status_code
 
 
 @app.get("/healthz")

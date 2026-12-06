@@ -67,7 +67,7 @@ def target_pod(w, pod_name=None):
     return next((p for p in pods if p["status"] not in ("Running", "Completed") or p["restarts"]), pods[0] if pods else None)
 
 
-def snapshot(cluster, namespace, kind, name, pod_name=None):
+def snapshot(cluster, namespace, kind, name, pod_name=None, logs=True):
     """The bounded context sent to Claude, or None when there's no such workload."""
     w = workloads.find(cluster, namespace, kind, name)
     if not w:
@@ -86,7 +86,7 @@ def snapshot(cluster, namespace, kind, name, pod_name=None):
         "events": workloads.events(cluster, namespace, name)[:25],
         "runbooks": runbooks.related([name], states),
     }
-    if pod:
+    if pod and logs:
         container = (pod.get("containers") or [None])[0]
         snap["failing_pod"] = {"name": pod["name"], "container": container,
                                "logs": _logs(cluster, namespace, pod["name"], container, False)}
