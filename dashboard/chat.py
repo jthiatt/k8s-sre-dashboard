@@ -50,7 +50,10 @@ policy. Rising 5xx or p95 on one edge points at the destination: describe it nex
 set-resources from observed usage plus headroom; never below peak usage. For an OOMKilled container, raise the memory \
 limit above the limit it died at (usage stops there, so the real peak is higher) and set the memory request to match. \
 Prefer no CPU limit (it throttles). With little usage data and VPA installed, propose a vpa in Off mode to gather \
-recommendations first. Never a VPA in Auto/Recreate mode alongside an HPA on CPU or memory. \
+recommendations first. Never a VPA in Auto/Recreate mode alongside an HPA on CPU or memory.
+- CPU throttling (resources.containers[].throttle, share of CFS periods throttled): latency, timeouts or slow health \
+checks with throttle peak ≥ 5% (serious at 25%) mean the CPU limit is the bottleneck even when average CPU looks low. \
+Propose set-resources that removes the CPU limit (cpu_limit "") or raises it above peak usage, keeping the request.
 - Autoscaling (describe_workload resources.hpa): an HPA pinned at its maximum (at_max, ScalingLimited) under load \
 means it needs a higher max_replicas, or the pods are undersized: propose autoscale with a higher max, not scale (the \
 HPA would undo a manual scale). For a workload with steady load swings and no HPA, propose autoscale (min ≥ 2 for \
@@ -112,8 +115,11 @@ def describe_workload(cluster, namespace, kind, name):
     from dashboard import cost
     snap["cost"] = {k: v for k, v in cost.workload_cost(w).items() if k in ("monthly", "cpu_efficiency", "mem_efficiency", "idle_monthly")}
     if kind in actions.PLURAL:  # per container: set (raw), effective numbers, peak usage, both recommendations
-        r = resources.panel(cluster, w)
-        snap["resources"] = {"containers": [{k: c[k] for k in ("name", "set", "cpu_used", "mem_used", "recommendation", "vpa")} for c in r["containers"]],
+        from dashboard import throttling
+        r = resources.panel(cluster, w, thr=throttling.for_cluster(cluster, workloads.workloads(cluster)))
+        snap["resources"] = {"containers": [{k: c[k] for k in ("name", "set", "cpu_used", "mem_used", "recommendation", "vpa", "throttle")} for c in r["containers"]],
+                             "cpu_throttling": "measured: share of CFS periods throttled (now = last 5 min, peak = p95 over 1 h)" if r["throttle_measured"]
+                             else "not measured (no Prometheus)",
                              "oom_killed_recently": r["oom"], "vpa_installed": r["vpa_supported"],
                              "vpa": {k: r["vpa"][k] for k in ("name", "mode")} if r["vpa"] else None,
                              "hpa": {k: r["hpa"][k] for k in ("name", "min", "max", "current", "metrics", "at_max", "conditions")} if r["hpa"] else None}
