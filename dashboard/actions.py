@@ -5,7 +5,7 @@ import os
 import re
 from datetime import datetime, timezone
 
-from dashboard import auth, kube, pipelines, workloads
+from dashboard import auth, gitops, kube, pipelines, vulns, workloads
 
 ENABLED = os.environ.get("ACTIONS_ENABLED", "").lower() in ("1", "true", "yes")
 # Clusters whose actions need the object's name typed to confirm, not just a click
@@ -90,18 +90,54 @@ def argo_rollback(cluster, namespace, name, user, history_id=None, **_):
 IMAGE = re.compile(r"^[a-z0-9]([a-z0-9._/:-]*[a-z0-9])?(:[\w][\w.-]{0,127})?(@sha256:[a-f0-9]{64})?$", re.I)
 
 
-def set_image(cluster, namespace, name, user, kind=None, image=None, container=None, run_as_non_root=False, run_as_user=None, **_):
-    """kubectl set image (one container), optionally requiring non-root. Refused where Argo CD would revert it."""
-    plural = _workload(kind, ("Deployment", "StatefulSet", "DaemonSet"))
+def _image(image):
     if not isinstance(image, str) or not IMAGE.match(image) or len(image) > 255:
         raise Refused("Give an image like nginx:1.27-alpine or ghcr.io/acme/app:1.4.2")
+
+
+def _container(w, name):
+    cs = w["containers"]
+    c = next((c for c in cs if c["name"] == name), None) if name else (cs[0] if len(cs) == 1 else None)
+    if not c:
+        raise Refused(f"Say which container: {', '.join(x['name'] for x in cs)}")
+    return c
+
+
+def cve_summary(cluster, namespace, kind, name):
+    """Critical/high counts and IDs Trivy reports for a workload's current images."""
+    reports = vulns.reports(cluster).get((namespace, kind, name), [])
+    ids = sorted({v["vulnerabilityID"] for r in reports for v in r.get("vulnerabilities", []) if v.get("severity") in ("CRITICAL", "HIGH")})
+    return {**vulns.summary(reports)["counts"], "ids": ids} if reports else None
+
+
+def gitops_pr(cluster, namespace, name, user, kind=None, image=None, container=None, **_):
+    """Open a pull request in the Argo CD app's Git repo that changes this workload's image (gitops.py)."""
+    _workload(kind, ("Deployment", "StatefulSet", "DaemonSet"))
+    _image(image)
     w = workloads.find(cluster, namespace, kind, name)
     if not w:
         raise Refused(f"No {kind} {namespace}/{name}")
-    cs = w["containers"]
-    c = next((c for c in cs if c["name"] == container), None) if container else (cs[0] if len(cs) == 1 else None)
-    if not c:
-        raise Refused(f"Say which container: {', '.join(x['name'] for x in cs)}")
+    c = _container(w, container)
+    app = next((a for a in pipelines.apps(cluster) if a["name"] == w["argo_app"]), None) if w["argo_app"] else None
+    if not app:
+        raise Refused(f"No Argo CD app manages {name}, so there's no Git repo to change: use Update image instead")
+    if c["image"] == image:
+        raise Refused(f"{c['name']} already runs {image}")
+    try:
+        pr = gitops.open_pr(app, {**w, "cluster": cluster}, c["name"], c["image"], image, user, cve_summary(cluster, namespace, kind, name))
+    except gitops.Problem as e:
+        raise Refused(str(e))
+    return f"Opened {pr['url']} ({pr['repo']}, {pr['file']}): {c['image']} → {image}. Argo CD deploys it once it's merged"
+
+
+def set_image(cluster, namespace, name, user, kind=None, image=None, container=None, run_as_non_root=False, run_as_user=None, **_):
+    """kubectl set image (one container), optionally requiring non-root. Refused where Argo CD would revert it."""
+    plural = _workload(kind, ("Deployment", "StatefulSet", "DaemonSet"))
+    _image(image)
+    w = workloads.find(cluster, namespace, kind, name)
+    if not w:
+        raise Refused(f"No {kind} {namespace}/{name}")
+    c = _container(w, container)
     app = next((a for a in pipelines.apps(cluster) if a["name"] == w["argo_app"]), None) if w["argo_app"] else None
     if app and app["auto_sync"]:
         raise Refused(f"Argo CD app {app['name']} has auto-sync on and would put {c['image']} straight back. "
@@ -121,7 +157,7 @@ def set_image(cluster, namespace, name, user, kind=None, image=None, container=N
 # action -> (kind of object it acts on, function)
 ACTIONS = {"restart": (None, restart), "scale": (None, scale), "delete-pod": ("Pod", delete_pod),
            "argo-sync": ("Application", argo_sync), "argo-rollback": ("Application", argo_rollback),
-           "set-image": (None, set_image)}
+           "set-image": (None, set_image), "gitops-pr": (None, gitops_pr)}
 PARAMS = ("replicas", "history_id", "image", "container", "run_as_non_root", "run_as_user")
 
 

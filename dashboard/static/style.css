@@ -408,3 +408,7 @@ dialog button:disabled { opacity: .45; cursor: not-allowed; }
 .check { display: flex; gap: .5rem; align-items: center; margin: .5rem 0; }
 .warn-text { color: var(--warn); }
 .banner.rollout { display: flex; gap: .75rem; align-items: center; flex-wrap: wrap; }
+.preview { margin: .5rem 0; }
+.diff { font-family: var(--mono); font-size: .8rem; background: var(--ink); border: 1px solid var(--rule); border-radius: 6px; padding: .5rem; overflow-x: auto; white-space: pre; }
+.diff .del { color: var(--down); } .diff .add { color: var(--up); }
+ul.plain { list-style: none; padding: 0; margin: 0; display: grid; gap: .35rem; }

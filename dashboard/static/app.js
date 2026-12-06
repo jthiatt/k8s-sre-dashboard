@@ -242,7 +242,8 @@ views.workload = async ([cluster, ns, kind, name], q) => {
         ${w.pods.length > 1 ? html`<a class="btn" href="${wlLogHref({ cluster, namespace: ns, kind, name })}">All pods' logs</a>` : ""}
         ${canAct() && RESTARTABLE.includes(kind) ? actBtn("restart", { cluster, namespace: ns, kind, name }, "Restart", "r") : ""}
         ${canAct() && SCALABLE.includes(kind) ? actBtn("scale", { cluster, namespace: ns, kind, name, replicas: w.desired }, "Scale", "s") : ""}
-        ${canAct() && RESTARTABLE.includes(kind) ? actBtn("set-image", { cluster, namespace: ns, kind, name, containers: w.containers, cves: vs.scanned ? vs.counts : null }, "Update image…") : ""}
+        ${canAct() && RESTARTABLE.includes(kind) && w.argo_app ? actBtn("gitops-pr", { cluster, namespace: ns, kind, name, containers: w.containers }, "Open fix PR…") : ""}
+        ${canAct() && RESTARTABLE.includes(kind) && !w.pipeline?.auto_sync ? actBtn("set-image", { cluster, namespace: ns, kind, name, containers: w.containers, cves: vs.scanned ? vs.counts : null }, "Update image…") : ""}
       ${me?.explain && ["degraded", "down"].includes(w.health) ? explainBtn({ cluster, namespace: ns, kind, name }) : ""}
       ${w.runbooks.slice(0, 2).map((r) => html`<a class="btn" href="#/runbooks/${r.slug}">Runbook: ${r.title}</a>`)}</div></div>
     <dl class="figures">
@@ -366,6 +367,9 @@ function pipelinePanel(p) {
       ${p.operation ? html`<dt>Last sync</dt><dd>${st(p.operation.phase === "Succeeded" ? "success" : p.operation.phase === "Running" ? "in_progress" : "failure", p.operation.phase)} <span class="muted">${since(p.operation.finished)} ago · ${p.operation.message}</span></dd>` : ""}
       <dt>Images</dt><dd>${p.images.map((i) => html`<div class="mono">${i}</div>`)}</dd></dl>
       ${canAct() ? html`<div class="filters" style="margin-top:1rem">${actBtn("argo-sync", { cluster: p.cluster, namespace: p.namespace, name: p.name }, `Sync to ${p.target_revision}`)}</div>` : ""}
+      ${p.fix_prs?.length ? html`<h3 style="margin:1.25rem 0 .5rem">Fix pull requests</h3><ul class="plain">${p.fix_prs.map((x) => html`<li>
+        <a href="${x.url}" target="_blank" rel="noopener">#${x.number}</a> ${x.title}
+        <span class="sub">· ${x.deployed ? html`<strong style="color:var(--up)">deployed</strong>` : x.state === "merged" ? "merged, waiting for Argo CD to sync" : x.state} · ${since(x.created)} ago</span></li>`)}</ul>` : ""}
       <h3 style="margin:1.25rem 0 .5rem">Deploy history</h3>
       ${canAct() && p.auto_sync && p.history.length > 1 ? html`<p class="sub">Rollback is off while auto-sync is on: Argo CD would sync straight back to ${p.target_revision}. Revert in Git, or turn off auto-sync.</p>` : ""}
       <ol class="timeline">${p.history.map((h) => html`<li><span class="muted">${since(h.deployed)} ago</span><span class="mono">${short(h.revision)}${h.revision === p.revision ? html` <span class="muted">(current)</span>` : ""}</span>
@@ -457,7 +461,8 @@ views.security = async () => {
     { id: "risk", label: "Findings", sort: (r) => r.risk, cell: (r) => sev(r.counts) },
     { id: "fixable", label: "Fixable", cls: "num", sort: (r) => r.fixable, cell: (r) => r.fixable },
     { id: "fix", label: "Biggest fix", cls: "wrap", cell: (r) => html`${r.top_fix ? r.top_fix.title : html`<span class="muted">–</span>`}
-      ${canAct() && RESTARTABLE.includes(r.kind) ? html`<div>${actBtn("set-image", { cluster: r.cluster, namespace: r.namespace, kind: r.kind, name: r.name, images: r.images, cves: r.counts }, "Update image…")}</div>` : ""}` },
+      ${canAct() && RESTARTABLE.includes(r.kind) ? html`<div>${r.argo_app ? actBtn("gitops-pr", { cluster: r.cluster, namespace: r.namespace, kind: r.kind, name: r.name, images: r.images }, "Open fix PR…") : ""}
+        ${r.auto_sync ? "" : actBtn("set-image", { cluster: r.cluster, namespace: r.namespace, kind: r.kind, name: r.name, images: r.images, cves: r.counts }, "Update image…")}</div>` : ""}` },
   ], { filterKey: "sec", match: (r) => `${r.name} ${r.namespace} ${r.cluster} ${r.images.join(" ")}`, initialSort: { id: "risk", dir: "desc" } });
   const tc = makeTable($("#sec-c"), [
     { id: "id", label: "CVE", sort: (v) => v.vulnerabilityID, cell: (v) => html`<a class="mono" href="${v.primaryLink}" target="_blank" rel="noopener">${v.vulnerabilityID}</a>` },
@@ -902,17 +907,22 @@ function toast(text, kind = "ok") {
 // Ask before acting, naming the cluster, namespace and object; prod-looking clusters need the name typed.
 function confirmAction(action, t) {
   const [verb, noun] = { restart: ["Restart", t.kind], scale: ["Scale", t.kind], "delete-pod": ["Delete", "pod"],
-    "argo-sync": ["Sync", "Argo CD app"], "argo-rollback": ["Roll back", "Argo CD app"], "set-image": ["Update image", `of ${t.kind}`] }[action];
+    "argo-sync": ["Sync", "Argo CD app"], "argo-rollback": ["Roll back", "Argo CD app"], "set-image": ["Update image", `of ${t.kind}`], "gitops-pr": ["Open pull request", `for ${t.kind}`] }[action];
   const cs = t.containers || [], oldImage = (cs.find((c) => c.name === t.container) || cs[0])?.image || t.old_image || t.images?.[0];
   const typed = new RegExp(me.prod_pattern, "i").test(t.cluster);
   const d = document.createElement("dialog");
   d.className = "confirm";
   draw(d, html`<form method="dialog">
     <h2>${verb} ${noun} ${t.name}?</h2>
-    <dl><dt>Cluster</dt><dd class="mono">${t.cluster}</dd><dt>Namespace</dt><dd class="mono">${t.namespace}</dd><dt>${noun.replace(/^of /, "")}</dt><dd class="mono">${t.name}</dd>
+    <dl><dt>Cluster</dt><dd class="mono">${t.cluster}</dd><dt>Namespace</dt><dd class="mono">${t.namespace}</dd><dt>${noun.replace(/^(of|for) /, "")}</dt><dd class="mono">${t.name}</dd>
       ${action === "argo-rollback" ? html`<dt>To revision</dt><dd class="mono">${short(t.revision)}</dd>` : ""}</dl>
     <p class="sub">${{ restart: "Every pod is replaced, a few at a time, as in a rollout.", "delete-pod": "Its controller creates a replacement.",
       "argo-sync": "Argo CD applies what's in Git now.", "argo-rollback": "Argo CD deploys this earlier revision until the next sync.", scale: "" }[action]}</p>
+    ${action === "gitops-pr" ? html`
+      ${cs.length > 1 ? html`<label class="field">Container <select id="cf-container">${cs.map((c) => html`<option value="${c.name}">${c.name} (${c.image})</option>`)}</select></label>` : ""}
+      <label class="field">New image <input id="cf-image" required autocomplete="off" spellcheck="false" value="${t.image || ""}" placeholder="ghcr.io/acme/app:1.4.2"></label>
+      <div id="cf-preview" class="preview sub">Type the new image to see the change.</div>
+      <p class="sub">Opens a pull request in the Argo CD app's Git repo. Nothing changes in the cluster until it's merged and synced.</p>` : ""}
     ${action === "set-image" ? html`
       ${cs.length > 1 ? html`<label class="field">Container <select id="cf-container">${cs.map((c) => html`<option value="${c.name}" ${c.name === t.container ? raw("selected") : ""}>${c.name} (${c.image})</option>`)}</select></label>` : ""}
       <p class="sub">Now: <code id="cf-old">${oldImage || "unknown"}</code>${t.cves ? html` · ${sev(t.cves)}` : ""}</p>
@@ -926,18 +936,38 @@ function confirmAction(action, t) {
   </form>`);
   document.body.appendChild(d);
   const nameEl = $("#cf-name", d), okBtn = $("#cf-ok", d), imgEl = $("#cf-image", d);
-  if (imgEl) {
+  if (imgEl && action === "gitops-pr") {  // ask the server what the change would be; confirm only a change it can make
+    okBtn.disabled = true;
+    let tmr, seq = 0;
+    const box = $("#cf-preview", d), check = async () => {
+      const n = ++seq, q = new URLSearchParams({ cluster: t.cluster, namespace: t.namespace, kind: t.kind, name: t.name, image: imgEl.value.trim(), container: $("#cf-container", d)?.value || "" });
+      okBtn.disabled = true;
+      if (!imgEl.value.trim()) { box.textContent = "Type the new image to see the change."; return; }
+      box.textContent = "Finding where the image is set…";
+      const r = await fetch(`/api/gitops/preview?${q}`), p = await r.json().catch(() => ({ error: `${r.status} ${r.statusText}` }));
+      if (n !== seq) return;
+      if (!r.ok || p.error) { draw(box, html`<div class="banner err">${p.error}</div>`); return; }
+      draw(box, html`<dl class="kv"><dt>Repo</dt><dd class="mono">${p.repo} @ ${p.base}</dd><dt>File</dt><dd class="mono">${p.file} <span class="muted">(${p.kind})</span></dd>
+        <dt>Now</dt><dd class="mono">${p.old_image}</dd>${p.cves ? html`<dt>Fixes</dt><dd>${sev(p.cves)} <span class="muted">in the current image</span></dd>` : ""}</dl>
+        <pre class="diff">${p.diff.map((x) => html`<span class="del">- ${x.line}: ${x.before.trim()}</span>\n<span class="add">+ ${x.line}: ${x.after.trim()}</span>\n`)}</pre>`);
+      okBtn.disabled = !!nameEl && nameEl.value !== t.name;
+      okBtn.dataset.previewed = "1";
+    };
+    imgEl.addEventListener("input", () => { delete okBtn.dataset.previewed; clearTimeout(tmr); tmr = setTimeout(check, 400); });
+    $("#cf-container", d)?.addEventListener("change", check);
+    if (imgEl.value) check();
+  } else if (imgEl) {
     const warn = () => { const tag = imgEl.value.split("@")[0].split("/").pop().split(":")[1]; $("#cf-tagwarn", d).hidden = !imgEl.value || (tag && tag !== "latest") || imgEl.value.includes("@sha256:"); };
     imgEl.addEventListener("input", warn); warn();
     $("#cf-container", d)?.addEventListener("change", (e) => { $("#cf-old", d).textContent = cs.find((c) => c.name === e.target.value).image; });
   }
-  if (nameEl) { okBtn.disabled = true; nameEl.addEventListener("input", () => { okBtn.disabled = nameEl.value !== t.name; }); }
+  if (nameEl) { okBtn.disabled = true; nameEl.addEventListener("input", () => { okBtn.disabled = nameEl.value !== t.name || (action === "gitops-pr" && !okBtn.dataset.previewed); }); }
   d.showModal();
   ($("#cf-replicas", d) || imgEl || nameEl || okBtn).focus();
   return new Promise((resolve) => d.addEventListener("close", () => {
     const ok = d.returnValue === "ok";
     resolve(ok ? { confirm: nameEl?.value, replicas: $("#cf-replicas", d) ? Number($("#cf-replicas", d).value) : undefined,
-      ...(imgEl ? { image: imgEl.value.trim(), container: $("#cf-container", d)?.value || cs[0]?.name, run_as_non_root: $("#cf-nonroot", d).checked, old_image: $("#cf-old", d).textContent } : {}) } : null);
+      ...(imgEl ? { image: imgEl.value.trim(), container: $("#cf-container", d)?.value || cs[0]?.name, run_as_non_root: $("#cf-nonroot", d)?.checked, old_image: $("#cf-old", d)?.textContent } : {}) } : null);
     d.remove();
   }));
 }
@@ -1064,10 +1094,10 @@ function proposalCard(p) {
   const el = document.createElement("div");
   el.className = "msg proposal";
   el.dataset.pid = p.id;
-  const verb = { restart: "Restart", scale: `Scale to ${p.replicas}`, "delete-pod": "Delete pod", "argo-sync": "Sync", "argo-rollback": `Roll back to history ${p.history_id}`, "set-image": "Update image of" }[p.action] || p.action;
+  const verb = { restart: "Restart", scale: `Scale to ${p.replicas}`, "delete-pod": "Delete pod", "argo-sync": "Sync", "argo-rollback": `Roll back to history ${p.history_id}`, "set-image": "Update image of", "gitops-pr": "Open a fix PR for" }[p.action] || p.action;
   draw(el, html`<h3>Proposed: ${verb} <span class="mono">${p.name}</span></h3>
     <p class="sub mono">${p.cluster} / ${p.namespace}</p>
-    ${p.action === "set-image" ? html`<p class="mono">${p.old_image || "?"} → ${p.image}${p.run_as_non_root ? " (non-root)" : ""}</p>${p.cves ? html`<p class="sub">Now: ${sev(p.cves)}</p>` : ""}` : ""}
+    ${["set-image", "gitops-pr"].includes(p.action) ? html`<p class="mono">${p.old_image || "?"} → ${p.image}${p.run_as_non_root ? " (non-root)" : ""}</p>${p.cves ? html`<p class="sub">Now: ${sev(p.cves)}</p>` : ""}` : ""}
     <dl><dt>Root cause</dt><dd>${p.root_cause}</dd><dt>Evidence</dt><dd>${p.evidence}</dd>
       ${p.runbook ? html`<dt>Runbook</dt><dd>${p.runbook}</dd>` : ""}<dt>Expected</dt><dd>${p.expected_effect}</dd><dt>Risk</dt><dd>${p.risk}</dd></dl>
     <div class="actions">${canAct() && p.status === "pending" ? html`<button class="btn primary" data-decide="approve">Approve…</button><button class="btn ghost" data-decide="reject">Reject</button>`

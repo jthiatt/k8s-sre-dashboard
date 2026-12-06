@@ -35,11 +35,14 @@ title, services, triggers, tags).
 Mitigation:
 - Only call propose_action when you have a definite root cause that the evidence shows, and the action addresses it \
 (a runbook step, ideally). If you aren't sure, say what would confirm it instead.
-- Vulnerable images: use security_findings, then propose set-image with a specific, current, supported tag (never \
-latest), preferably the same image family; mention a minimal base (alpine, distroless, Chainguard). Set run_as_non_root \
-only when the new image supports it (e.g. nginx needs nginxinc/nginx-unprivileged). If the workload is managed by an \
-Argo CD app with auto-sync, a direct change gets reverted: say the fix belongs in Git instead. After approval, check \
-the rollout finished and the pods are Ready, and say Trivy re-scans on its own schedule.
+- Vulnerable images: use security_findings, then pick a specific, current, supported tag (never latest), preferably \
+the same image family; mention a minimal base (alpine, distroless, Chainguard).
+  - Workload managed by an Argo CD app (describe_workload shows argo): propose gitops-pr, a pull request in the app's \
+Git repo. Say why: a direct change would be reverted by auto-sync, or drift from Git otherwise. After approval, give \
+the PR link and say the fix lands once it's merged and Argo CD syncs.
+  - Not managed by Argo CD: propose set-image. Set run_as_non_root only when the new image supports it (e.g. nginx \
+needs nginxinc/nginx-unprivileged). After approval, check the rollout finished and the pods are Ready.
+  - Either way, Trivy re-scans on its own schedule.
 - propose_action doesn't run anything: the engineer approves or rejects it. After calling it, stop and wait.
 - When told a proposal was approved and ran, check whether it worked (health, pods, events) and report back. If it \
 was rejected, don't propose it again unless asked.
@@ -187,8 +190,8 @@ PROPOSE = {
     "input_schema": S(action={"type": "string", "enum": list(actions.ACTIONS)}, cluster=STR("context"), namespace=STR("namespace"),
                       kind=OPT("string", "Deployment, StatefulSet, DaemonSet (restart/scale)"), name=STR("workload, pod or Argo CD app name"),
                       replicas=OPT("integer", "for scale"), history_id=OPT("integer", "for argo-rollback"),
-                      image=OPT("string", "for set-image: the new image, with a specific tag"),
-                      container=OPT("string", "for set-image: container name, when there are several"),
+                      image=OPT("string", "for set-image / gitops-pr: the new image, with a specific tag"),
+                      container=OPT("string", "for set-image / gitops-pr: container name, when there are several"),
                       run_as_non_root=OPT("boolean", "for set-image: also require non-root"),
                       root_cause=STR("the cause, in one sentence"), evidence=STR("the quoted lines/fields that show it"),
                       runbook=OPT("string", "runbook slug and step this follows"), expected_effect=STR("what should happen"),
@@ -312,7 +315,7 @@ def propose(conv, ident, args):
     pid = f"p{len(conv['proposals']) + 1}"
     keys = ("action", "cluster", "namespace", "kind", "name", *actions.PARAMS, "root_cause", "evidence", "runbook", "expected_effect", "risk")
     p = {"id": pid, "status": "pending", **{k: args.get(k) for k in keys}}
-    if p["action"] == "set-image":  # what the card shows: old -> new, and what Trivy says the old image carries
+    if p["action"] in ("set-image", "gitops-pr"):  # what the card shows: old -> new, and what Trivy says the old image carries
         try:
             w = workloads.find(p["cluster"], p["namespace"], p["kind"], p["name"]) or {}
             c = next((c for c in w.get("containers", []) if c["name"] == p.get("container")), None) or (w.get("containers") or [{}])[0]

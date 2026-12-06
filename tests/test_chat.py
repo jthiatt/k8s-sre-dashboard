@@ -271,3 +271,20 @@ def test_chat_image_change_refused_under_argo_auto_sync(model):
     res = json.loads(r.headers["X-Proposal"])
     assert res["status"] == "failed" and "auto-sync" in res["result"] and demo.WRITES == []
     assert "auto-sync" in model.requests[-1]["messages"][-1]["content"]
+
+
+def test_chat_proposes_a_fix_pr_for_argo_managed_workloads(model):
+    demo.GITOPS.update(branches={}, prs=[])
+    model.script += [([text("Argo CD manages notifications, so the fix belongs in Git."),
+                       use("propose_action", {"action": "gitops-pr", "cluster": "prod-eu-west-1", "namespace": NS, "kind": "Deployment",
+                                              "name": "notifications", "image": "ghcr.io/acme/notifications:1.0.0", "root_cause": "old base image",
+                                              "evidence": "Trivy", "expected_effect": "CVEs fixed after merge + sync", "risk": "app changes"}, 1)], "tool_use")]
+    ev = events(ask("fix notifications in prod-eu"))
+    (p,) = [d for k, d in ev if k == "proposal"]
+    assert p["action"] == "gitops-pr" and p["old_image"] == "ghcr.io/acme/notifications:63a9961" and p["cves"]
+    assert "gitops-pr" in model.requests[0]["tools"][-1]["input_schema"]["properties"]["action"]["enum"] and demo.GITOPS["prs"] == []
+    model.script.append(([text("Opened the PR.")], "end_turn"))
+    r = app.test_client().post(f"/api/chat/{ev[-1][1]['id']}/proposals/p1", json={"decision": "approve", "confirm": "notifications"})
+    events(r)
+    assert json.loads(r.headers["X-Proposal"])["status"] == "done" and len(demo.GITOPS["prs"]) == 1 and demo.WRITES == []
+    assert "github.com/acme/gitops/pull/" in model.requests[-1]["messages"][-1]["content"]
