@@ -97,6 +97,7 @@ def api_cost():
 def api_vulns():
     def rows(cluster):
         return [{"cluster": cluster, "namespace": ns, "kind": kind, "name": name, **vulns.summary(rs),
+                 "linked": kind in workloads.KINDS,  # Jobs, static Pods etc. have no workload page (yet)
                  "images": [r["image"] for r in rs], "top_fix": next((r["remediation"][0] for r in rs if r["remediation"]), None)}
                 for (ns, kind, name), rs in vulns.reports(cluster).items()]
     out, errors = per_cluster(rows, request.args.get("cluster"))
@@ -164,4 +165,5 @@ def api_logs(cluster, namespace, pod):
 
 
 if __name__ == "__main__":  # pragma: no cover  (local dev; the container runs gunicorn)
-    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "8080")), threaded=True)
+    # localhost by default: there's no login, and this can read every pod's logs
+    app.run(host=os.environ.get("HOST", "127.0.0.1"), port=int(os.environ.get("PORT", "8080")), threaded=True)

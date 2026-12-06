@@ -1,6 +1,7 @@
 """Image vulnerabilities from Trivy Operator's VulnerabilityReports (aquasecurity.github.io/v1alpha1), one report
 per workload container, plus remediation steps ranked by how many findings each one clears."""
 import os
+import re
 
 from dashboard.kube import cached, items
 
@@ -18,6 +19,31 @@ def workload_of(labels):
     if kind == "ReplicaSet":
         kind, name = "Deployment", name.rsplit("-", 1)[0]
     return labels.get("trivy-operator.resource.namespace"), kind, name
+
+
+OS_PURLS = ("pkg:deb/", "pkg:apk/", "pkg:rpm/", "pkg:alpm/")
+PURL_KIND = {"golang": "Go modules", "pypi": "Python packages", "npm": "npm packages", "maven": "Java packages",
+             "gem": "Ruby gems", "cargo": "Rust crates", "nuget": ".NET packages", "composer": "PHP packages"}
+
+
+def is_os_pkg(v):
+    """Older Trivy Operator reports set `class`; newer ones only carry the package URL."""
+    if v.get("class"):
+        return v["class"] == "os-pkgs"
+    return (v.get("packagePURL") or "").startswith(OS_PURLS)
+
+
+def pkg_where(v):
+    if v.get("target") or v.get("pkgPath"):
+        return v.get("target") or v.get("pkgPath")
+    purl = v.get("packagePURL") or ""
+    return PURL_KIND.get(purl[4:].split("/", 1)[0], "") if purl.startswith("pkg:") else ""
+
+
+def fix_for(installed, fixed):
+    """Trivy lists one fix per release branch ("2.2.10, 2.3.7, 2.4.2"): take the smallest one above what's installed."""
+    cands = sorted({f.strip() for f in fixed.split(",") if f.strip()}, key=_version_key)
+    return next((c for c in cands if _version_key(c) > _version_key(installed)), cands[-1])
 
 
 def counts(vs):
@@ -38,7 +64,7 @@ def remediation(report, vs):
                       "detail": "No more security fixes will ship for this base. Pick a supported release, or a "
                                 "minimal base (distroless, Chainguard/Wolfi) to shrink the attack surface.",
                       "fixes": counts(vs), "priority": 0})
-    os_fixable = [v for v in vs if v.get("class") == "os-pkgs" and v.get("fixedVersion")]
+    os_fixable = [v for v in vs if is_os_pkg(v) and v.get("fixedVersion")]
     if os_fixable:
         steps.append({"title": f"Rebuild {image} on a patched {family or 'base'} image",
                       "detail": f"{len(os_fixable)} findings in OS packages already have fixes. Bump the base image tag, "
@@ -46,10 +72,10 @@ def remediation(report, vs):
                       "command": UPGRADE_CMD.get(family), "fixes": counts(os_fixable), "priority": 1})
     by_pkg = {}
     for v in vs:
-        if v.get("class") != "os-pkgs" and v.get("fixedVersion"):
-            by_pkg.setdefault((v.get("resource"), v.get("target") or v.get("pkgPath") or ""), []).append(v)
+        if not is_os_pkg(v) and v.get("fixedVersion"):
+            by_pkg.setdefault((v.get("resource"), pkg_where(v)), []).append(v)
     for (pkg, target), pvs in by_pkg.items():
-        fixed = max((v["fixedVersion"].split(",")[0].strip() for v in pvs), key=_version_key)
+        fixed = max((fix_for(v.get("installedVersion", ""), v["fixedVersion"]) for v in pvs), key=_version_key)
         where = f" in {target}" if target else ""
         steps.append({"title": f"Upgrade {pkg} {pvs[0].get('installedVersion', '')} to {fixed}{where}",
                       "detail": "Fixes " + ", ".join(sorted({v['vulnerabilityID'] for v in pvs})[:4])
@@ -67,7 +93,7 @@ def remediation(report, vs):
 
 
 def _version_key(v):
-    return [int(p) if p.isdigit() else -1 for p in v.replace("-", ".").split(".")]
+    return [int(p) if p.isdigit() else -1 for p in re.split(r"[.\-+~:]", v.lstrip("v"))]
 
 
 def image_ref(report):
@@ -92,7 +118,8 @@ def parse(report_obj):
         "fixable": sum(bool(v.get("fixedVersion")) for v in vs),
         "vulnerabilities": sorted(
             [{k: v.get(k) for k in ("vulnerabilityID", "severity", "resource", "installedVersion", "fixedVersion",
-                                    "title", "primaryLink", "score", "class", "target")} for v in vs],
+                                    "title", "primaryLink", "score")} | {"class": "os-pkgs" if is_os_pkg(v) else "lang-pkgs", "target": pkg_where(v)}
+             for v in vs],
             key=lambda v: (SEVERITIES.index(v["severity"] or "UNKNOWN"), -(v["score"] or 0))),
         "remediation": remediation(report, vs),
     }
