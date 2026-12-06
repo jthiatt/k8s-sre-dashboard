@@ -66,3 +66,112 @@ def test_incidents_times_filter_and_links(monkeypatch):
     assert active["active"] and active["started_ms"] == NOW - 5000  # no events: falls back to the state timestamp
     assert resolved["started_ms"] == NOW - 180_000 and resolved["updated_ms"] == NOW - 60_000 and not resolved["active"]
     assert resolved["url"] == "https://app.us1.observability.splunkcloud.com/#/detector/v2/D1/edit?detectorSignalFlowEditor=1"
+
+
+# ---- ported from k8s-health: the Splunk client and status() over a fake API ----
+import io  # noqa: E402
+import time  # noqa: E402
+import urllib.error  # noqa: E402
+
+import pytest  # noqa: E402
+
+from dashboard import kube  # noqa: E402
+
+
+class FakeResponse(io.BytesIO):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+def test_api_client(monkeypatch):
+    seen = {}
+
+    def ok(req, timeout):
+        seen.update(url=req.full_url, token=req.get_header("X-sf-token"))
+        return FakeResponse(b'{"results": []}')
+
+    monkeypatch.setattr(status_page.urllib.request, "urlopen", ok)
+    assert status_page.api("/v2/metrictimeseries", query='sf_metric:"x"') == {"results": []}
+    assert seen["url"].startswith("https://api.us1.signalfx.com/v2/metrictimeseries?query=") and seen["token"] == "abc123"
+
+    def error(code):
+        def urlopen(req, timeout):
+            raise urllib.error.HTTPError(req.full_url, code, "err", {}, None)
+        return urlopen
+
+    monkeypatch.setattr(status_page.urllib.request, "urlopen", error(404))
+    assert status_page.api("/v1/timeserieswindow") == {}  # no matching series yet
+    monkeypatch.setattr(status_page.urllib.request, "urlopen", error(401))
+    with pytest.raises(urllib.error.HTTPError):
+        status_page.api("/v2/incident")
+
+
+@pytest.fixture
+def live_status(monkeypatch):
+    monkeypatch.setattr(status_page, "DEMO", False)
+    monkeypatch.setattr(status_page, "DETECTOR_MATCH", "k8s-health")
+    kube._cache.clear()
+    yield
+    kube._cache.clear()
+
+
+def fake_splunk(now_ms, values, incidents=()):
+    """api() stand-in: one cluster with one service per (name, value, age_s)."""
+    mts = [{"id": name, "dimensions": dims(name, "check")} for name, _, _ in values]
+    live = {name: [[now_ms - age * 1000, v]] for name, v, age in values}
+    hourly = {name: [[now_ms // DAY * DAY, v]] for name, v, _ in values}
+
+    def api(path, **params):
+        if path == "/v2/metrictimeseries":
+            return {"results": mts}
+        if path == "/v2/incident":
+            return list(incidents)
+        return {"data": hourly if params.get("resolution") == status_page.HOUR else live}
+    return api
+
+
+@pytest.mark.parametrize("values,incidents,overall,headline", [
+    ([], [], "stale", "No data from any cluster agent"),
+    ([("svc1", 0, 5), ("svc2", 0, 5)], [], "down", "2 services down"),
+    ([("svc1", 0, 5), ("svc2", 1, 5)], [], "down", "1 service down"),
+    ([("svc1", 1, 5), ("svc2", 1, 10_000)], [], "stale", "Some checks are not reporting"),
+    ([("svc1", 1, 5)], [incident("k8s-health x", "r", True, [])], "alert", "Systems operational, 1 active alert"),
+    ([("svc1", 1, 5)], [incident("k8s-health x", "r", True, [])] * 2, "alert", "Systems operational, 2 active alerts"),
+    ([("svc1", 1, 5)], [], "up", "All systems operational"),
+])
+def test_status_overall(monkeypatch, live_status, values, incidents, overall, headline):
+    now_ms = int(time.time() * 1000)
+    monkeypatch.setattr(status_page, "api", fake_splunk(now_ms, values, incidents))
+    s = status_page.status()
+    assert (s["overall"], s["headline"]) == (overall, headline)
+    if values:
+        svc = s["clusters"]["c1"]["svc1"]
+        assert len(svc["history"]) == status_page.HISTORY_DAYS and svc["uptime"] is not None
+
+
+def test_status_service_without_history(monkeypatch, live_status):
+    now_ms = int(time.time() * 1000)
+    api = fake_splunk(now_ms, [("svc1", 1, 5)])
+    monkeypatch.setattr(status_page, "api", lambda path, **p: {"data": {}} if p.get("resolution") == status_page.HOUR else api(path, **p))
+    svc = status_page.status()["clusters"]["c1"]["svc1"]
+    assert svc["history"] == [None] * status_page.HISTORY_DAYS and svc["uptime"] is None
+
+
+def test_status_unconfigured_without_token(monkeypatch, live_status):
+    monkeypatch.setattr(status_page, "TOKEN", "")
+    assert status_page.status() == {"configured": False}
+
+
+@pytest.mark.parametrize("error", [urllib.error.URLError("unreachable"), TimeoutError("timed out")])
+def test_splunk_errors_return_502(monkeypatch, error):
+    from dashboard.app import app
+
+    def broken():
+        raise error
+
+    monkeypatch.setattr(status_page, "status", broken)
+    r = app.test_client().get("/api/status")
+    assert r.status_code == 502 and "Splunk API error" in r.json["error"]

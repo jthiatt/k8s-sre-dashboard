@@ -1,5 +1,7 @@
 # k8s-sre-dashboard
 
+[![ci](https://github.com/jthiatt/k8s-sre-dashboard/actions/workflows/ci.yaml/badge.svg)](https://github.com/jthiatt/k8s-sre-dashboard/actions/workflows/ci.yaml)
+
 One place to run Kubernetes on a bad day: every cluster's workloads, what they cost, what they're vulnerable to,
 how they were built and deployed, their logs, service status, and the runbook for what's broken. Keyboard-first,
 like k9s, in a browser.
@@ -37,8 +39,7 @@ Each kubeconfig context is a cluster. An unreachable cluster shows a banner; the
 In a pod, it uses its ServiceAccount: apply [`deploy/rbac.yaml`](deploy/rbac.yaml) (read-only, no Secrets) and set `CLUSTER_NAME`.
 
 ```bash
-docker build -t sre-dashboard .
-docker run -p 8080:8080 -v ~/.kube/config:/kube/config:ro -e KUBECONFIG=/kube/config sre-dashboard
+docker run -p 127.0.0.1:8080:8080 -v ~/.kube/config:/kube/config:ro -e KUBECONFIG=/kube/config ghcr.io/jthiatt/k8s-sre-dashboard:edge
 ```
 
 Contexts that authenticate with an exec plugin (`aws eks get-token`, `gke-gcloud-auth-plugin`) need that CLI in the
@@ -105,7 +106,7 @@ tags: dns, networking
 ## Development
 
 ```bash
-uv run pytest
+uv run pytest --cov=dashboard   # CI requires 90% coverage
 ```
 
 The whole Kubernetes side goes through `kube.get(cluster, path)`, which returns the API's JSON. The demo source
