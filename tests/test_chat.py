@@ -288,3 +288,34 @@ def test_chat_proposes_a_fix_pr_for_argo_managed_workloads(model):
     events(r)
     assert json.loads(r.headers["X-Proposal"])["status"] == "done" and len(demo.GITOPS["prs"]) == 1 and demo.WRITES == []
     assert "github.com/acme/gitops/pull/" in model.requests[-1]["messages"][-1]["content"]
+
+
+def resize_proposal(name, ns):
+    return [([text("Memory is at its limit."), use("propose_action", {"action": "set-resources", "cluster": C, "namespace": ns, "kind": "Deployment",
+                                                                        "name": name, "mem_request": "1.2Gi", "mem_limit": "1.2Gi",
+                                                                        "root_cause": "memory limit too low", "evidence": "lastState OOMKilled",
+                                                                        "runbook": "oomkilled", "expected_effect": "no more OOMKills", "risk": "more memory"}, 2)], "tool_use")]
+
+
+def test_chat_proposes_more_memory_and_the_engineer_can_adjust_it(model):
+    model.script += resize_proposal("argocd-server", "argocd")
+    ev = events(ask("argocd-server keeps dying"))
+    (p,) = [d for k, d in ev if k == "proposal"]
+    assert p["container"] == "argocd-server" and "mem_limit" in p["current"] and demo.WRITES == []
+    model.script.append(([text("Resized.")], "end_turn"))
+    r = app.test_client().post(f"/api/chat/{ev[-1][1]['id']}/proposals/p1",
+                               json={"decision": "approve", "confirm": "argocd-server", "mem_limit": "1.5Gi", "cpu_request": None})
+    events(r)
+    assert json.loads(r.headers["X-Proposal"])["status"] == "done"
+    (_, _, path, body), = demo.WRITES
+    assert body["spec"]["template"]["spec"]["containers"][0]["resources"] == {"requests": {"memory": "1.2Gi"}, "limits": {"memory": "1.5Gi"}}
+
+
+def test_chat_resize_refused_under_auto_sync(model):
+    model.script += resize_proposal("checkout", NS)
+    ev = events(ask("why does checkout keep dying?"))
+    model.script.append(([text("That belongs in Git.")], "end_turn"))
+    r = app.test_client().post(f"/api/chat/{ev[-1][1]['id']}/proposals/p1", json={"decision": "approve", "confirm": "checkout"})
+    events(r)
+    res = json.loads(r.headers["X-Proposal"])
+    assert res["status"] == "failed" and "auto-sync" in res["result"] and demo.WRITES == []

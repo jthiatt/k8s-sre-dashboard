@@ -5,12 +5,14 @@ import os
 import re
 from datetime import datetime, timezone
 
-from dashboard import auth, gitops, kube, pipelines, vulns, workloads
+from dashboard import auth, gitops, kube, pipelines, resources, vulns, workloads
 
 ENABLED = os.environ.get("ACTIONS_ENABLED", "").lower() in ("1", "true", "yes")
 # Clusters whose actions need the object's name typed to confirm, not just a click
 PROD = re.compile(os.environ.get("PROD_CONTEXT_PATTERN", r"prod"), re.I)
 MAX_REPLICAS = int(os.environ.get("MAX_REPLICAS", "100"))
+MAX_CPU = workloads.qty(os.environ.get("MAX_CPU", "16"))         # per container, for set-resources
+MAX_MEMORY = workloads.qty(os.environ.get("MAX_MEMORY", "64Gi"))
 PLURAL = {"Deployment": "deployments", "StatefulSet": "statefulsets", "DaemonSet": "daemonsets"}
 
 
@@ -130,6 +132,99 @@ def gitops_pr(cluster, namespace, name, user, kind=None, image=None, container=N
     return f"Opened {pr['url']} ({pr['repo']}, {pr['file']}): {c['image']} → {image}. Argo CD deploys it once it's merged"
 
 
+def _not_auto_synced(cluster, w, consequence):
+    app = next((a for a in pipelines.apps(cluster) if a["name"] == w["argo_app"]), None) if w["argo_app"] else None
+    if app and app["auto_sync"]:
+        raise Refused(f"Argo CD app {app['name']} has auto-sync on and would {consequence}.")
+
+
+CPU_QTY = re.compile(r"^(\d+(\.\d+)?|\.\d+)m?$")
+MEM_QTY = re.compile(r"^(\d+(\.\d+)?|\.\d+)(Ki|Mi|Gi|Ti|K|M|G|T)?$")
+FIELDS = {"cpu_request": ("requests", "cpu", CPU_QTY), "cpu_limit": ("limits", "cpu", CPU_QTY),
+          "mem_request": ("requests", "memory", MEM_QTY), "mem_limit": ("limits", "memory", MEM_QTY)}
+
+
+def set_resources(cluster, namespace, name, user, kind=None, container=None, **values):
+    """Set or remove one container's requests and limits. A field left out stays; "" removes it."""
+    plural = _workload(kind, ("Deployment", "StatefulSet", "DaemonSet"))
+    w = workloads.find(cluster, namespace, kind, name)
+    if not w:
+        raise Refused(f"No {kind} {namespace}/{name}")
+    c = _container(w, container)
+    given = {k: values[k] for k in FIELDS if values.get(k) is not None}
+    if not given:
+        raise Refused("Nothing to change: give a CPU or memory request or limit")
+    for k, v in given.items():
+        if not isinstance(v, str) or (v and not FIELDS[k][2].match(v)):
+            raise Refused(f"{k.replace('_', ' ')} {v!r} isn't a Kubernetes quantity (e.g. {'250m or 1.5' if 'cpu' in k else '256Mi or 2Gi'})")
+    _not_auto_synced(cluster, w, "put the old values straight back. Change them in Git instead")
+    after = {k: (given[k] if k in given else c["set"][sec].get(res)) or None for k, (sec, res, _) in FIELDS.items()}
+    for res, top in (("cpu", MAX_CPU), ("mem", MAX_MEMORY)):
+        req, lim = after[f"{res}_request"], after[f"{res}_limit"]
+        rq, lm = workloads.qty(req) if req else None, workloads.qty(lim) if lim else None
+        label = "CPU" if res == "cpu" else "memory"
+        if (rq is not None and rq <= 0) or (lm is not None and lm <= 0):
+            raise Refused(f"{label} must be more than 0")
+        if max(rq or 0, lm or 0) > top:
+            raise Refused(f"{label} above the per-container ceiling ({'MAX_CPU' if res == 'cpu' else 'MAX_MEMORY'})")
+        if rq is not None and lm is not None and lm < rq:
+            raise Refused(f"{label} limit ({lim}) is below the request ({req})")
+    patch = {}
+    for k, v in given.items():
+        sec, res, _ = FIELDS[k]
+        patch.setdefault(sec, {})[res] = v or None  # null removes it in a strategic merge patch
+    kube.write(cluster, "PATCH", f"/apis/apps/v1/namespaces/{namespace}/{plural}/{name}",
+               {"spec": {"template": {"spec": {"containers": [{"name": c["name"], "resources": patch}]}}}}, "strategic")
+    changes = ", ".join(f"{FIELDS[k][1]} {FIELDS[k][0][:-1]} {c['set'][FIELDS[k][0]].get(FIELDS[k][1]) or 'none'} → {v or 'none'}"
+                        for k, v in given.items())
+    return f"Resizing {c['name']} in {kind} {namespace}/{name}: {changes}"
+
+
+def _hpa_on_resources(cluster, namespace, kind, name):
+    """An HPA scaling this workload on CPU or memory utilization (fights a VPA that changes those requests)."""
+    for h in kube.items(cluster, f"/apis/autoscaling/v2/namespaces/{namespace}/horizontalpodautoscalers"):
+        ref = (h.get("spec") or {}).get("scaleTargetRef") or {}
+        if (ref.get("kind"), ref.get("name")) == (kind, name) and any(
+                m.get("type") in ("Resource", "ContainerResource") for m in (h["spec"].get("metrics") or [])):
+            return h["metadata"]["name"]
+    return None
+
+
+def vpa(cluster, namespace, name, user, kind=None, mode=None, min_allowed=None, max_allowed=None, **_):
+    """Create or update the workload's VerticalPodAutoscaler (mode Off/Initial/Recreate/Auto), or remove it."""
+    _workload(kind, ("Deployment", "StatefulSet", "DaemonSet"))
+    if not resources.vpa_supported(cluster):
+        raise Refused(f"VPA isn't installed in {cluster} (no autoscaling.k8s.io API). Set requests and limits directly instead")
+    if mode not in (*resources.MODES, "remove"):
+        raise Refused(f"mode is one of {', '.join(resources.MODES)}, or remove")
+    if not workloads.find(cluster, namespace, kind, name):
+        raise Refused(f"No {kind} {namespace}/{name}")
+    v = resources.vpa_for(cluster, namespace, kind, name)
+    base = f"{resources.VPA_API}/namespaces/{namespace}/verticalpodautoscalers"
+    if mode == "remove":
+        if not v:
+            raise Refused(f"{name} has no VPA")
+        kube.write(cluster, "DELETE", f"{base}/{v['name']}")
+        return f"Removed VPA {v['name']}; requests stay as they are now"
+    if mode in ("Auto", "Recreate") and (hpa := _hpa_on_resources(cluster, namespace, kind, name)):
+        raise Refused(f"HPA {hpa} scales {name} on CPU/memory; a VPA in {mode} mode changing those requests would fight it. Use Off or Initial")
+    policy = {}
+    for key, val in (("minAllowed", min_allowed), ("maxAllowed", max_allowed)):
+        if val:
+            if not isinstance(val, dict) or set(val) - {"cpu", "memory"} or not all(
+                    isinstance(q, str) and (CPU_QTY if r == "cpu" else MEM_QTY).match(q) for r, q in val.items()):
+                raise Refused(f"{key} is {{cpu, memory}} quantities, e.g. {{\"cpu\": \"100m\", \"memory\": \"128Mi\"}}")
+            policy[key] = val
+    spec = {"updatePolicy": {"updateMode": mode}, **({"resourcePolicy": {"containerPolicies": [{"containerName": "*", **policy}]}} if policy else {})}
+    if v:
+        kube.write(cluster, "PATCH", f"{base}/{v['name']}", {"spec": spec})
+        return f"VPA {v['name']} now in {mode} mode" + (" (recommends only; nothing restarts)" if mode == "Off" else "")
+    kube.write(cluster, "POST", base, {"apiVersion": "autoscaling.k8s.io/v1", "kind": "VerticalPodAutoscaler",
+                                       "metadata": {"name": name, "namespace": namespace, "labels": {"app.kubernetes.io/managed-by": "sre-dashboard"}},
+                                       "spec": {"targetRef": {"apiVersion": "apps/v1", "kind": kind, "name": name}, **spec}})
+    return f"Created VPA {name} in {mode} mode" + (": it recommends only; recommendations appear after a few minutes of data" if mode == "Off" else "")
+
+
 def set_image(cluster, namespace, name, user, kind=None, image=None, container=None, run_as_non_root=False, run_as_user=None, **_):
     """kubectl set image (one container), optionally requiring non-root. Refused where Argo CD would revert it."""
     plural = _workload(kind, ("Deployment", "StatefulSet", "DaemonSet"))
@@ -138,10 +233,7 @@ def set_image(cluster, namespace, name, user, kind=None, image=None, container=N
     if not w:
         raise Refused(f"No {kind} {namespace}/{name}")
     c = _container(w, container)
-    app = next((a for a in pipelines.apps(cluster) if a["name"] == w["argo_app"]), None) if w["argo_app"] else None
-    if app and app["auto_sync"]:
-        raise Refused(f"Argo CD app {app['name']} has auto-sync on and would put {c['image']} straight back. "
-                      "Change the image in Git instead (open a fix pull request).")
+    _not_auto_synced(cluster, w, f"put {c['image']} straight back. Change the image in Git instead (open a fix pull request)")
     if c["image"] == image and not run_as_non_root:
         raise Refused(f"{c['name']} already runs {image}")
     patch = {"name": c["name"], "image": image}
@@ -157,8 +249,8 @@ def set_image(cluster, namespace, name, user, kind=None, image=None, container=N
 # action -> (kind of object it acts on, function)
 ACTIONS = {"restart": (None, restart), "scale": (None, scale), "delete-pod": ("Pod", delete_pod),
            "argo-sync": ("Application", argo_sync), "argo-rollback": ("Application", argo_rollback),
-           "set-image": (None, set_image), "gitops-pr": (None, gitops_pr)}
-PARAMS = ("replicas", "history_id", "image", "container", "run_as_non_root", "run_as_user")
+           "set-image": (None, set_image), "gitops-pr": (None, gitops_pr), "set-resources": (None, set_resources), "vpa": (None, vpa)}
+PARAMS = ("replicas", "history_id", "image", "container", "run_as_non_root", "run_as_user", *FIELDS, "mode", "min_allowed", "max_allowed")
 
 
 def perform(ident, action, b, **audit):

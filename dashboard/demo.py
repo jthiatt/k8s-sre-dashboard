@@ -350,7 +350,26 @@ def get(cluster, path, **query):
         return {"items": w["apps"]}
     if path.endswith("/events"):
         return {"items": _events(cluster, path.split("/")[4])}
+    if path == "/apis/autoscaling.k8s.io/v1":
+        return {"resources": [{"name": "verticalpodautoscalers"}]}
+    if path.endswith("/verticalpodautoscalers"):
+        return {"items": _vpas(cluster)}
     return {}
+
+
+def _vpas(cluster):
+    """VPAs in recommend-only mode for a few services, with targets from their usage (catalog: well under its requests)."""
+    out = []
+    for name, cpu, mem in (("catalog", "180m", "310Mi"), ("search", "420m", "1100Mi"), ("checkout", "650m", "1.2Gi")):
+        if not any(d["metadata"]["name"] == name for d in _world(cluster)["deployments"]):
+            continue
+        rec = {"containerName": name, "target": {"cpu": cpu, "memory": mem}, "lowerBound": {"cpu": "100m", "memory": "200Mi"},
+               "upperBound": {"cpu": "1", "memory": "2Gi"}, "uncappedTarget": {"cpu": cpu, "memory": mem}}
+        out.append({"metadata": {"name": name, "namespace": "shop"},
+                    "spec": {"targetRef": {"apiVersion": "apps/v1", "kind": "Deployment", "name": name}, "updatePolicy": {"updateMode": "Off"}},
+                    "status": {"recommendation": {"containerRecommendations": [rec]},
+                               "conditions": [{"type": "RecommendationProvided", "status": "True"}]}})
+    return out
 
 
 def _events(cluster, ns):

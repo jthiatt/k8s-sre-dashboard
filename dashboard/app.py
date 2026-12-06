@@ -5,7 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from flask import stream_with_context, Flask, Response, abort, g, jsonify, render_template, request
 
-from dashboard import actions, auth, chat, explain, gitops, history, logs, misconfig, cost, kube, pipelines, runbooks, status, vulns, workloads
+from dashboard import actions, auth, chat, explain, gitops, resources, history, logs, misconfig, cost, kube, pipelines, runbooks, status, vulns, workloads
 
 app = Flask(__name__)
 pool = ThreadPoolExecutor(max_workers=16)
@@ -130,7 +130,7 @@ def api_chat_decide(cid, pid):
     if not conv or b.get("decision") not in ("approve", "reject"):
         abort(404 if not conv else 400)
     try:
-        p, note = chat.decide(conv, g.identity, pid, b["decision"], b.get("confirm"), b.get("replicas"))
+        p, note = chat.decide(conv, g.identity, pid, b["decision"], b.get("confirm"), b.get("replicas"), b)
     except chat.Limit as e:
         return jsonify({"error": str(e)}), 409
     conv["messages"].append({"role": "user", "content": note})
@@ -240,7 +240,8 @@ def api_workload(cluster, namespace, kind, name):
                     "misconfig": audit, "exposed_secrets": misconfig.secrets(cluster).get((namespace, kind, name), []),
                     "events": workloads.events(cluster, namespace, name),
                     "pipeline": {**pipelines.pipeline(argo), "fix_prs": gitops.prs(argo)} if argo else None,
-                    "runbooks": runbooks.related([name], states)})
+                    "runbooks": runbooks.related([name], states),
+                    "resources": resources.panel(cluster, w, h) if kind in actions.PLURAL else None})
 
 
 @app.get("/api/cost")

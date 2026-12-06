@@ -153,8 +153,10 @@ def batch_info(kind, obj, jobs, now=None):
 def build(cluster, objs, pods, metrics, argo_apps=None):
     """Raw API lists -> [workload]. Kept separate from fetching so it can be tested on fixtures.
     argo_apps: names of the cluster's Argo CD Applications, to confirm label-based tracking."""
-    usage = {}
+    usage, cusage = {}, {}
     for m in metrics:
+        for c in m.get("containers", []):
+            cusage[(m["metadata"]["namespace"], m["metadata"]["name"], c.get("name"))] = (qty(c["usage"].get("cpu")), qty(c["usage"].get("memory")))
         key = (m["metadata"]["namespace"], m["metadata"]["name"])
         usage[key] = {"cpu": sum(qty(c["usage"].get("cpu")) for c in m.get("containers", [])),
                       "memory": sum(qty(c["usage"].get("memory")) for c in m.get("containers", []))}
@@ -196,7 +198,8 @@ def build(cluster, objs, pods, metrics, argo_apps=None):
             "cluster": cluster, "namespace": md["namespace"], "kind": kind, "name": md["name"],
             "desired": desired, "ready": ready, "health": health_, "health_reason": reason, "batch": batch,
             "images": [c["image"] for c in tmpl.get("containers", [])],
-            "containers": [{"name": c["name"], "image": c["image"]} for c in tmpl.get("containers", [])],
+            "containers": [container_info(c, [cusage[k] for p in wpods if (k := (md["namespace"], p["name"], c["name"])) in cusage])
+                           for c in tmpl.get("containers", [])],
             "age": age_seconds(md.get("creationTimestamp")),
             "labels": labels,
             "argo_app": argo_app(md, argo_apps),
@@ -209,6 +212,17 @@ def build(cluster, objs, pods, metrics, argo_apps=None):
             "pods": sorted(wpods, key=lambda p: p["name"]),
         })
     return out
+
+
+def container_info(c, samples):
+    """Name, image, what's set (raw), effective request (a limit alone is the request) and peak usage across pods."""
+    res = c.get("resources") or {}
+    req, lim = res.get("requests") or {}, res.get("limits") or {}
+    num = lambda v: qty(v) if v not in (None, "") else None
+    return {"name": c["name"], "image": c["image"], "set": {"requests": req, "limits": lim},
+            "cpu_request": num(req.get("cpu") or lim.get("cpu")), "cpu_limit": num(lim.get("cpu")),
+            "mem_request": num(req.get("memory") or lim.get("memory")), "mem_limit": num(lim.get("memory")),
+            "cpu_used": max((s[0] for s in samples), default=None), "mem_used": max((s[1] for s in samples), default=None)}
 
 
 def argo_app(metadata, argo_apps=None):

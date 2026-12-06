@@ -92,10 +92,10 @@ PATCH_TYPES = {"merge": "application/merge-patch+json", "strategic": "applicatio
 
 
 def write(cluster, method, path, body=None, patch="merge"):
-    """PATCH/DELETE -> the API's JSON. Clears the read cache so the next page load shows the change."""
+    """POST/PATCH/DELETE -> the API's JSON. Clears the read cache so the next page load shows the change."""
     if DEMO:
         return demo.write(cluster, method, path, body)
-    resp = _call(cluster, path, {}, method=method, body=body, content_type=PATCH_TYPES[patch] if body is not None else None)
+    resp = _call(cluster, path, {}, method=method, body=body, content_type=(PATCH_TYPES[patch] if method == "PATCH" else "application/json") if body is not None else None)
     _cache.clear()
     return json.loads(resp.data or b"{}")
 
