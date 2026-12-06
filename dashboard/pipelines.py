@@ -73,11 +73,17 @@ def _ts(s):
 
 def runs(repo):
     def fetch():
-        data = github(f"/repos/{repo}/actions/runs?per_page=20")
+        # Over-fetch in one call: Dependabot's update jobs (event "dynamic") can be a third of all runs, and a burst
+        # of Dependabot PRs can push the latest main build out of the newest 20.
+        data = github(f"/repos/{repo}/actions/runs?per_page=100")
         if "error" in data:
             return {"error": data["error"], "runs": []}
         out = []
         for r in data.get("workflow_runs", []):
+            if r.get("event") == "dynamic":  # Dependabot/Copilot jobs, not CI: they'd skew success rate and duration
+                continue
+            if len(out) >= 20 and (r.get("event") != "push" or any(o["event"] == "push" for o in out)):
+                continue
             start, end = _ts(r.get("run_started_at") or r.get("created_at")), _ts(r.get("updated_at"))
             out.append({"id": r["id"], "workflow": r.get("name"), "title": r.get("display_title"),
                         "status": r.get("status"), "conclusion": r.get("conclusion"), "branch": r.get("head_branch"),

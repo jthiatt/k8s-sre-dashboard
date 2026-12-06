@@ -189,3 +189,17 @@ def test_a_limit_without_a_request_is_the_request():
     got = workloads.requests_limits(spec)
     assert got["cpu_request"] == pytest.approx(0.3) and got["mem_request"] == 500 * 2**20 + 2**30
     assert got["cpu_limit"] == pytest.approx(1.2)
+
+
+def test_dependabot_update_jobs_are_not_ci_runs(monkeypatch):
+    run = lambda i, event: {"id": i, "event": event, "status": "completed", "conclusion": "success", "head_sha": "abc",
+                            "created_at": "2026-12-01T00:00:00Z", "updated_at": "2026-12-01T00:01:00Z"}
+    rows = [run(i, "dynamic" if i % 2 else "push") for i in range(50)]
+    monkeypatch.setattr(pipelines, "github", lambda path: {"workflow_runs": rows})
+    got = pipelines.runs("me/real-ci")["runs"]
+    assert [r["id"] for r in got] == list(range(0, 40, 2))  # the dynamic ones dropped, capped at 20
+
+    # 30 Dependabot PR runs, then a main build: the main build still makes the list, after the newest 20
+    rows = [{**run(i, "pull_request"), "head_branch": "dependabot/x"} for i in range(30)] + [run(30, "push"), run(31, "push")]
+    got = pipelines.runs("me/busy-dependabot")["runs"]
+    assert len(got) == 21 and got[-1]["id"] == 30
