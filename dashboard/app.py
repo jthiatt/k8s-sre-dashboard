@@ -3,9 +3,9 @@ import json
 import os
 from concurrent.futures import ThreadPoolExecutor
 
-from flask import Flask, Response, abort, jsonify, render_template, request
+from flask import Flask, Response, abort, g, jsonify, render_template, request
 
-from dashboard import logs, misconfig, cost, kube, pipelines, runbooks, status, vulns, workloads
+from dashboard import auth, logs, misconfig, cost, kube, pipelines, runbooks, status, vulns, workloads
 
 app = Flask(__name__)
 pool = ThreadPoolExecutor(max_workers=16)
@@ -33,6 +33,18 @@ def enriched(cluster):
                      "cost": cost.workload_cost(w),
                      "vulns": vulns.summary(reports.get((w["namespace"], w["kind"], w["name"]), []))})
     return rows
+
+
+@app.before_request
+def who():
+    g.identity = auth.identity(request.headers)
+    if g.identity is None and request.path.startswith("/api/"):
+        return jsonify({"error": "not signed in", "sign_in": auth.SIGN_IN_URL}), 401
+
+
+@app.get("/api/me")
+def api_me():
+    return jsonify({**g.identity, "auth_proxy": auth.AUTH_PROXY, "can_write": auth.can_write(g.identity)})
 
 
 @app.get("/healthz")

@@ -110,6 +110,7 @@ def test_keyboard_navigation(page, base_url):
     page.keyboard.press("l")
     expect(page).to_have_url(re.compile(r"#/logs/"))
     page.go_back()
+    expect(rows.first).to_be_visible()  # the view re-renders after going back
     page.keyboard.press("/")
     expect(page.locator('[data-filter="wl"]')).to_be_focused()
 
@@ -144,3 +145,17 @@ def test_security_flags_leaked_secrets_and_misconfigs(page, base_url, errors):
     expect(page.locator(".banner.secrets")).to_contain_text("AWS Secret Access Key")
     expect(page.locator("#tab")).to_contain_text("Configuration")
     assert errors == []
+
+
+def test_signed_in_user_shown(page, base_url):
+    go(page, base_url, "/")
+    expect(page.locator("#user")).to_be_visible()
+    expect(page.locator("#user")).not_to_have_text(re.compile("local:"))
+
+
+def test_expired_session_shows_sign_in(page, base_url):
+    page.route("**/api/clusters", lambda r: r.fulfill(status=401, content_type="application/json",
+                                                     body='{"error": "not signed in", "sign_in": "/oauth2/start"}'))
+    page.goto(f"{base_url}/#/")
+    link = page.get_by_role("link", name="Sign in")
+    expect(link).to_have_attribute("href", re.compile(r"^/oauth2/start\?rd=%2F%23%2F"))

@@ -35,6 +35,7 @@ const cache = { workloads: null, clusters: null };
 let navCtrl = new AbortController();  // aborted on navigation, so a slow view can't draw over the next one
 async function api(path) {
   const r = await fetch(path, { signal: navCtrl.signal });
+  if (r.status === 401) throw Object.assign(new Error("not signed in"), { signIn: (await r.json().catch(() => ({}))).sign_in || "/oauth2/start" });
   if (!r.ok) throw new Error(`${r.status}: ${(await r.text()).replace(/<[^>]+>/g, " ").trim().slice(0, 300)}`);
   return r.json();
 }
@@ -665,7 +666,8 @@ async function render() {
     current = r || {};
     if (current.refresh) timer = setInterval(() => !document.hidden && current.refresh().catch(() => {}), 20000);
   } catch (e) {
-    if (my === seq && e.name !== "AbortError") draw(view, html`<div class="banner err" style="margin-top:1rem"><strong>Couldn't load this view.</strong> <span class="mono">${e.message}</span></div>`);
+    if (my === seq && e.signIn) draw(view, signInView(e.signIn));
+    else if (my === seq && e.name !== "AbortError") draw(view, html`<div class="banner err" style="margin-top:1rem"><strong>Couldn't load this view.</strong> <span class="mono">${e.message}</span></div>`);
   }
   document.title = `${name[0].toUpperCase()}${name.slice(1)} · SRE Dashboard`;
 }
@@ -790,6 +792,18 @@ document.addEventListener("keydown", (e) => {
   else if (e.key === "l" && sel?.dataset.logs) location.hash = sel.dataset.logs;
   else if (e.key === "Escape" && location.hash.split("/").length > 2) history.back();
 });
+
+// ---------- who's signed in ----------
+const signInView = (url) => html`<div class="empty-state"><h1>Sign in to continue</h1>
+  <p class="muted">This dashboard is behind your single sign-on, and your session has expired or hasn't started.</p>
+  <a class="btn primary" href="${url}${url.includes("?") ? "&" : "?"}rd=${enc(location.pathname + location.hash)}">Sign in</a></div>`;
+fetch("/api/me").then((r) => r.ok ? r.json() : null).then((me) => {
+  if (!me?.user) return;
+  const el = $("#user");
+  el.textContent = me.user.replace(/^local:/, "");
+  el.title = `${me.local ? "Local session (your kubeconfig)" : `Signed in as ${me.user}`}${me.groups.length ? `\nGroups: ${me.groups.join(", ")}` : ""}\n${me.can_write ? "Can make changes" : "Read-only"}`;
+  el.hidden = false;
+}).catch(() => {});
 
 // ---------- theme ----------
 const applyTheme = (t) => { if (t) document.documentElement.dataset.theme = t; else delete document.documentElement.dataset.theme; };

@@ -349,3 +349,8 @@ kbd { border: 1px solid var(--rule); border-bottom-width: 2px; border-radius: 4p
 
 .banner.secrets ul { list-style: none; margin: .6rem 0 0; padding: 0; display: grid; gap: .5rem; }
 .banner.secrets li .sub { overflow-wrap: anywhere; }
+
+.user { font-size: .8rem; color: var(--muted); max-width: 16rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (max-width: 760px) { .user { display: none; } }
+.empty-state { max-width: 32rem; margin: 4rem auto; text-align: center; }
+.empty-state p { margin: .75rem 0 1.25rem; }
