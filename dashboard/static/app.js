@@ -805,16 +805,16 @@ function trafficPanel(el, { cluster, namespace, workload }) {
         else if (!N.get(id).ep.kind && ep.kind) N.get(id).ep = ep;  // proxied flows lack the workload kind
       }
       const k = `${a}→${b}`;
-      const e = E.get(k) || E.set(k, { key: k, from: a, to: b, fromFull: fullId(s), toFull: fullId(d), n: 0, dropped: 0, drops: {}, http: {}, ms: [], ports: new Set() }).get(k);
+      const e = E.get(k) || E.set(k, { key: k, from: a, to: b, fromFull: fullId(s), toFull: fullId(d), n: 0, dropped: 0, drops: {}, http: {}, ms: [], ports: new Set(), replyPorts: new Set() }).get(k);
       e.n++;
-      if (f.port) e.ports.add(`${f.port}/${f.proto}`);
+      if (f.port) (f.reply ? e.replyPorts : e.ports).add(`${f.port}/${f.proto}`);  // replies after Service NAT carry the Service port
       if (f.verdict === "DROPPED") { e.dropped++; e.drops[f.drop] = (e.drops[f.drop] || 0) + 1; }
       if (f.http?.code) { const c = `${Math.floor(f.http.code / 100)}xx`; e.http[c] = (e.http[c] || 0) + 1; if (f.http.ms != null) e.ms.push(f.http.ms); }
     }
     const secs = Math.min(TWINDOW, Date.now() / 1000 - started);
     for (const e of E.values()) {
       const total = Object.values(e.http).reduce((a, b) => a + b, 0);
-      e.rate = rate(e.n, secs); e.errRatio = total ? (e.http["5xx"] || 0) / total : 0; e.p95 = p95(e.ms); e.ports = [...e.ports].slice(0, 3);
+      e.rate = rate(e.n, secs); e.errRatio = total ? (e.http["5xx"] || 0) / total : 0; e.p95 = p95(e.ms); e.ports = [...(e.ports.size ? e.ports : e.replyPorts)].slice(0, 3);
       e.m = metrics.get(`${e.fromFull}→${e.toFull}`);
       if (e.m?.rps && e.m.errors_rps / e.m.rps > e.errRatio) e.errRatio = e.m.errors_rps / e.m.rps;
       e.cls = e.dropped ? "t-drop" : e.errRatio >= 0.01 ? "t-err" : "t-ok";

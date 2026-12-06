@@ -64,6 +64,14 @@ def test_dedupe_and_summarize():
     assert hubble.summarize(flows, "payments") == []
 
 
+def test_summarize_ports_come_from_requests():
+    """Seen at the client after the Service's NAT is undone, a reply comes from the Service port (80)."""
+    req = hubble.normalize(flow(WEB, API, dport=8080))
+    via_svc = hubble.normalize(flow(API, WEB, sport=80, dport=40000, reply=True))
+    assert hubble.summarize([req, via_svc, via_svc])[0]["ports"] == ["8080/TCP"]
+    assert hubble.summarize([via_svc])[0]["ports"] == ["80/TCP"]  # only replies seen: the best there is
+
+
 def test_relay_url(monkeypatch):
     monkeypatch.setenv("HUBBLE_RELAY_URL", "a=localhost:4245,b=relay.b:80")
     assert (hubble.relay("a"), hubble.relay("b"), hubble.relay("c")) == ("localhost:4245", "relay.b:80", None)
