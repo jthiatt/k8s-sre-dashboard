@@ -363,3 +363,9 @@ def test_a_busy_conversation_refuses_messages_and_decisions(model):
     model.script.append(([text("Leaving it.")], "end_turn"))
     assert app.test_client().post(f"/api/chat/{cid}/proposals/p1", json={"decision": "reject"}).status_code == 200
     assert not conv["busy"].locked()
+
+
+def test_describe_workload_includes_cpu_throttling():
+    r = chat.describe_workload("prod-us-east-1", "shop", "Deployment", "api-gateway")["resources"]
+    assert r["containers"][0]["throttle"]["peak"] == 0.38 and r["cpu_throttling"].startswith("measured")
+    assert "CPU throttling" in chat.SYSTEM

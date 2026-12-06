@@ -9,7 +9,7 @@ from urllib.parse import urlparse
 
 from flask import stream_with_context, Flask, Response, abort, g, jsonify, render_template, request
 
-from dashboard import actions, auth, chat, explain, gitops, hubble, resources, history, logs, misconfig, cost, kube, pipelines, runbooks, status, vulns, workloads
+from dashboard import actions, auth, chat, explain, gitops, hubble, resources, history, logs, misconfig, cost, kube, pipelines, runbooks, status, throttling, vulns, workloads
 
 app = Flask(__name__)
 pool = ThreadPoolExecutor(max_workers=16)
@@ -38,6 +38,7 @@ def enriched(cluster):
     ws = workloads.workloads(cluster)
     hpas = resources.hpas(cluster)
     hist = cost_history(cluster, ws)
+    thr = throttling.for_cluster(cluster, ws)
     rows = []
     for w in ws:
         h = hist["workloads"].get((w["namespace"], w["kind"], w["name"]))
@@ -45,7 +46,9 @@ def enriched(cluster):
                      "pods_brief": [{k: p[k] for k in ("name", "status", "containers")} for p in w["pods"]],
                      "cost": cost.workload_cost(w, h, hist["window"]),
                      "vulns": vulns.summary(reports.get((w["namespace"], w["kind"], w["name"]), [])),
-                     "hpa": {k: h[k] for k in ("min", "max", "current", "at_max")} if (h := hpas.get((w["namespace"], w["kind"], w["name"]))) else None})
+                     "hpa": {k: h[k] for k in ("min", "max", "current", "at_max")} if (h := hpas.get((w["namespace"], w["kind"], w["name"]))) else None,
+                     # None: no Prometheus (unknown); {} with a source: not throttled, or no CPU limit (cpu_limit tells which)
+                     "throttle": throttling.brief(thr["workloads"].get((w["namespace"], w["kind"], w["name"]))) or ({} if thr["source"] else None)})
     return rows
 
 
@@ -273,7 +276,7 @@ def api_workload(cluster, namespace, kind, name):
                     "events": workloads.events(cluster, namespace, name),
                     "pipeline": {**pipelines.pipeline(argo), "fix_prs": gitops.prs(argo)} if argo else None,
                     "runbooks": runbooks.related([name], states),
-                    "resources": resources.panel(cluster, w, h) if kind in actions.PLURAL else None})
+                    "resources": resources.panel(cluster, w, h, throttling.for_cluster(cluster, workloads.workloads(cluster))) if kind in actions.PLURAL else None})
 
 
 @app.get("/api/cost")
