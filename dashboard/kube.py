@@ -4,6 +4,7 @@ API's JSON as plain dicts, so the demo source only has to fake this one function
 Clusters are kubeconfig contexts (all of them, or KUBE_CONTEXTS=a,b), or `in-cluster` when running in a pod."""
 import json
 import os
+import re
 import time
 
 from dashboard import demo
@@ -11,6 +12,7 @@ from dashboard import demo
 DEMO = os.environ.get("DEMO", "").lower() in ("1", "true", "yes")
 TIMEOUT = int(os.environ.get("KUBE_TIMEOUT_SECONDS", "10"))
 CONNECT_TIMEOUT = int(os.environ.get("KUBE_CONNECT_TIMEOUT_SECONDS", "3"))
+NAME = re.compile(r"^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$")  # a DNS-1123 object or namespace name
 DOWN_SECONDS = 30  # after a failed connect, fail fast for this long instead of making every call wait again
 
 _clients, _down = {}, {}

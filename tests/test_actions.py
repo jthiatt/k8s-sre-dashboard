@@ -149,6 +149,22 @@ def test_rbac_errors_are_passed_on(api, monkeypatch):
     assert status == 403 and "forbidden" in body["message"]
 
 
+def test_names_that_are_not_kubernetes_names_are_refused(api):
+    for name in ("x/../../../kube-system/pods/coredns-abc", "x?dryRun=All", "..", "Checkout"):
+        status, body, writes = api("delete-pod", kind="Pod", name=name)
+        assert status == 400 and "Kubernetes names" in body["message"] and writes == []
+    assert api("delete-pod", kind="Pod", name="x", namespace="../kube-system")[0] == 400
+
+
+def test_unexpected_errors_are_audited_as_502(api, monkeypatch, capsys):
+    def timeout(*a, **k):
+        raise ConnectionError("ReadTimeoutError: read timed out")
+    monkeypatch.setattr(kube, "write", timeout)
+    status, body, _ = api("restart", kind="Deployment", name="checkout")
+    assert status == 502 and "timed out" in body["message"]
+    assert json.loads(capsys.readouterr().out.splitlines()[-1])["result"] == "error"
+
+
 def test_demo_records_instead_of_changing(monkeypatch):
     monkeypatch.setattr(actions, "ENABLED", True)
     monkeypatch.setattr(auth, "IN_CLUSTER", False)

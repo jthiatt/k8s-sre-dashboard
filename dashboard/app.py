@@ -326,7 +326,7 @@ def api_runbook(slug):
     return jsonify(runbooks.get(slug) or abort(404))
 
 
-NAME = re.compile(r"^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$")
+NAME = kube.NAME
 METRICS_EVERY = 15
 
 
