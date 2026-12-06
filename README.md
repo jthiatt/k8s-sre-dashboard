@@ -88,6 +88,7 @@ image, so on a laptop running it with `uv` is simpler.
 | `ANTHROPIC_API_KEY` | – | turns on **Explain this** (see [Explain with Claude](#explain-with-claude)) |
 | `EXPLAIN_MODEL` / `EXPLAIN_LOG_LINES` | `claude-opus-5-5` / `120` | model, and log lines per container sent |
 | `CHAT_MAX_TOOL_CALLS` / `CHAT_MAX_TOKENS` | `40` / `600000` | per-conversation limits for the troubleshooting chat |
+| `MAX_CPU` / `MAX_MEMORY` | `16` / `64Gi` | per-container ceilings for Resize |
 | `GITOPS_TOKEN` | `GITHUB_TOKEN` | token with contents and pull-request write access to your GitOps repos, for fix pull requests |
 | `DASHBOARD_URL` | – | this dashboard's URL, linked from fix pull requests |
 | `RUNBOOKS_DIR` | `./runbooks` | mount a ConfigMap or git-sync your runbook repo here |
@@ -145,6 +146,8 @@ With `ACTIONS_ENABLED=true`, people [allowed to make changes](#sign-in-and-audit
 | Sync | Argo CD app | | syncs to the target revision (sets the Application's `operation`, as the Argo CD API does) |
 | Roll back | Argo CD app, a deploy-history entry | | syncs to that revision. Refused while auto-sync is on, since Argo CD would undo it |
 | Update image | Deployment, StatefulSet, DaemonSet (workload page, Security) | | sets one container's image (`kubectl set image`), optionally requiring non-root; shows the rollout with a **Roll back** button. Refused when an Argo CD app with auto-sync manages it: change the image in Git instead |
+| Resize | Deployment, StatefulSet, DaemonSet (Resources tab) | | sets one container's CPU and memory requests and limits; see [Resizing](#resizing) |
+| VPA | same | | creates, changes the mode of, or removes the workload's VerticalPodAutoscaler |
 | Open fix PR | Argo CD-managed workload (workload page, Security) | | a pull request in the app's Git repo that changes the image; see [Fix pull requests](#fix-pull-requests) |
 
 Every action asks first, naming the cluster, namespace and object. On clusters matching `PROD_CONTEXT_PATTERN` you
@@ -152,6 +155,26 @@ type the name to confirm (the API checks this too). Every attempt is written to 
 In a cluster, also apply [`deploy/rbac-actions.yaml`](deploy/rbac-actions.yaml): `patch` on workloads, their `scale`
 and Argo CD Applications, `delete` on pods, nothing else. Bind it per namespace with RoleBindings to limit where
 actions work.
+
+### Resizing
+
+A workload's **Resources** tab shows, per container, the CPU and memory requests and limits next to peak usage, with
+up to two recommendations:
+- **From usage:** peak usage (p95 when Prometheus history is configured) × `RIGHTSIZE_HEADROOM`; memory limit equal to
+  the request; no CPU limit, since it throttles. After an OOMKill, usage stops at the limit, so the memory limit goes
+  up by half.
+- **From the VPA:** its target, when a VerticalPodAutoscaler covers the workload.
+
+**Apply…** opens Resize pre-filled; **Edit…** starts from the current values. The dialog shows the monthly cost change
+and warns about a memory limit below peak use (OOM), a CPU limit close to peak use (throttling), and a limit below
+its request. Afterwards a banner tracks the rollout, with **Roll back the sizes**. Resize is refused where Argo CD
+auto-sync would revert it: change those in Git.
+
+With the VPA installed (`autoscaling.k8s.io`), the tab can create one in **Off** mode (recommend only, the default),
+switch it to Initial, Recreate or Auto, or remove it. Auto and Recreate are refused alongside an HPA on CPU or memory,
+since the two would fight. Without the VPA, the tab says so and uses the dashboard's own numbers. The chat can
+propose a resize (e.g. more memory for an OOMKilled container) or a VPA, and you can adjust the numbers when
+approving.
 
 ### Fix pull requests
 

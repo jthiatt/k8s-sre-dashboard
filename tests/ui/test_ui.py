@@ -439,3 +439,44 @@ def test_fix_pr_from_security_for_an_auto_synced_app(page, base_url, errors, act
     expect(page.locator("#tab")).to_contain_text("Fix pull requests")
     expect(page.locator("#tab")).to_contain_text("#100")
     assert errors == []
+
+
+def test_resources_tab_resize_with_warnings_and_rollback(page, base_url, errors, actions_on):
+    go(page, base_url, "/w/prod-us-east-1/argocd/Deployment/argocd-server?tab=resources")
+    tab = page.locator("#tab")
+    expect(tab).to_contain_text("Vertical Pod Autoscaler")
+    tab.get_by_role("button", name="Apply…").first.click()
+    dialog = page.locator("dialog.confirm")
+    expect(dialog.locator("#cf-mem_limit")).not_to_have_value("")  # pre-filled from the recommendation
+    expect(dialog.locator("#cf-res-summary")).to_contain_text("Monthly cost")
+    dialog.locator("#cf-mem_limit").fill("1Mi")
+    expect(dialog.locator("#cf-res-summary")).to_contain_text("below peak use")
+    dialog.locator("#cf-mem_limit").fill("1Gi")
+    dialog.locator("#cf-mem_request").fill("512Mi")
+    dialog.locator("#cf-cpu_limit").fill("10m")
+    expect(dialog.locator("#cf-res-summary")).to_contain_text("throttled")
+    dialog.locator("#cf-cpu_limit").fill("")
+    assert actions_on == []
+    dialog.locator("#cf-name").fill("argocd-server")
+    dialog.get_by_role("button", name="Resize").click()
+    expect(page.locator("#toast")).to_contain_text("Resizing argocd-server")
+    body = actions_on[-1][3]["spec"]["template"]["spec"]["containers"][0]
+    assert body["resources"]["limits"]["memory"] == "1Gi" and body["resources"]["requests"]["memory"] == "512Mi"
+    expect(page.locator(".banner.rollout").get_by_role("button", name="Roll back the sizes")).to_be_visible()
+    assert errors == []
+
+
+def test_resources_tab_under_auto_sync_offers_the_vpa_not_a_resize(page, base_url, actions_on):
+    go(page, base_url, "/w/prod-us-east-1/shop/Deployment/checkout?tab=resources")
+    tab = page.locator("#tab")
+    expect(tab).to_contain_text("OOMKilled recently")
+    expect(tab).to_contain_text("auto-sync on")
+    expect(tab.get_by_role("button", name="Apply…")).to_have_count(0)
+    expect(tab).to_contain_text("in Off mode")
+    tab.get_by_role("button", name="Change mode…").click()
+    dialog = page.locator("dialog.confirm")
+    dialog.locator("#cf-mode").select_option("Initial")
+    dialog.locator("#cf-name").fill("checkout")
+    dialog.get_by_role("button", name="Set VPA for").click()
+    expect(page.locator("#toast")).to_contain_text("now in Initial mode")
+    assert actions_on[-1][1:3] == ("PATCH", "/apis/autoscaling.k8s.io/v1/namespaces/shop/verticalpodautoscalers/checkout")

@@ -11,7 +11,7 @@ import threading
 import time
 import uuid
 
-from dashboard import actions, auth, explain, kube, misconfig, pipelines, runbooks, status, vulns, workloads
+from dashboard import actions, auth, explain, kube, resources, misconfig, pipelines, runbooks, status, vulns, workloads
 
 MODEL = os.environ.get("CHAT_MODEL", explain.MODEL)
 MAX_TOOL_CALLS = int(os.environ.get("CHAT_MAX_TOOL_CALLS", "40"))  # per conversation
@@ -43,6 +43,11 @@ the PR link and say the fix lands once it's merged and Argo CD syncs.
   - Not managed by Argo CD: propose set-image. Set run_as_non_root only when the new image supports it (e.g. nginx \
 needs nginxinc/nginx-unprivileged). After approval, check the rollout finished and the pods are Ready.
   - Either way, Trivy re-scans on its own schedule.
+- Sizing (describe_workload has per-container requests, limits, peak usage and recommendations): propose \
+set-resources from observed usage plus headroom; never below peak usage. For an OOMKilled container, raise the memory \
+limit above the limit it died at (usage stops there, so the real peak is higher) and set the memory request to match. \
+Prefer no CPU limit (it throttles). With little usage data and VPA installed, propose a vpa in Off mode to gather \
+recommendations first. Never a VPA in Auto/Recreate mode alongside an HPA on CPU or memory.
 - propose_action doesn't run anything: the engineer approves or rejects it. After calling it, stop and wait.
 - When told a proposal was approved and ran, check whether it worked (health, pods, events) and report back. If it \
 was rejected, don't propose it again unless asked.
@@ -99,6 +104,11 @@ def describe_workload(cluster, namespace, kind, name):
     w = workloads.find(cluster, namespace, kind, name)
     from dashboard import cost
     snap["cost"] = {k: v for k, v in cost.workload_cost(w).items() if k in ("monthly", "cpu_efficiency", "mem_efficiency", "idle_monthly")}
+    if kind in actions.PLURAL:  # per container: set (raw), effective numbers, peak usage, both recommendations
+        r = resources.panel(cluster, w)
+        snap["resources"] = {"containers": [{k: c[k] for k in ("name", "set", "cpu_used", "mem_used", "recommendation", "vpa")} for c in r["containers"]],
+                             "oom_killed_recently": r["oom"], "vpa_installed": r["vpa_supported"],
+                             "vpa": {k: r["vpa"][k] for k in ("name", "mode")} if r["vpa"] else None}
     return snap
 
 
@@ -193,6 +203,10 @@ PROPOSE = {
                       image=OPT("string", "for set-image / gitops-pr: the new image, with a specific tag"),
                       container=OPT("string", "for set-image / gitops-pr: container name, when there are several"),
                       run_as_non_root=OPT("boolean", "for set-image: also require non-root"),
+                      cpu_request=OPT("string", "for set-resources: e.g. 250m; empty string removes; omit to leave"),
+                      cpu_limit=OPT("string", "for set-resources"), mem_request=OPT("string", "for set-resources: e.g. 512Mi"),
+                      mem_limit=OPT("string", "for set-resources"),
+                      mode=OPT("string", "for vpa: Off (recommend only), Initial, Recreate, Auto, or remove"),
                       root_cause=STR("the cause, in one sentence"), evidence=STR("the quoted lines/fields that show it"),
                       runbook=OPT("string", "runbook slug and step this follows"), expected_effect=STR("what should happen"),
                       risk=STR("what could go wrong")),
@@ -315,6 +329,16 @@ def propose(conv, ident, args):
     pid = f"p{len(conv['proposals']) + 1}"
     keys = ("action", "cluster", "namespace", "kind", "name", *actions.PARAMS, "root_cause", "evidence", "runbook", "expected_effect", "risk")
     p = {"id": pid, "status": "pending", **{k: args.get(k) for k in keys}}
+    if p["action"] == "set-resources":  # the card shows before -> after
+        try:
+            w = workloads.find(p["cluster"], p["namespace"], p["kind"], p["name"]) or {}
+            c = next((c for c in w.get("containers", []) if c["name"] == p.get("container")), None) or (w.get("containers") or [{}])[0]
+            st = c.get("set") or {"requests": {}, "limits": {}}
+            p["container"] = p.get("container") or c.get("name")
+            p["current"] = {"cpu_request": st["requests"].get("cpu"), "cpu_limit": st["limits"].get("cpu"),
+                            "mem_request": st["requests"].get("memory"), "mem_limit": st["limits"].get("memory")}
+        except Exception:
+            pass
     if p["action"] in ("set-image", "gitops-pr"):  # what the card shows: old -> new, and what Trivy says the old image carries
         try:
             w = workloads.find(p["cluster"], p["namespace"], p["kind"], p["name"]) or {}
@@ -331,7 +355,7 @@ def propose(conv, ident, args):
     return p
 
 
-def decide(conv, ident, pid, decision, confirm=None, replicas=None):
+def decide(conv, ident, pid, decision, confirm=None, replicas=None, edits=None):
     """Approve (run it through actions.perform) or reject a proposal; returns the note handed back to Claude."""
     p = conv["proposals"].get(pid)
     if not p or p["status"] != "pending":
@@ -343,6 +367,8 @@ def decide(conv, ident, pid, decision, confirm=None, replicas=None):
         return p, f"[The engineer rejected proposal {pid} ({p['action']} {p['name']}).]"
     if p["action"] == "scale" and isinstance(replicas, int):
         p["replicas"] = replicas  # the engineer can change the count in the confirmation
+    if p["action"] in ("set-resources", "vpa"):  # ...and the sizes or mode
+        p.update({k: v for k, v in (edits or {}).items() if k in (*actions.FIELDS, "mode")})
     body = {k: p[k] for k in ("cluster", "namespace", "kind", "name", *actions.PARAMS) if p.get(k) is not None}
     payload, code = actions.perform(ident, p["action"], {**body, "confirm": confirm}, conversation=conv["id"], proposal=pid)
     p["status"], p["result"] = ("done" if payload["ok"] else "failed"), payload["message"]

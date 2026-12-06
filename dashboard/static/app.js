@@ -232,7 +232,7 @@ views.workload = async ([cluster, ns, kind, name], q) => {
   const tab = q.get("tab") || (w.batch?.runs ? "runs" : "pods");
   const firstBad = w.pods.length ? firstBadPod(w.pods) : null;
   const vs = w.vuln_summary;
-  const tabs = [...(w.batch?.runs ? [["runs", "Runs", w.batch.runs.length]] : []), ["pods", "Pods", w.pods.length], ["events", "Events", w.events.length], ["cost", "Cost"],
+  const tabs = [...(w.batch?.runs ? [["runs", "Runs", w.batch.runs.length]] : []), ["pods", "Pods", w.pods.length], ["events", "Events", w.events.length], ...(w.resources ? [["resources", "Resources", w.resources.oom ? "!" : null]] : []), ["cost", "Cost"],
     ["security", "Security", vs.scanned || w.misconfig ? vs.counts.CRITICAL + vs.counts.HIGH + w.exposed_secrets.length + (w.misconfig?.counts.CRITICAL || 0) + (w.misconfig?.counts.HIGH || 0) : null], ["pipeline", "Pipeline"],
     ["runbooks", "Runbooks", w.runbooks.length], ["spec", "Spec"]];
   draw(view, html`
@@ -288,6 +288,7 @@ views.workload = async ([cluster, ns, kind, name], q) => {
       { id: "last", label: "Last seen", cls: "num", sort: (e) => e.last, cell: (e) => `${since(e.last)} ago` },
     ], { empty: "No recent events. Kubernetes keeps events for about an hour." }).set(w.events),
     cost: () => draw(el, costPanel(w)),
+    resources: () => draw(el, resourcesPanel(w, { cluster, namespace: ns, kind, name })),
     security: () => draw(el, html`${secretsAlert(w.exposed_secrets, false)}${securityPanel(w.vuln_reports)}${misconfigPanel(w.misconfig)}`),
     pipeline: () => draw(el, w.pipeline ? pipelinePanel(w.pipeline) : html`<p class="empty">No Argo CD Application manages this workload.
       Argo is matched by its tracking annotation, or the <code>app.kubernetes.io/instance</code> label.</p>`),
@@ -345,6 +346,40 @@ function securityPanel(reports) {
     ${r.vulnerabilities.map((v) => html`<tr><td><a class="mono" href="${v.primaryLink || `https://nvd.nist.gov/vuln/detail/${v.vulnerabilityID}`}" target="_blank" rel="noopener">${v.vulnerabilityID}</a></td>
       <td><span class="badge ${v.severity}">${v.severity}</span></td><td class="mono">${v.resource}</td><td class="mono sub">${v.installedVersion}</td>
       <td class="mono">${v.fixedVersion || html`<span class="muted">no fix</span>`}</td><td class="wrap opt">${v.title}</td></tr>`)}</tbody></table></div></section>`)}`;
+}
+
+// ---------- resources: requests, limits, usage, recommendations, VPA (#31) ----------
+const parseCpu = (v) => !v ? null : v.endsWith("m") ? parseFloat(v) / 1000 : parseFloat(v);
+const parseMem = (v) => { if (!v) return null; const m = v.match(/^([\d.]+)(Ki|Mi|Gi|Ti|K|M|G|T)?$/); if (!m) return NaN;
+  return parseFloat(m[1]) * ({ Ki: 2 ** 10, Mi: 2 ** 20, Gi: 2 ** 30, Ti: 2 ** 40, K: 1e3, M: 1e6, G: 1e9, T: 1e12 }[m[2]] || 1); };
+const VPA_MODES = { Off: "Recommend only. Nothing restarts.", Initial: "Sets requests when pods are created (on the next rollout).",
+  Recreate: "Evicts pods to apply new requests.", Auto: "Applies new requests, evicting pods when needed." };
+
+function resourcesPanel(w, t0) {
+  const r = w.resources, act = canAct() && !w.pipeline?.auto_sync;
+  const rt = (c, prefill, label, primary) => actBtn("set-resources", { ...t0, container: c.name, current: c.set, prefill, used: { cpu: c.cpu_used, mem: c.mem_used },
+    replicas: r.replicas, prices: r.prices }, label);
+  const recCell = (c, rec, src) => rec ? html`<div class="rec"><span class="mono">${rec.cpu_request ? `cpu ${rec.cpu_request}` : ""}${rec.cpu_limit === "" ? " (no limit)" : ""}
+    ${rec.mem_request ? ` · mem ${rec.mem_request}` : ""}</span> <span class="sub">${src}: ${rec.why.join("; ")}</span> ${act ? rt(c, rec, "Apply…") : ""}</div>` : "";
+  return html`
+    ${r.oom ? html`<div class="banner err">OOMKilled recently: the container needs more memory than its limit. Usage stops at the limit, so the real peak is higher.</div>` : ""}
+    ${r.throttle_risk ? html`<div class="banner">CPU is near its limit: the container is likely being throttled.</div>` : ""}
+    ${w.pipeline?.auto_sync && canAct() ? html`<div class="banner">Argo CD app ${w.argo_app} has auto-sync on: change requests and limits in Git, or it puts them back.</div>` : ""}
+    <div class="table-wrap"><table><thead><tr><th>Container</th><th>CPU request / limit</th><th class="num">CPU peak</th><th>Memory request / limit</th><th class="num">Memory peak</th><th>Recommendation</th><th></th></tr></thead><tbody>
+    ${r.containers.map((c) => html`<tr><td class="name">${c.name}</td>
+      <td class="mono">${c.set.requests.cpu || html`<span class="muted">${c.cpu_request ? "= limit" : "none"}</span>`} / ${c.set.limits.cpu || html`<span class="muted">none</span>`}</td>
+      <td class="num">${fmtCpu(c.cpu_used)}</td>
+      <td class="mono">${c.set.requests.memory || html`<span class="muted">${c.mem_request ? "= limit" : "none"}</span>`} / ${c.set.limits.memory || html`<span class="muted">none</span>`}</td>
+      <td class="num">${fmtMem(c.mem_used)}${c.mem_limit && c.mem_used > 0.9 * c.mem_limit ? html` <span class="badge HIGH">near limit</span>` : ""}</td>
+      <td class="wrap">${recCell(c, c.recommendation, "From usage")}${recCell(c, c.vpa, "VPA")}${!c.recommendation && !c.vpa ? html`<span class="muted">No usage data yet</span>` : ""}</td>
+      <td>${act ? rt(c, {}, "Edit…") : ""}</td></tr>`)}</tbody></table></div>
+    <h3 style="margin:1.25rem 0 .5rem">Vertical Pod Autoscaler</h3>
+    ${!r.vpa_supported ? html`<p class="muted">VPA isn't installed in this cluster, so the recommendation above comes from the dashboard's own usage numbers. Install the <a href="https://github.com/kubernetes/autoscaler/tree/master/vertical-pod-autoscaler" target="_blank" rel="noopener">VPA</a> recommender for recommendations from longer history.</p>`
+      : r.vpa ? html`<p>VPA <span class="mono">${r.vpa.name}</span> in <strong>${r.vpa.mode}</strong> mode: ${VPA_MODES[r.vpa.mode] || ""}
+          ${r.vpa.conditions.filter((c) => c.status === "True").map((c) => html`<span class="sub"> · ${c.type}</span>`)}</p>
+        ${canAct() ? html`<div class="filters">${actBtn("vpa", { ...t0, mode: r.vpa.mode }, "Change mode…")} ${actBtn("vpa", { ...t0, mode: "remove" }, "Remove VPA…")}</div>` : ""}`
+      : html`<p class="muted">No VPA for this workload. One in Off mode gathers recommendations without changing anything.</p>
+        ${canAct() ? actBtn("vpa", { ...t0, mode: "Off" }, "Create VPA…") : ""}`}`;
 }
 
 function pipelinePanel(p) {
@@ -907,7 +942,8 @@ function toast(text, kind = "ok") {
 // Ask before acting, naming the cluster, namespace and object; prod-looking clusters need the name typed.
 function confirmAction(action, t) {
   const [verb, noun] = { restart: ["Restart", t.kind], scale: ["Scale", t.kind], "delete-pod": ["Delete", "pod"],
-    "argo-sync": ["Sync", "Argo CD app"], "argo-rollback": ["Roll back", "Argo CD app"], "set-image": ["Update image", `of ${t.kind}`], "gitops-pr": ["Open pull request", `for ${t.kind}`] }[action];
+    "argo-sync": ["Sync", "Argo CD app"], "argo-rollback": ["Roll back", "Argo CD app"], "set-image": ["Update image", `of ${t.kind}`], "gitops-pr": ["Open pull request", `for ${t.kind}`],
+    "set-resources": ["Resize", `${t.kind}`], vpa: [t.mode === "remove" ? "Remove VPA of" : "Set VPA for", t.kind] }[action];
   const cs = t.containers || [], oldImage = (cs.find((c) => c.name === t.container) || cs[0])?.image || t.old_image || t.images?.[0];
   const typed = new RegExp(me.prod_pattern, "i").test(t.cluster);
   const d = document.createElement("dialog");
@@ -918,6 +954,17 @@ function confirmAction(action, t) {
       ${action === "argo-rollback" ? html`<dt>To revision</dt><dd class="mono">${short(t.revision)}</dd>` : ""}</dl>
     <p class="sub">${{ restart: "Every pod is replaced, a few at a time, as in a rollout.", "delete-pod": "Its controller creates a replacement.",
       "argo-sync": "Argo CD applies what's in Git now.", "argo-rollback": "Argo CD deploys this earlier revision until the next sync.", scale: "" }[action]}</p>
+    ${action === "set-resources" ? html`
+      <p class="sub">Container <span class="mono">${t.container}</span> · peak use ${fmtCpu(t.used?.cpu)} CPU, ${fmtMem(t.used?.mem)} memory</p>
+      <div class="grid2">${[["cpu_request", "CPU request", "requests", "cpu", "250m"], ["cpu_limit", "CPU limit", "limits", "cpu", "none"],
+        ["mem_request", "Memory request", "requests", "memory", "256Mi"], ["mem_limit", "Memory limit", "limits", "memory", "none"]].map(([k, label, sec, res, ph]) => html`
+        <label class="field">${label} <span class="sub">now ${t.current?.[sec]?.[res] || "none"}</span>
+          <input id="cf-${k}" data-now="${t.current?.[sec]?.[res] || ""}" autocomplete="off" spellcheck="false" placeholder="${ph}" value="${t.prefill?.[k] ?? t.current?.[sec]?.[res] ?? ""}"></label>`)}</div>
+      <div id="cf-res-summary" class="sub"></div>
+      <p class="sub">Pods are replaced one at a time with the new sizes.</p>` : ""}
+    ${action === "vpa" && t.mode !== "remove" ? html`<label class="field">Update mode <select id="cf-mode">${Object.entries(VPA_MODES).map(([m, d]) => html`<option value="${m}" ${m === t.mode ? raw("selected") : ""}>${m}: ${d}</option>`)}</select></label>
+      <p class="sub">Don't use Auto or Recreate together with an HPA on CPU or memory: they fight each other.</p>` : ""}
+    ${action === "vpa" && t.mode === "remove" ? html`<p class="sub">Requests stay as they are now; recommendations stop.</p>` : ""}
     ${action === "gitops-pr" ? html`
       ${cs.length > 1 ? html`<label class="field">Container <select id="cf-container">${cs.map((c) => html`<option value="${c.name}">${c.name} (${c.image})</option>`)}</select></label>` : ""}
       <label class="field">New image <input id="cf-image" required autocomplete="off" spellcheck="false" value="${t.image || ""}" placeholder="ghcr.io/acme/app:1.4.2"></label>
@@ -936,6 +983,24 @@ function confirmAction(action, t) {
   </form>`);
   document.body.appendChild(d);
   const nameEl = $("#cf-name", d), okBtn = $("#cf-ok", d), imgEl = $("#cf-image", d);
+  if (action === "set-resources") {  // live before -> after, cost change and risks
+    const f = (k) => $(`#cf-${k}`, d), sum = $("#cf-res-summary", d);
+    const update = () => {
+      const cpuR = parseCpu(f("cpu_request").value || f("cpu_limit").value), memR = parseMem(f("mem_request").value || f("mem_limit").value);
+      const cpuR0 = parseCpu(f("cpu_request").dataset.now || f("cpu_limit").dataset.now), memR0 = parseMem(f("mem_request").dataset.now || f("mem_limit").dataset.now);
+      const p = t.prices || { cpu_hourly: 0, mem_gib_hourly: 0, hours: 0 }, delta = (((cpuR || 0) - (cpuR0 || 0)) * p.cpu_hourly + (((memR || 0) - (memR0 || 0)) / 2 ** 30) * p.mem_gib_hourly) * p.hours * t.replicas;
+      const memL = parseMem(f("mem_limit").value), cpuL = parseCpu(f("cpu_limit").value), warns = [];
+      if (Number.isNaN(memR) || Number.isNaN(memL)) warns.push("Memory needs a unit, like 256Mi or 1Gi.");
+      if (memL && t.used?.mem && memL < t.used.mem) warns.push(`Memory limit is below peak use (${fmtMem(t.used.mem)}): it will be OOMKilled.`);
+      if (memR && memL && memL < memR) warns.push("Memory limit is below the request.");
+      if (cpuL && t.used?.cpu && cpuL < t.used.cpu * 1.2) warns.push(`CPU limit is close to peak use (${fmtCpu(t.used.cpu)}): it will be throttled.`);
+      else if (cpuL) warns.push("A CPU limit throttles the container above it; many teams set none.");
+      if (cpuR && t.used?.cpu && cpuR < t.used.cpu) warns.push(`CPU request is below peak use (${fmtCpu(t.used.cpu)}).`);
+      draw(sum, html`${t.prices ? html`<p>Monthly cost ${delta >= 0 ? "+" : "−"}${money(Math.abs(delta))} for ${plural(t.replicas, "replica")}.</p>` : ""}${warns.map((x) => html`<p class="warn-text">${x}</p>`)}`);
+    };
+    $$("input", d).forEach((i) => i.addEventListener("input", update));
+    update();
+  }
   if (imgEl && action === "gitops-pr") {  // ask the server what the change would be; confirm only a change it can make
     okBtn.disabled = true;
     let tmr, seq = 0;
@@ -967,6 +1032,11 @@ function confirmAction(action, t) {
   return new Promise((resolve) => d.addEventListener("close", () => {
     const ok = d.returnValue === "ok";
     resolve(ok ? { confirm: nameEl?.value, replicas: $("#cf-replicas", d) ? Number($("#cf-replicas", d).value) : undefined,
+      ...(action === "set-resources" ? Object.fromEntries(["cpu_request", "cpu_limit", "mem_request", "mem_limit"].map((k) => {
+        const el = $(`#cf-${k}`, d), v = el.value.trim();
+        return [k, v === el.dataset.now ? null : v];  // unchanged: null leaves it; cleared: "" removes it
+      })) : {}),
+      ...(action === "vpa" ? { mode: $("#cf-mode", d)?.value || t.mode } : {}),
       ...(imgEl ? { image: imgEl.value.trim(), container: $("#cf-container", d)?.value || cs[0]?.name, run_as_non_root: $("#cf-nonroot", d)?.checked, old_image: $("#cf-old", d)?.textContent } : {}) } : null);
     d.remove();
   }));
@@ -980,27 +1050,33 @@ async function act(action, t) {
   const answer = await confirmAction(action, t);
   if (!answer) return;
   const r = await fetch(`/api/actions/${action}`, { method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ cluster: t.cluster, namespace: t.namespace, kind: t.kind, name: t.name, history_id: t.history_id, ...answer, old_image: undefined }) });
+    body: JSON.stringify({ cluster: t.cluster, namespace: t.namespace, kind: t.kind, name: t.name, history_id: t.history_id, container: t.container, mode: t.mode, ...answer, old_image: undefined }) });
   const b = await r.json().catch(() => ({ message: `${r.status} ${r.statusText}` }));
   toast(b.message, r.ok ? "ok" : "err");
   if (r.ok) {
     cache.workloads = null;
     await render();
-    if (action === "set-image") watchRollout(t, answer);
+    if (action === "set-image") {
+      const { container, old_image, image } = answer;
+      watchRollout(t, old_image && old_image !== "unknown" ? actBtn("set-image", { ...t, container, image: old_image, containers: undefined, images: undefined, cves: undefined, old_image: image }, `Roll back to ${old_image}`) : "");
+    } else if (action === "set-resources") {
+      const before = { cpu_request: t.current.requests.cpu || "", cpu_limit: t.current.limits.cpu || "", mem_request: t.current.requests.memory || "", mem_limit: t.current.limits.memory || "" };
+      const now = { requests: { cpu: answer.cpu_request ?? before.cpu_request, memory: answer.mem_request ?? before.mem_request }, limits: { cpu: answer.cpu_limit ?? before.cpu_limit, memory: answer.mem_limit ?? before.mem_limit } };
+      watchRollout(t, actBtn("set-resources", { ...t, current: now, prefill: before }, "Roll back the sizes"));
+    }
   }
 }
 
 // After an image change: show the rollout until every replica is ready, with a way back to the old image.
-async function watchRollout(t, { container, old_image, image }) {
+async function watchRollout(t, back) {
   const url = `/api/workloads/${enc(t.cluster)}/${enc(t.namespace)}/${t.kind}/${enc(t.name)}`, here = location.hash, until = Date.now() + 5 * 60e3;
   const box = document.createElement("div");
   box.className = "banner rollout";
   ($(".head", view) || view.firstElementChild)?.after(box);
-  const back = old_image && old_image !== "unknown" ? actBtn("set-image", { ...t, container, image: old_image, containers: undefined, images: undefined, cves: undefined, old_image: image }, `Roll back to ${old_image}`) : "";
   for (let first = true; location.hash === here && box.isConnected; first = false) {
     const w = await api(url).catch(() => null);
     const done = w && !first && w.ready === w.desired && w.health === "healthy";
-    draw(box, html`${done ? "Rolled out" : Date.now() > until ? "Still rolling out after 5 minutes: check the pods and events." : "Rolling out the new image"}
+    draw(box, html`${done ? "Rolled out" : Date.now() > until ? "Still rolling out after 5 minutes: check the pods and events." : "Rolling out"}
       ${w ? html`· <strong>${w.ready}/${w.desired}</strong> ready` : ""} ${back}`);
     if (done || Date.now() > until) return;
     await new Promise((res) => setTimeout(res, 3000));
@@ -1094,9 +1170,10 @@ function proposalCard(p) {
   const el = document.createElement("div");
   el.className = "msg proposal";
   el.dataset.pid = p.id;
-  const verb = { restart: "Restart", scale: `Scale to ${p.replicas}`, "delete-pod": "Delete pod", "argo-sync": "Sync", "argo-rollback": `Roll back to history ${p.history_id}`, "set-image": "Update image of", "gitops-pr": "Open a fix PR for" }[p.action] || p.action;
+  const verb = { restart: "Restart", scale: `Scale to ${p.replicas}`, "delete-pod": "Delete pod", "argo-sync": "Sync", "argo-rollback": `Roll back to history ${p.history_id}`, "set-image": "Update image of", "gitops-pr": "Open a fix PR for", "set-resources": "Resize", vpa: p.mode === "remove" ? "Remove the VPA of" : `Set a VPA (${p.mode}) for` }[p.action] || p.action;
   draw(el, html`<h3>Proposed: ${verb} <span class="mono">${p.name}</span></h3>
     <p class="sub mono">${p.cluster} / ${p.namespace}</p>
+    ${p.action === "set-resources" ? html`<p class="mono">${p.container || ""} ${["cpu_request", "cpu_limit", "mem_request", "mem_limit"].filter((k) => p[k] != null).map((k) => `${k.replace("_", " ").replace("mem", "memory")} ${p.current?.[k] || "none"} → ${p[k] || "none"}`).join(" · ")}</p>` : ""}
     ${["set-image", "gitops-pr"].includes(p.action) ? html`<p class="mono">${p.old_image || "?"} → ${p.image}${p.run_as_non_root ? " (non-root)" : ""}</p>${p.cves ? html`<p class="sub">Now: ${sev(p.cves)}</p>` : ""}` : ""}
     <dl><dt>Root cause</dt><dd>${p.root_cause}</dd><dt>Evidence</dt><dd>${p.evidence}</dd>
       ${p.runbook ? html`<dt>Runbook</dt><dd>${p.runbook}</dd>` : ""}<dt>Expected</dt><dd>${p.expected_effect}</dd><dt>Risk</dt><dd>${p.risk}</dd></dl>
@@ -1107,7 +1184,11 @@ function proposalCard(p) {
     if (!b || chatBusy) return;
     let answer = {};
     if (b.dataset.decide === "approve") {
-      answer = await confirmAction(p.action, { ...p, revision: `#${p.history_id}` });
+      const cur = p.current || {};
+      answer = await confirmAction(p.action, p.action === "set-resources" ? { ...p,
+        current: { requests: { cpu: cur.cpu_request, memory: cur.mem_request }, limits: { cpu: cur.cpu_limit, memory: cur.mem_limit } },
+        prefill: Object.fromEntries(["cpu_request", "cpu_limit", "mem_request", "mem_limit"].filter((k) => p[k] != null).map((k) => [k, p[k]])) }
+        : { ...p, revision: `#${p.history_id}` });
       if (!answer) return;
     }
     $(".actions", el).textContent = b.dataset.decide === "approve" ? "Approved" : "Rejected";
