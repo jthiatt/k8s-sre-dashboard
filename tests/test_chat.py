@@ -236,3 +236,38 @@ def test_endpoint_guards(model, monkeypatch):
 def test_refusal_and_api_errors_show_in_the_stream(model):
     model.script.append(([], "refusal"))
     assert events(ask("x"))[-1] == ("error", "Claude declined to continue this conversation.")
+
+
+# ---------- set-image proposals (#27) ----------
+
+def propose_image(model, ns, name, image, cluster=C):
+    model.script += [
+        ([use("security_findings", {"cluster": cluster, "namespace": ns, "kind": "Deployment", "name": name}, 1)], "tool_use"),
+        ([text("Old image with known CVEs."), use("propose_action", {"action": "set-image", "cluster": cluster, "namespace": ns, "kind": "Deployment",
+                                                                      "name": name, "image": image, "root_cause": "outdated image", "evidence": "Trivy",
+                                                                      "expected_effect": "CVEs fixed", "risk": "behaviour changes"}, 2)], "tool_use")]
+
+
+def test_chat_proposes_an_image_upgrade_and_applies_it_after_approval(model):
+    propose_image(model, "argocd", "argocd-server", "quay.io/argoproj/argocd:v2.13.3")
+    ev = events(ask("fix the vulnerabilities in argocd-server"))
+    (p,) = [d for k, d in ev if k == "proposal"]
+    assert p["old_image"] == "quay.io/argoproj/argocd:v2.10.4" and p["cves"]["CRITICAL"] >= 1 and demo.WRITES == []
+    assert "set-image" in model.requests[0]["tools"][-1]["input_schema"]["properties"]["action"]["enum"]
+    model.script.append(([text("Rolled out; Trivy will re-scan.")], "end_turn"))
+    r = app.test_client().post(f"/api/chat/{ev[-1][1]['id']}/proposals/p1", json={"decision": "approve", "confirm": "argocd-server"})
+    events(r)
+    assert json.loads(r.headers["X-Proposal"])["status"] == "done"
+    (_, method, path, body), = demo.WRITES
+    assert path.endswith("/deployments/argocd-server") and body["spec"]["template"]["spec"]["containers"][0]["image"].endswith("v2.13.3")
+
+
+def test_chat_image_change_refused_under_argo_auto_sync(model):
+    propose_image(model, NS, "notifications", "ghcr.io/acme/notifications:1.0.0", cluster="prod-eu-west-1")
+    ev = events(ask("fix notifications"))
+    model.script.append(([text("That belongs in Git.")], "end_turn"))
+    r = app.test_client().post(f"/api/chat/{ev[-1][1]['id']}/proposals/p1", json={"decision": "approve", "confirm": "notifications"})
+    events(r)
+    res = json.loads(r.headers["X-Proposal"])
+    assert res["status"] == "failed" and "auto-sync" in res["result"] and demo.WRITES == []
+    assert "auto-sync" in model.requests[-1]["messages"][-1]["content"]

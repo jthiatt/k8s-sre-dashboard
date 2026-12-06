@@ -405,3 +405,6 @@ dialog button:disabled { opacity: .45; cursor: not-allowed; }
 #chat-form { display: flex; gap: .5rem; }
 #chat-form textarea { flex: 1; resize: vertical; font: inherit; padding: .4rem; border: 1px solid var(--rule); border-radius: 6px; background: var(--ink); color: inherit; }
 .msg.bot > :first-child { margin-top: 0; } .msg.bot > :last-child { margin-bottom: 0; }
+.check { display: flex; gap: .5rem; align-items: center; margin: .5rem 0; }
+.warn-text { color: var(--warn); }
+.banner.rollout { display: flex; gap: .75rem; align-items: center; flex-wrap: wrap; }

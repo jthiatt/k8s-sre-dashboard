@@ -196,6 +196,7 @@ def build(cluster, objs, pods, metrics, argo_apps=None):
             "cluster": cluster, "namespace": md["namespace"], "kind": kind, "name": md["name"],
             "desired": desired, "ready": ready, "health": health_, "health_reason": reason, "batch": batch,
             "images": [c["image"] for c in tmpl.get("containers", [])],
+            "containers": [{"name": c["name"], "image": c["image"]} for c in tmpl.get("containers", [])],
             "age": age_seconds(md.get("creationTimestamp")),
             "labels": labels,
             "argo_app": argo_app(md, argo_apps),
