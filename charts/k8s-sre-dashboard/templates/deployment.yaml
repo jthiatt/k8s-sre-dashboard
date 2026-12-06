@@ -45,6 +45,9 @@ spec:
             - {name: COST_MEM_GB_HOURLY, value: {{ .Values.cost.memGbHourly | quote }}}
             - {name: RIGHTSIZE_HEADROOM, value: {{ .Values.cost.rightsizeHeadroom | quote }}}
             - {name: RUNBOOKS_DIR, value: {{ include "sre.runbooksDir" . | quote }}}
+            {{- if .Values.actions.enabled }}
+            - {name: ACTIONS_ENABLED, value: "true"}
+            {{- end }}
             {{- if .Values.splunk.realm }}
             - {name: SPLUNK_REALM, value: {{ .Values.splunk.realm | quote }}}
             {{- end }}

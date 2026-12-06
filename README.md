@@ -181,8 +181,8 @@ With `ACTIONS_ENABLED=true`, people [allowed to make changes](#sign-in-and-audit
 Every action asks first, naming the cluster, namespace and object. On clusters matching `PROD_CONTEXT_PATTERN` you
 type the name to confirm (the API checks this too). Every attempt is written to the [audit log](#sign-in-and-audit).
 In a cluster, also apply [`deploy/rbac-actions.yaml`](deploy/rbac-actions.yaml): `patch` on workloads, their `scale`
-and Argo CD Applications, `delete` on pods, nothing else. Bind it per namespace with RoleBindings to limit where
-actions work.
+and Argo CD Applications, `delete` on pods, create/patch/delete on HPAs and VPAs, nothing else. Bind it per namespace
+with RoleBindings to limit where actions work. With the Helm chart, `--set actions.enabled=true` does both.
 
 ### Resizing
 
