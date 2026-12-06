@@ -411,14 +411,31 @@ def test_update_image_shows_old_and_new_and_rolls_out(page, base_url, errors, ac
     assert errors == []
 
 
-def test_update_image_from_security_refused_under_auto_sync(page, base_url, actions_on):
-    go(page, base_url, "/security?ctx=prod-eu-west-1")
+def test_fix_pr_from_security_for_an_auto_synced_app(page, base_url, errors, actions_on):
+    from dashboard import demo
+    demo.GITOPS.update(branches={}, prs=[])
+    go(page, base_url, "/security")
     row = page.locator("#sec-w tr", has_text="notifications").filter(has_text="prod-eu-west-1")
-    row.get_by_role("button", name="Update image…").click()
+    expect(row.get_by_role("button", name="Update image…")).to_have_count(0)  # auto-sync would revert it
+    row.get_by_role("button", name="Open fix PR…").click()
     dialog = page.locator("dialog.confirm")
-    expect(dialog.locator("#cf-old")).to_contain_text("notifications")
-    dialog.locator("#cf-image").fill("ghcr.io/acme/notifications:1.0.0")
+    ok = dialog.get_by_role("button", name="Open pull request")
     dialog.locator("#cf-name").fill("notifications")
-    dialog.get_by_role("button", name="Update image", exact=True).click()
-    expect(page.locator("#toast")).to_contain_text("auto-sync")
-    assert actions_on == []
+    expect(ok).to_be_disabled()  # no preview yet
+    dialog.locator("#cf-image").fill("ghcr.io/acme/notifications:1.0.0")
+    expect(dialog.locator("#cf-preview")).to_contain_text("apps/notifications/overlays/prod-eu-west-1/kustomization.yaml")
+    expect(dialog.locator(".diff .del")).to_contain_text('newTag: "63a9961"')
+    expect(dialog.locator(".diff .add")).to_contain_text('newTag: "1.0.0"')
+    expect(ok).to_be_enabled()
+    dialog.locator("#cf-image").fill("not an image!")
+    expect(dialog.locator("#cf-preview .banner.err")).to_be_visible()
+    expect(ok).to_be_disabled()
+    dialog.locator("#cf-image").fill("ghcr.io/acme/notifications:1.0.0")
+    expect(ok).to_be_enabled()
+    ok.click()
+    expect(page.locator("#toast")).to_contain_text("https://github.com/acme/gitops/pull/100")
+    assert len(demo.GITOPS["prs"]) == 1 and actions_on == []  # a pull request, not a cluster change
+    go(page, base_url, "/w/prod-eu-west-1/shop/Deployment/notifications?tab=pipeline")
+    expect(page.locator("#tab")).to_contain_text("Fix pull requests")
+    expect(page.locator("#tab")).to_contain_text("#100")
+    assert errors == []

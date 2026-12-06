@@ -5,7 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from flask import stream_with_context, Flask, Response, abort, g, jsonify, render_template, request
 
-from dashboard import actions, auth, chat, explain, history, logs, misconfig, cost, kube, pipelines, runbooks, status, vulns, workloads
+from dashboard import actions, auth, chat, explain, gitops, history, logs, misconfig, cost, kube, pipelines, runbooks, status, vulns, workloads
 
 app = Flask(__name__)
 pool = ThreadPoolExecutor(max_workers=16)
@@ -165,6 +165,25 @@ def api_action(action):
     return jsonify(payload), status_code
 
 
+@app.get("/api/gitops/preview")
+def api_gitops_preview():
+    """What a fix pull request would change: repo, file, the line before and after, and the CVEs it addresses."""
+    if not actions.ENABLED or not auth.can_write(g.identity):
+        abort(403)
+    a = request.args
+    w = workloads.find(a.get("cluster", ""), a.get("namespace", ""), a.get("kind", ""), a.get("name", ""))
+    app_ = next((x for x in pipelines.apps(a["cluster"]) if x["name"] == w["argo_app"]), None) if w and w["argo_app"] else None
+    if not app_:
+        return jsonify({"error": "No Argo CD app manages this workload, so there's no Git repo to change."}), 404
+    try:
+        actions._image(a.get("image"))
+        c = actions._container(w, a.get("container"))
+        out = gitops.preview(app_, c["image"], a["image"])
+    except (actions.Refused, gitops.Problem) as e:  # 200: an answer to "what would change?", asked as the user types
+        return jsonify({"error": str(e)})
+    return jsonify({**out, "old_image": c["image"], "container": c["name"], "cves": actions.cve_summary(a["cluster"], w["namespace"], w["kind"], w["name"])})
+
+
 @app.get("/healthz")
 def healthz():
     return "ok"
@@ -220,7 +239,7 @@ def api_workload(cluster, namespace, kind, name):
                     "vuln_summary": vulns.summary(reports), "vuln_reports": reports,
                     "misconfig": audit, "exposed_secrets": misconfig.secrets(cluster).get((namespace, kind, name), []),
                     "events": workloads.events(cluster, namespace, name),
-                    "pipeline": pipelines.pipeline(argo) if argo else None,
+                    "pipeline": {**pipelines.pipeline(argo), "fix_prs": gitops.prs(argo)} if argo else None,
                     "runbooks": runbooks.related([name], states)})
 
 
@@ -235,7 +254,11 @@ def api_cost():
 @app.get("/api/vulns")
 def api_vulns():
     def rows(cluster):
+        ws = {(w["namespace"], w["kind"], w["name"]): w for w in workloads.workloads(cluster)}
+        auto = {a["name"] for a in pipelines.apps(cluster) if a["auto_sync"]}
         return [{"cluster": cluster, "namespace": ns, "kind": kind, "name": name, **vulns.summary(rs),
+                 "argo_app": (ws.get((ns, kind, name)) or {}).get("argo_app"),
+                 "auto_sync": (ws.get((ns, kind, name)) or {}).get("argo_app") in auto,
                  "linked": kind in workloads.KINDS,  # Jobs, static Pods etc. have no workload page (yet)
                  "images": [r["image"] for r in rs], "top_fix": next((r["remediation"][0] for r in rs if r["remediation"]), None)}
                 for (ns, kind, name), rs in vulns.reports(cluster).items()]
@@ -269,7 +292,7 @@ def api_vulns():
 
 @app.get("/api/pipelines")
 def api_pipelines():
-    out, errors = per_cluster(lambda c: [pipelines.pipeline(a) for a in pipelines.apps(c)], request.args.get("cluster"))
+    out, errors = per_cluster(lambda c: [{**pipelines.pipeline(a), "fix_prs": gitops.prs(a)} for a in pipelines.apps(c)], request.args.get("cluster"))
     return jsonify({"apps": out, "errors": errors, "github_token": bool(pipelines.GITHUB_TOKEN) or kube.DEMO})
 
 

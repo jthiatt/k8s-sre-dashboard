@@ -88,6 +88,8 @@ image, so on a laptop running it with `uv` is simpler.
 | `ANTHROPIC_API_KEY` | – | turns on **Explain this** (see [Explain with Claude](#explain-with-claude)) |
 | `EXPLAIN_MODEL` / `EXPLAIN_LOG_LINES` | `claude-opus-5-5` / `120` | model, and log lines per container sent |
 | `CHAT_MAX_TOOL_CALLS` / `CHAT_MAX_TOKENS` | `40` / `600000` | per-conversation limits for the troubleshooting chat |
+| `GITOPS_TOKEN` | `GITHUB_TOKEN` | token with contents and pull-request write access to your GitOps repos, for fix pull requests |
+| `DASHBOARD_URL` | – | this dashboard's URL, linked from fix pull requests |
 | `RUNBOOKS_DIR` | `./runbooks` | mount a ConfigMap or git-sync your runbook repo here |
 
 ### CronJobs and Jobs
@@ -143,12 +145,33 @@ With `ACTIONS_ENABLED=true`, people [allowed to make changes](#sign-in-and-audit
 | Sync | Argo CD app | | syncs to the target revision (sets the Application's `operation`, as the Argo CD API does) |
 | Roll back | Argo CD app, a deploy-history entry | | syncs to that revision. Refused while auto-sync is on, since Argo CD would undo it |
 | Update image | Deployment, StatefulSet, DaemonSet (workload page, Security) | | sets one container's image (`kubectl set image`), optionally requiring non-root; shows the rollout with a **Roll back** button. Refused when an Argo CD app with auto-sync manages it: change the image in Git instead |
+| Open fix PR | Argo CD-managed workload (workload page, Security) | | a pull request in the app's Git repo that changes the image; see [Fix pull requests](#fix-pull-requests) |
 
 Every action asks first, naming the cluster, namespace and object. On clusters matching `PROD_CONTEXT_PATTERN` you
 type the name to confirm (the API checks this too). Every attempt is written to the [audit log](#sign-in-and-audit).
 In a cluster, also apply [`deploy/rbac-actions.yaml`](deploy/rbac-actions.yaml): `patch` on workloads, their `scale`
 and Argo CD Applications, `delete` on pods, nothing else. Bind it per namespace with RoleBindings to limit where
 actions work.
+
+### Fix pull requests
+
+For a workload deployed by Argo CD, the lasting fix for a vulnerable image is a change in Git: a patch on the cluster
+would be reverted by auto-sync, or drift from Git otherwise. **Open fix PR…** finds where the image is set under the
+Application's source path:
+- **Kustomize:** the `images:` entry (`newTag`, `newName`, `digest`), in the overlay or the bases it pulls in
+- **Helm:** `repository` and `tag` in the Application's value files (or `values.yaml`)
+- **Plain manifests:** the container's `image:`
+
+It only proceeds when there's exactly one place to change; otherwise it says where it looked. The confirmation
+shows the repo, the file, the one-line diff and the CVEs fixed before anything is written. The dashboard then edits
+that one value as text (comments and formatting stay), commits it to a new `sre-dashboard/…` branch from the
+tracked branch, and opens a pull request listing the CVEs and who asked. It never pushes to the tracked branch and
+never merges.
+
+The workload's Pipeline tab and the Pipelines page list these pull requests: open, merged and waiting for a sync,
+or deployed (Argo CD synced the merge commit). The troubleshooting chat proposes a fix PR instead of **Update image**
+for Argo-managed workloads. Needs `GITOPS_TOKEN` (or `GITHUB_TOKEN`) with contents and pull-request write access to
+the repo. GitHub only; a Helm chart installed from a chart repository can't be changed this way.
 
 ### Explain with Claude
 

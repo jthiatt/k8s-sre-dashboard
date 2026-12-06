@@ -543,3 +543,53 @@ def opencost(cluster, window):
                 "totalCost": cpu_cost + ram_cost}
         steps.append(step)
     return {"code": 200, "data": steps}
+
+
+# ---------- a GitOps repo for fix pull requests (acme/gitops): one Kustomize overlay per app and cluster ----------
+GITOPS = {"branches": {}, "prs": []}
+
+
+def _gitops_files():
+    files = {}
+    for c in CLUSTERS:
+        for a in _world(c)["apps"]:
+            src, imgs = a["spec"].get("source") or {}, (a.get("status") or {}).get("summary", {}).get("images") or []
+            entries = "".join(f"  - name: {i.rsplit(':', 1)[0]}\n    newTag: \"{i.rsplit(':', 1)[1]}\"\n" for i in imgs if ":" in i.rsplit("/", 1)[-1])
+            files[src.get("path", "").strip("/") + "/kustomization.yaml"] = (
+                "apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nresources:\n  - ../../base\n"
+                f"images:\n{entries}")
+    return files
+
+
+def gitops(method, path, body=None):
+    """Enough of the GitHub API for gitops.py: contents, refs, pulls. Writes are recorded, nothing leaves the process."""
+    import base64
+    route, _, query = path.partition("?")
+    ref = dict(p.split("=", 1) for p in query.split("&") if "=" in p).get("ref", "main")
+    main = GITOPS["branches"].setdefault("main", _gitops_files())
+    if method == "GET" and route.endswith("/gitops"):
+        return {"default_branch": "main"}
+    if method == "GET" and "/git/ref/heads/" in route:
+        b = route.rsplit("/heads/", 1)[1]
+        return {"object": {"sha": f"{b}-head"}} if b in GITOPS["branches"] else None
+    if method == "GET" and "/contents/" in route:
+        files, p = GITOPS["branches"].get(ref, main), route.split("/contents/", 1)[1].strip("/")
+        if p in files:
+            return {"path": p, "sha": f"blob-{abs(hash(files[p]))}", "content": base64.b64encode(files[p].encode()).decode()}
+        kids = sorted({f[len(p) + 1:].split("/")[0] for f in files if f.startswith(p + "/")})
+        return [{"name": n, "type": "file" if f"{p}/{n}" in files else "dir"} for n in kids] or None
+    if method == "POST" and route.endswith("/git/refs"):
+        GITOPS["branches"][body["ref"].removeprefix("refs/heads/")] = dict(main)
+        return {}
+    if method == "PUT" and "/contents/" in route:
+        GITOPS["branches"][body["branch"]][route.split("/contents/", 1)[1]] = base64.b64decode(body["content"]).decode()
+        return {}
+    if method == "POST" and route.endswith("/pulls"):
+        n = 100 + len(GITOPS["prs"])
+        GITOPS["prs"].insert(0, {"number": n, "title": body["title"], "html_url": f"https://github.com/acme/gitops/pull/{n}", "body": body["body"],
+                                 "created_at": datetime.now(timezone.utc).isoformat(), "state": "open", "merged_at": None,
+                                 "merge_commit_sha": None, "head": {"ref": body["head"]}, "base": {"ref": body["base"]}})
+        return GITOPS["prs"][0]
+    if method == "GET" and route.endswith("/pulls"):
+        return GITOPS["prs"]
+    raise KeyError(f"demo GitHub doesn't do {method} {route}")
