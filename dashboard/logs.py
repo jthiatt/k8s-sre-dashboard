@@ -34,8 +34,9 @@ def targets(cluster, namespace, kind, name):
     return [(p["name"], c) for p in pods for c in p["containers"]]
 
 
-def backlog(cluster, namespace, streams, tail):
-    """Each stream's last lines, merged by timestamp. A line without one keeps its place after the line before it."""
+def backlog(cluster, namespace, streams, tail, last=None):
+    """Each stream's last lines, merged by timestamp. A line without one keeps its place after the line before it.
+    last: filled with each stream's newest timestamp key, so following can skip what the backlog already showed."""
     per = max(tail // max(len(streams), 1), 20)
 
     def fetch(t):
@@ -54,6 +55,8 @@ def backlog(cluster, namespace, streams, tail):
             for i, line in enumerate(lines):
                 key = sort_key(line) or key
                 rows.append((key, i, t, line))
+            if last is not None:
+                last[t] = key
     rows.sort(key=lambda r: (r[0], r[2], r[1]))
     return notes + [("line", t[0], t[1], line) for _, _, t, line in rows]
 
@@ -70,20 +73,30 @@ def merged(cluster, namespace, kind, name, tail=500, follow=True):
         yield ("sys", f"Showing {MAX_STREAMS} of {len(found)} containers (LOG_MAX_STREAMS).")
     streams = found[:MAX_STREAMS]
     since = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    yield from backlog(cluster, namespace, streams, tail)
+    last = {}  # (pod, container) -> newest timestamp key shown; sinceTime is whole seconds, so it overlaps
+    yield from backlog(cluster, namespace, streams, tail, last)
     if not follow:
         return
 
     q, stop, live, seen, joined, resps = queue.Queue(), threading.Event(), set(), set(streams), set(), []
+    resume = {}  # a stream that ended while its pod lives on (a crash-looping container): sinceTime to re-attach from
 
-    def run(t, since_time, tail):
+    def run(t, since_time, tail, quiet=False):
+        shown = False
         try:
             for line in kube.log_lines(cluster, namespace, t[0], container=t[1], tail=tail, follow=True,
                                        since_time=since_time, on_open=resps.append):
                 if stop.is_set():
                     return
+                key = sort_key(line)
+                if key and t in last and key <= last[t]:  # ponytail: drops a same-instant line too; nanosecond stamps make that rare
+                    continue
+                if key:
+                    last[t] = key
+                shown = True
                 q.put(("line", t[0], t[1], line))
-            q.put(("sys", f"{t[0]} ended"))
+            if shown or not quiet:
+                q.put(("sys", f"{t[0]} ended"))
         except Exception as e:
             if "waiting to start" in str(e):  # ContainerCreating, ImagePullBackOff: try again on the next scan
                 q.put(("retry", t))
@@ -92,9 +105,9 @@ def merged(cluster, namespace, kind, name, tail=500, follow=True):
         finally:
             q.put(("done", t))
 
-    def start(t, since_time=None, tail=None):
+    def start(t, since_time=None, tail=None, quiet=False):
         live.add(t)
-        threading.Thread(target=run, args=(t, since_time, tail), daemon=True).start()
+        threading.Thread(target=run, args=(t, since_time, tail, quiet), daemon=True).start()
 
     for t in streams:
         start(t, since)
@@ -107,6 +120,9 @@ def merged(cluster, namespace, kind, name, tail=500, follow=True):
                 ev = None
             if ev and ev[0] == "done":
                 live.discard(ev[1])
+                if ev[1] in seen:  # let the rescan re-attach if the pod is still there (the container restarted)
+                    seen.discard(ev[1])
+                    resume[ev[1]] = (last[ev[1]][0] + "Z") if last.get(ev[1], ("",))[0] else datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             elif ev and ev[0] == "retry":
                 seen.discard(ev[1])
             elif ev:
@@ -118,10 +134,13 @@ def merged(cluster, namespace, kind, name, tail=500, follow=True):
             if now >= next_scan:
                 next_scan = now + RESCAN_SECONDS
                 for t in targets(cluster, namespace, kind, name) or []:
-                    if t not in seen and len(live) < MAX_STREAMS:
+                    if t not in seen and t not in live and len(live) < MAX_STREAMS:
                         seen.add(t)
-                        start(t, tail=100)
-                        joined.add(t)
+                        if t in resume:
+                            start(t, since_time=resume.pop(t), quiet=True)
+                        else:
+                            start(t, tail=100)
+                            joined.add(t)
             if now >= next_ping:  # an SSE comment, so a closed browser tab is noticed even when no pod is logging
                 next_ping = now + PING_SECONDS
                 yield ("ping",)
