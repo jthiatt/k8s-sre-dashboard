@@ -110,6 +110,7 @@ def test_keyboard_navigation(page, base_url):
     page.keyboard.press("l")
     expect(page).to_have_url(re.compile(r"#/logs/"))
     page.go_back()
+    expect(rows.first).to_be_visible()  # the view re-renders after going back
     page.keyboard.press("/")
     expect(page.locator('[data-filter="wl"]')).to_be_focused()
 
@@ -144,3 +145,119 @@ def test_security_flags_leaked_secrets_and_misconfigs(page, base_url, errors):
     expect(page.locator(".banner.secrets")).to_contain_text("AWS Secret Access Key")
     expect(page.locator("#tab")).to_contain_text("Configuration")
     assert errors == []
+
+
+def test_signed_in_user_shown(page, base_url):
+    go(page, base_url, "/")
+    expect(page.locator("#user")).to_be_visible()
+    expect(page.locator("#user")).not_to_have_text(re.compile("local:"))
+
+
+def test_expired_session_shows_sign_in(page, base_url):
+    page.route("**/api/clusters", lambda r: r.fulfill(status=401, content_type="application/json",
+                                                     body='{"error": "not signed in", "sign_in": "/oauth2/start"}'))
+    page.goto(f"{base_url}/#/")
+    link = page.get_by_role("link", name="Sign in")
+    expect(link).to_have_attribute("href", re.compile(r"^/oauth2/start\?rd=%2F%23%2F"))
+
+
+@pytest.fixture
+def actions_on(monkeypatch):
+    from dashboard import actions, auth, demo
+    monkeypatch.setattr(actions, "ENABLED", True)
+    monkeypatch.setattr(auth, "IN_CLUSTER", False)
+    demo.WRITES.clear()
+    return demo.WRITES
+
+
+def test_no_actions_unless_enabled(page, base_url):
+    go(page, base_url, "/w/staging/shop/Deployment/checkout")
+    expect(page.locator("[data-act]")).to_have_count(0)
+    page.locator("body").click(position={"x": 5, "y": 300})
+    page.keyboard.press("r")
+    expect(page.locator("dialog.confirm")).to_have_count(0)
+
+
+def test_restart_on_prod_needs_the_name_typed(page, base_url, errors, actions_on):
+    go(page, base_url, "/w/prod-us-east-1/shop/Deployment/checkout")
+    page.get_by_role("button", name="Restart").click()
+    dialog = page.locator("dialog.confirm")
+    expect(dialog).to_contain_text("prod-us-east-1")
+    expect(dialog).to_contain_text("shop")
+    ok = dialog.get_by_role("button", name="Restart")
+    expect(ok).to_be_disabled()
+    dialog.locator("#cf-name").fill("checkou")
+    expect(ok).to_be_disabled()
+    dialog.locator("#cf-name").fill("checkout")
+    ok.click()
+    expect(page.locator("#toast")).to_contain_text("Restarting Deployment shop/checkout (demo data: nothing was changed)")
+    assert actions_on[-1][:3] == ("prod-us-east-1", "PATCH", "/apis/apps/v1/namespaces/shop/deployments/checkout")
+    assert errors == []
+
+
+def test_scale_from_the_keyboard(page, base_url, actions_on):
+    go(page, base_url, "/workloads?ctx=staging")
+    page.locator("#wl").get_by_text("catalog", exact=True).first.wait_for()
+    page.locator('[data-filter="wl"]').fill("catalog")
+    page.locator("body").click(position={"x": 5, "y": 300})
+    page.keyboard.press("j")
+    page.keyboard.press("s")
+    dialog = page.locator("dialog.confirm")
+    expect(dialog.locator("#cf-name")).to_have_count(0)  # staging: a click is enough
+    dialog.locator("#cf-replicas").fill("5")
+    dialog.get_by_role("button", name="Scale").click()
+    expect(page.locator("#toast")).to_contain_text("to 5")
+    assert actions_on[-1][2].endswith("/deployments/catalog/scale") and actions_on[-1][3] == {"spec": {"replicas": 5}}
+
+
+def test_cancel_changes_nothing(page, base_url, actions_on):
+    go(page, base_url, "/w/staging/shop/Deployment/catalog?tab=pods")
+    page.locator("#tab").get_by_role("button", name="Delete").first.click()
+    page.locator("dialog.confirm").get_by_role("button", name="Cancel").click()
+    expect(page.locator("dialog.confirm")).to_have_count(0)
+    assert actions_on == []
+
+
+def test_delete_pod_from_the_keyboard(page, base_url, actions_on):
+    go(page, base_url, "/w/staging/shop/Deployment/catalog?tab=pods")
+    page.locator("#tab tr[data-href]").first.wait_for()
+    page.locator("body").click(position={"x": 5, "y": 300})
+    page.keyboard.press("j")
+    page.keyboard.press("d")
+    page.locator("dialog.confirm").get_by_role("button", name="Delete").click()
+    expect(page.locator("#toast")).to_contain_text("Deleted pod shop/catalog-")
+    assert actions_on[-1][1] == "DELETE"
+
+
+def test_argo_sync_and_rollback_rules(page, base_url, actions_on):
+    go(page, base_url, "/pipelines")
+    page.locator("#pipe tbody tr").first.wait_for()
+    import json, urllib.request
+    apps = json.load(urllib.request.urlopen(f"{base_url}/api/pipelines"))["apps"]
+    auto = next(a for a in apps if a["auto_sync"] and len(a["history"]) > 1)
+    go(page, base_url, f"/pipelines/{auto['cluster']}/{auto['name']}")
+    expect(page.get_by_text("Rollback is off while auto-sync is on")).to_be_visible()
+    expect(page.get_by_role("button", name="Roll back")).to_have_count(0)
+    page.get_by_role("button", name=re.compile("^Sync to")).click()
+    dialog = page.locator("dialog.confirm")
+    if dialog.locator("#cf-name").count():
+        dialog.locator("#cf-name").fill(auto["name"])
+    dialog.get_by_role("button", name="Sync").click()
+    expect(page.locator("#toast")).to_contain_text(f"Syncing {auto['name']}")
+    assert actions_on[-1][3]["operation"]["sync"]["revision"] == auto["target_revision"]
+
+
+def test_argo_rollback_on_a_manual_app(page, base_url, actions_on):
+    import json, urllib.request
+    apps = json.load(urllib.request.urlopen(f"{base_url}/api/pipelines"))["apps"]
+    app_ = next(a for a in apps if not a["auto_sync"] and any(h["revision"] != a["revision"] for h in a["history"]))
+    old = next(h for h in app_["history"] if h["revision"] != app_["revision"])
+    go(page, base_url, f"/pipelines/{app_['cluster']}/{app_['name']}")
+    page.get_by_role("button", name="Roll back").first.click()
+    dialog = page.locator("dialog.confirm")
+    expect(dialog).to_contain_text(old["revision"][:7])
+    if dialog.locator("#cf-name").count():
+        dialog.locator("#cf-name").fill(app_["name"])
+    dialog.get_by_role("button", name="Roll back").click()
+    expect(page.locator("#toast")).to_contain_text(f"Rolling {app_['name']} back to {old['revision'][:7]}")
+    assert actions_on[-1][3]["operation"]["sync"]["revision"] == old["revision"]

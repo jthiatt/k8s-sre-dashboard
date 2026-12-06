@@ -31,10 +31,14 @@ const store = {
 };
 const state = { cluster: store.get("cluster", ""), ns: store.get("ns", ""), filters: {}, sel: null };
 const cache = { workloads: null, clusters: null };
+let me = null;
+const meReady = fetch("/api/me").then((r) => r.ok ? r.json() : null).catch(() => null).then((m) => (me = m));
+const canAct = () => !!(me?.actions && me?.can_write);
 
 let navCtrl = new AbortController();  // aborted on navigation, so a slow view can't draw over the next one
 async function api(path) {
   const r = await fetch(path, { signal: navCtrl.signal });
+  if (r.status === 401) throw Object.assign(new Error("not signed in"), { signIn: (await r.json().catch(() => ({}))).sign_in || "/oauth2/start" });
   if (!r.ok) throw new Error(`${r.status}: ${(await r.text()).replace(/<[^>]+>/g, " ").trim().slice(0, 300)}`);
   return r.json();
 }
@@ -236,6 +240,8 @@ views.workload = async ([cluster, ns, kind, name], q) => {
     <div class="head"><div><h1 class="name">${name}</h1><p>${st(w.health)} <span class="muted">· ${readyText(w)}${w.batch?.schedule ? html` · <code>${w.batch.schedule}</code> · last success ${w.batch.last_success ? `${since(w.batch.last_success)} ago` : "never"}` : ` · up ${dur(w.age)}`}${w.argo_app ? ` · Argo app ${w.argo_app}` : ""}</span></p></div>
       <div class="filters">${firstBad ? html`<a class="btn primary" href="${logHref(cluster, ns, firstBad.name)}">View logs</a>` : ""}
         ${w.pods.length > 1 ? html`<a class="btn" href="${wlLogHref({ cluster, namespace: ns, kind, name })}">All pods' logs</a>` : ""}
+        ${canAct() && RESTARTABLE.includes(kind) ? actBtn("restart", { cluster, namespace: ns, kind, name }, "Restart", "r") : ""}
+        ${canAct() && SCALABLE.includes(kind) ? actBtn("scale", { cluster, namespace: ns, kind, name, replicas: w.desired }, "Scale", "s") : ""}
       ${w.runbooks.slice(0, 2).map((r) => html`<a class="btn" href="#/runbooks/${r.slug}">Runbook: ${r.title}</a>`)}</div></div>
     <dl class="figures">
       <div><dt>Restarts</dt><dd>${w.restarts}</dd></div>
@@ -267,7 +273,8 @@ views.workload = async ([cluster, ns, kind, name], q) => {
       { id: "node", label: "Node", opt: true, sort: (p) => p.node, cell: (p) => html`<span class="mono sub">${p.node}</span>` },
       { id: "age", label: "Age", cls: "num", opt: true, sort: (p) => p.age, cell: (p) => dur(p.age) },
       { id: "logs", label: "", cell: (p) => html`<a class="btn" href="${logHref(cluster, ns, p.name)}">Logs</a>
-        ${p.restarts ? html`<a class="btn" href="${logHref(cluster, ns, p.name)}${"?previous=1"}">Previous</a>` : ""}` },
+        ${p.restarts ? html`<a class="btn" href="${logHref(cluster, ns, p.name)}${"?previous=1"}">Previous</a>` : ""}
+        ${canAct() ? actBtn("delete-pod", { cluster, namespace: ns, name: p.name }, "Delete", "d") : ""}` },
     ], { empty: "No pods." }).set(w.pods.map((p) => ({ ...p, href: logHref(cluster, ns, p.name), logs: logHref(cluster, ns, p.name) }))),
     events: () => makeTable(el, [
       { id: "type", label: "Type", sort: (e) => e.type, cell: (e) => html`<span class="${e.type === "Warning" ? "reason-warn" : "muted"}">${e.type}</span>` },
@@ -288,7 +295,7 @@ views.workload = async ([cluster, ns, kind, name], q) => {
       <dt>Labels</dt><dd>${Object.entries(w.labels).map(([k, v]) => html`<div class="mono sub">${k}=${v}</div>`)}</dd>
       <dt>Conditions</dt><dd>${w.conditions.length ? w.conditions.map((c) => html`<div>${st(c.status === "True" ? "healthy" : "degraded", c.type)} <span class="muted">${c.message}</span></div>`) : "–"}</dd></dl>`),
   })[tab]?.();
-  return {};
+  return { target: { cluster, namespace: ns, kind, name, replicas: w.desired } };
 };
 
 function costPanel(w) {
@@ -355,8 +362,11 @@ function pipelinePanel(p) {
       <dt>Auto-sync</dt><dd>${p.auto_sync ? "on" : "off (manual sync)"}</dd>
       ${p.operation ? html`<dt>Last sync</dt><dd>${st(p.operation.phase === "Succeeded" ? "success" : p.operation.phase === "Running" ? "in_progress" : "failure", p.operation.phase)} <span class="muted">${since(p.operation.finished)} ago · ${p.operation.message}</span></dd>` : ""}
       <dt>Images</dt><dd>${p.images.map((i) => html`<div class="mono">${i}</div>`)}</dd></dl>
+      ${canAct() ? html`<div class="filters" style="margin-top:1rem">${actBtn("argo-sync", { cluster: p.cluster, namespace: p.namespace, name: p.name }, `Sync to ${p.target_revision}`)}</div>` : ""}
       <h3 style="margin:1.25rem 0 .5rem">Deploy history</h3>
-      <ol class="timeline">${p.history.map((h) => html`<li><span class="muted">${since(h.deployed)} ago</span><span class="mono">${short(h.revision)}${h.revision === p.revision ? html` <span class="muted">(current)</span>` : ""}</span></li>`)}</ol></div>
+      ${canAct() && p.auto_sync && p.history.length > 1 ? html`<p class="sub">Rollback is off while auto-sync is on: Argo CD would sync straight back to ${p.target_revision}. Revert in Git, or turn off auto-sync.</p>` : ""}
+      <ol class="timeline">${p.history.map((h) => html`<li><span class="muted">${since(h.deployed)} ago</span><span class="mono">${short(h.revision)}${h.revision === p.revision ? html` <span class="muted">(current)</span>` : ""}</span>
+        ${canAct() && !p.auto_sync && h.revision !== p.revision ? actBtn("argo-rollback", { cluster: p.cluster, namespace: p.namespace, name: p.name, history_id: h.id, revision: h.revision }, "Roll back") : ""}</li>`)}</ol></div>
     <div><h2 style="margin-bottom:.75rem">GitHub Actions${p.ci_repo ? html` · <a class="mono" href="https://github.com/${p.ci_repo}/actions" target="_blank" rel="noopener">${p.ci_repo}</a>` : ""}</h2>
       ${latestMain && latestMain.conclusion === "failure" && p.runs.find((r) => r.deployed) === latestMain ? html`<div class="banner err">The deployed build comes from a <strong>failed</strong> CI run. Check whether its image was ever pushed.</div>` : ""}
       ${p.runs.length ? html`<div class="table-wrap"><table><thead><tr><th>Run</th><th>Result</th><th class="opt">Branch</th><th class="num">Took</th><th class="num">When</th></tr></thead><tbody>
@@ -650,6 +660,7 @@ async function render() {
   navCtrl.abort();
   navCtrl = new AbortController();
   current = {};
+  await meReady;
   const [path, qs] = location.hash.slice(1).split("?");
   const q = new URLSearchParams(qs || "");
   const hit = routes.map(([re, name, nav]) => [path.match(re), name, nav]).find(([m]) => m);
@@ -665,7 +676,8 @@ async function render() {
     current = r || {};
     if (current.refresh) timer = setInterval(() => !document.hidden && current.refresh().catch(() => {}), 20000);
   } catch (e) {
-    if (my === seq && e.name !== "AbortError") draw(view, html`<div class="banner err" style="margin-top:1rem"><strong>Couldn't load this view.</strong> <span class="mono">${e.message}</span></div>`);
+    if (my === seq && e.signIn) draw(view, signInView(e.signIn));
+    else if (my === seq && e.name !== "AbortError") draw(view, html`<div class="banner err" style="margin-top:1rem"><strong>Couldn't load this view.</strong> <span class="mono">${e.message}</span></div>`);
   }
   document.title = `${name[0].toUpperCase()}${name.slice(1)} · SRE Dashboard`;
 }
@@ -763,7 +775,7 @@ $("#cmd").addEventListener("submit", (e) => {
 // ---------- global keys ----------
 document.addEventListener("keydown", (e) => {
   const typing = e.target.matches("input, select, textarea");
-  if (e.metaKey || e.ctrlKey || e.altKey) return;
+  if (e.metaKey || e.ctrlKey || e.altKey || document.querySelector("dialog[open]")) return;
   if (typing) {
     if (e.key === "Escape" && e.target !== input) e.target.blur();
     return;
@@ -788,8 +800,82 @@ document.addEventListener("keydown", (e) => {
   else if (e.key === "k" || e.key === "ArrowUp" && rows.length) { e.preventDefault(); move(-1); }
   else if (e.key === "Enter" && sel) location.hash = sel.dataset.href;
   else if (e.key === "l" && sel?.dataset.logs) location.hash = sel.dataset.logs;
+  else if ((e.key === "r" || e.key === "s") && canAct() && (rowWorkload(sel) || current.target)) act(e.key === "r" ? "restart" : "scale", rowWorkload(sel) || current.target);
+  else if (e.key === "d" && canAct() && rowPod(sel)) act("delete-pod", rowPod(sel));
   else if (e.key === "Escape" && location.hash.split("/").length > 2) history.back();
 });
+
+// ---------- actions (ACTIONS_ENABLED) ----------
+const RESTARTABLE = ["Deployment", "StatefulSet", "DaemonSet"], SCALABLE = ["Deployment", "StatefulSet"];
+const actBtn = (action, t, label, key) => html`<button class="btn${action === "delete-pod" ? " danger" : ""}" type="button" data-act="${action}" data-t="${JSON.stringify(t)}"${key ? html` title="${label} (${key})"` : ""}>${label}</button>`;
+const decodeHash = (h, re) => (h || "").match(re)?.slice(1).map(decodeURIComponent);
+const rowWorkload = (row) => { const m = decodeHash(row?.dataset.href, /^#\/w\/([^/]+)\/([^/]+)\/([^/]+)\/([^/?]+)$/); return m && { cluster: m[0], namespace: m[1], kind: m[2], name: m[3] }; };
+const rowPod = (row) => { const m = decodeHash(row?.dataset.href, /^#\/logs\/([^/]+)\/([^/]+)\/([^/?]+)$/); return m && { cluster: m[0], namespace: m[1], name: m[2] }; };
+view.addEventListener("click", (e) => { const b = e.target.closest("[data-act]"); if (b) { e.stopPropagation(); act(b.dataset.act, JSON.parse(b.dataset.t)); } });
+
+function toast(text, kind = "ok") {
+  const t = $("#toast");
+  t.textContent = text;
+  t.className = `toast ${kind}`;
+  t.hidden = false;
+  clearTimeout(toast.timer);
+  toast.timer = setTimeout(() => { t.hidden = true; }, kind === "err" ? 12000 : 5000);
+}
+
+// Ask before acting, naming the cluster, namespace and object; prod-looking clusters need the name typed.
+function confirmAction(action, t) {
+  const [verb, noun] = { restart: ["Restart", t.kind], scale: ["Scale", t.kind], "delete-pod": ["Delete", "pod"],
+    "argo-sync": ["Sync", "Argo CD app"], "argo-rollback": ["Roll back", "Argo CD app"] }[action];
+  const typed = new RegExp(me.prod_pattern, "i").test(t.cluster);
+  const d = document.createElement("dialog");
+  d.className = "confirm";
+  draw(d, html`<form method="dialog">
+    <h2>${verb} ${noun} ${t.name}?</h2>
+    <dl><dt>Cluster</dt><dd class="mono">${t.cluster}</dd><dt>Namespace</dt><dd class="mono">${t.namespace}</dd><dt>${noun}</dt><dd class="mono">${t.name}</dd>
+      ${action === "argo-rollback" ? html`<dt>To revision</dt><dd class="mono">${short(t.revision)}</dd>` : ""}</dl>
+    <p class="sub">${{ restart: "Every pod is replaced, a few at a time, as in a rollout.", "delete-pod": "Its controller creates a replacement.",
+      "argo-sync": "Argo CD applies what's in Git now.", "argo-rollback": "Argo CD deploys this earlier revision until the next sync.", scale: "" }[action]}</p>
+    ${action === "scale" ? html`<label class="field">Replicas <input id="cf-replicas" type="number" min="0" step="1" required value="${t.replicas ?? 1}"></label>` : ""}
+    ${typed ? html`<label class="field">${t.cluster} looks like production. Type <code>${t.name}</code> to confirm <input id="cf-name" autocomplete="off" spellcheck="false" required></label>` : ""}
+    <div class="actions"><button value="" formnovalidate class="ghost">Cancel</button><button value="ok" id="cf-ok" class="${action === "delete-pod" ? "danger" : ""}">${verb}</button></div>
+  </form>`);
+  document.body.appendChild(d);
+  const nameEl = $("#cf-name", d), okBtn = $("#cf-ok", d);
+  if (nameEl) { okBtn.disabled = true; nameEl.addEventListener("input", () => { okBtn.disabled = nameEl.value !== t.name; }); }
+  d.showModal();
+  ($("#cf-replicas", d) || nameEl || okBtn).focus();
+  return new Promise((resolve) => d.addEventListener("close", () => {
+    const ok = d.returnValue === "ok";
+    resolve(ok ? { confirm: nameEl?.value, replicas: $("#cf-replicas", d) ? Number($("#cf-replicas", d).value) : undefined } : null);
+    d.remove();
+  }));
+}
+
+async function act(action, t) {
+  if ((action === "restart" && !RESTARTABLE.includes(t.kind)) || (action === "scale" && !SCALABLE.includes(t.kind))) {
+    toast(`A ${t.kind} can't be ${action === "restart" ? "restarted" : "scaled"}.`, "err");
+    return;
+  }
+  const answer = await confirmAction(action, t);
+  if (!answer) return;
+  const r = await fetch(`/api/actions/${action}`, { method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ cluster: t.cluster, namespace: t.namespace, kind: t.kind, name: t.name, history_id: t.history_id, ...answer }) });
+  const b = await r.json().catch(() => ({ message: `${r.status} ${r.statusText}` }));
+  toast(b.message, r.ok ? "ok" : "err");
+  if (r.ok) { cache.workloads = null; render(); }
+}
+
+// ---------- who's signed in ----------
+const signInView = (url) => html`<div class="empty-state"><h1>Sign in to continue</h1>
+  <p class="muted">This dashboard is behind your single sign-on, and your session has expired or hasn't started.</p>
+  <a class="btn primary" href="${url}${url.includes("?") ? "&" : "?"}rd=${enc(location.pathname + location.hash)}">Sign in</a></div>`;
+meReady.then((me) => {
+  if (!me?.user) return;
+  const el = $("#user");
+  el.textContent = me.user.replace(/^local:/, "");
+  el.title = `${me.local ? "Local session (your kubeconfig)" : `Signed in as ${me.user}`}${me.groups.length ? `\nGroups: ${me.groups.join(", ")}` : ""}\n${me.can_write ? "Can make changes" : "Read-only"}`;
+  el.hidden = false;
+}).catch(() => {});
 
 // ---------- theme ----------
 const applyTheme = (t) => { if (t) document.documentElement.dataset.theme = t; else delete document.documentElement.dataset.theme; };

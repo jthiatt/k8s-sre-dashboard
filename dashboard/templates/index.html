@@ -18,6 +18,7 @@
     <input id="cmd-input" spellcheck="false" placeholder="workloads, logs checkout, runbook dns, ctx staging" aria-label="Command">
     <ul class="suggest" id="suggest" role="listbox" hidden></ul>
   </form>
+  <span class="user" id="user" hidden></span>
   <button class="icon-btn" id="theme" type="button" aria-label="Toggle light and dark theme" title="Theme"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a9 9 0 1 0 9 9 7 7 0 0 1-9-9z"/></svg></button>
   <button class="icon-btn" id="help-btn" type="button" aria-label="Keyboard shortcuts" title="Shortcuts (?)">?</button>
 </header>
@@ -32,6 +33,7 @@
   {% if demo %}<p class="demo-note">Demo data</p>{% endif %}
 </nav>
 <main id="view" tabindex="-1"></main>
+<div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 <dialog id="help">
   <h2>Keyboard</h2>
   <dl>
@@ -42,6 +44,7 @@
     <dt><kbd>Enter</kbd></dt><dd>Open the selected row</dd>
     <dt><kbd>l</kbd></dt><dd>Logs for the selected workload or pod</dd>
     <dt><kbd>Esc</kbd></dt><dd>Back out</dd>
+    <dt><kbd>r</kbd> <kbd>s</kbd> <kbd>d</kbd></dt><dd>Restart, scale the selected workload, delete the selected pod (when actions are on)</dd>
   </dl>
   <h2>Commands</h2>
   <dl>

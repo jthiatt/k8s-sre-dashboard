@@ -51,8 +51,8 @@ class ApiError(Exception):
         super().__init__(f"{status} {reason}: {body[:300].decode('utf-8', 'replace')}".strip())
 
 
-def _call(cluster, path, query, stream=False):
-    """GET path -> the raw urllib3 response (body not read yet). Raises ApiError on a non-2xx status."""
+def _call(cluster, path, query, stream=False, method="GET", body=None, content_type=None):
+    """Request path -> the raw urllib3 response (body not read yet). Raises ApiError on a non-2xx status."""
     if cluster not in clusters():
         raise NotFound(f"unknown cluster {cluster}")
     if cluster in _down and time.time() - _down[cluster][0] < DOWN_SECONDS:
@@ -60,8 +60,9 @@ def _call(cluster, path, query, stream=False):
     api = _client(cluster)
     # kubernetes client 37+ (new OpenAPI generator): build the request, then send it; call_api no longer raises on errors
     method, url, headers, body, post = api.param_serialize(
-        "GET", path, query_params=[(k, v) for k, v in query.items() if v not in (None, "")],
-        header_params={"Accept": "application/json"}, auth_settings=["BearerToken"])
+        method, path, query_params=[(k, v) for k, v in query.items() if v not in (None, "")],
+        header_params={"Accept": "application/json", **({"Content-Type": content_type} if content_type else {})},
+        body=body, auth_settings=["BearerToken"])
     from urllib3.exceptions import HTTPError
     try:
         resp = api.call_api(method, url, header_params=headers, body=body, post_params=post,
@@ -85,6 +86,18 @@ def get(cluster, path, **query):
         if e.status in (404, 503):  # 503: an aggregated API (metrics.k8s.io) that's registered but down
             return {}
         raise
+
+
+PATCH_TYPES = {"merge": "application/merge-patch+json", "strategic": "application/strategic-merge-patch+json"}
+
+
+def write(cluster, method, path, body=None, patch="merge"):
+    """PATCH/DELETE -> the API's JSON. Clears the read cache so the next page load shows the change."""
+    if DEMO:
+        return demo.write(cluster, method, path, body)
+    resp = _call(cluster, path, {}, method=method, body=body, content_type=PATCH_TYPES[patch] if body is not None else None)
+    _cache.clear()
+    return json.loads(resp.data or b"{}")
 
 
 def items(cluster, path, **query):

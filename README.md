@@ -45,7 +45,8 @@ docker run -p 127.0.0.1:8080:8080 -v ~/.kube/config:/kube/config:ro -e KUBECONFI
 Contexts that authenticate with an exec plugin (`aws eks get-token`, `gke-gcloud-auth-plugin`) need that CLI in the
 image, so on a laptop running it with `uv` is simpler.
 
-**The dashboard has no login.** It can read every pod's logs, so put it behind your SSO (for example oauth2-proxy) or keep it on localhost.
+**The dashboard has no login of its own.** It can read every pod's logs, so put it behind your SSO and turn on
+[sign-in](#sign-in-and-audit), or keep it on localhost.
 
 ### What each section needs
 
@@ -71,6 +72,13 @@ image, so on a laptop running it with `uv` is simpler.
 | `GITHUB_TOKEN` | – | read access to Actions on your repos; without it, public repos only at 60 requests/hour |
 | `SPLUNK_REALM`, `SPLUNK_API_TOKEN` | – | turns on Status; the other k8s-health status variables (`DETECTOR_MATCH`, `HISTORY_DAYS`, …) work too |
 | `LOG_MAX_STREAMS` | `20` | most containers one merged log follows at once (one thread each) |
+| `AUTH_PROXY` | off | `true`: trust the auth proxy's user header; requests without it get 401 |
+| `AUTH_USER_HEADERS` / `AUTH_GROUPS_HEADERS` | `X-Forwarded-Email,X-Auth-Request-Email` / `X-Forwarded-Groups,X-Auth-Request-Groups` | first header present wins |
+| `AUTH_SIGN_IN_URL` | `/oauth2/start` | where the UI sends you when you're not signed in (`?rd=` is added) |
+| `WRITE_ALLOW` | everyone signed in | emails and groups allowed to make changes, comma-separated |
+| `ACTIONS_ENABLED` | off | `true`: restart, scale, delete pod, Argo CD sync and rollback (see [Actions](#actions)) |
+| `PROD_CONTEXT_PATTERN` | `prod` | regex; on matching clusters an action needs the object's name typed |
+| `MAX_REPLICAS` | `100` | the most a scale action may set |
 | `RUNBOOKS_DIR` | `./runbooks` | mount a ConfigMap or git-sync your runbook repo here |
 
 ### CronJobs and Jobs
@@ -78,6 +86,59 @@ image, so on a laptop running it with `uv` is simpler.
 A CronJob is **degraded** when its last finished run failed, or when it hasn't succeeded for more than twice its
 usual interval (estimated from the gaps between its recent runs, plus 5 minutes). Its Jobs appear as runs on the
 CronJob, not as separate workloads. Batch pods only count toward cost while they're running.
+
+### Sign-in and audit
+
+Put an auth proxy in front (oauth2-proxy, an ingress `auth-url`, Google IAP…) and set `AUTH_PROXY=true`. The
+dashboard then takes the user from the proxy's header, shows it in the top bar, refuses API calls without it, and
+writes a JSON line to stdout for every change someone tries (allowed or denied):
+
+```json
+{"ts": "2026-12-05T21:40:31.286+00:00", "audit": true, "user": "ana@acme.io", "groups": ["sre"], "action": "restart",
+ "cluster": "prod-us-east-1", "namespace": "shop", "kind": "Deployment", "name": "checkout", "result": "ok"}
+```
+
+Who may change things: with `AUTH_PROXY`, signed-in users (or only `WRITE_ALLOW`); without it, on a laptop, you
+(audited as `local:<user>`, with your kubeconfig's permissions); without it in a pod, nobody.
+
+Only trust the header when the proxy is the only way in. Anyone who can reach the pod directly can send it, so
+limit the pod's ingress to your ingress controller with a NetworkPolicy. With the Helm chart and ingress-nginx:
+
+```yaml
+extraEnv:
+  - {name: AUTH_PROXY, value: "true"}
+  - {name: AUTH_SIGN_IN_URL, value: "https://auth.example.com/oauth2/start"}
+  - {name: WRITE_ALLOW, value: "sre@example.com"}       # a group, as your IdP names it
+ingress:
+  enabled: true
+  className: nginx
+  hosts: [sre.example.com]
+  annotations:
+    nginx.ingress.kubernetes.io/auth-url: https://auth.example.com/oauth2/auth
+    nginx.ingress.kubernetes.io/auth-signin: https://auth.example.com/oauth2/start?rd=$scheme://$host$escaped_request_uri
+    nginx.ingress.kubernetes.io/auth-response-headers: X-Auth-Request-Email,X-Auth-Request-Groups
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
+```
+
+oauth2-proxy only sends groups with `--set-xauthrequest` and a provider that returns them (`--oidc-groups-claim`).
+
+### Actions
+
+With `ACTIONS_ENABLED=true`, people [allowed to make changes](#sign-in-and-audit) can act on what they're looking at:
+
+| Action | Where | Key | Does |
+|---|---|---|---|
+| Restart | Deployment, StatefulSet, DaemonSet | `r` | `kubectl rollout restart` (bumps the pod template's `restartedAt`) |
+| Scale | Deployment, StatefulSet | `s` | sets replicas through the `scale` subresource |
+| Delete pod | a workload's Pods tab | `d` | its controller replaces it |
+| Sync | Argo CD app | | syncs to the target revision (sets the Application's `operation`, as the Argo CD API does) |
+| Roll back | Argo CD app, a deploy-history entry | | syncs to that revision. Refused while auto-sync is on, since Argo CD would undo it |
+
+Every action asks first, naming the cluster, namespace and object. On clusters matching `PROD_CONTEXT_PATTERN` you
+type the name to confirm (the API checks this too). Every attempt is written to the [audit log](#sign-in-and-audit).
+In a cluster, also apply [`deploy/rbac-actions.yaml`](deploy/rbac-actions.yaml): `patch` on workloads, their `scale`
+and Argo CD Applications, `delete` on pods, nothing else. Bind it per namespace with RoleBindings to limit where
+actions work.
 
 ### Merged logs
 
