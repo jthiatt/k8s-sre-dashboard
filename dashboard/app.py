@@ -5,7 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from flask import Flask, Response, abort, g, jsonify, render_template, request
 
-from dashboard import actions, auth, history, logs, misconfig, cost, kube, pipelines, runbooks, status, vulns, workloads
+from dashboard import actions, auth, explain, history, logs, misconfig, cost, kube, pipelines, runbooks, status, vulns, workloads
 
 app = Flask(__name__)
 pool = ThreadPoolExecutor(max_workers=16)
@@ -53,7 +53,33 @@ def who():
 @app.get("/api/me")
 def api_me():
     return jsonify({**g.identity, "auth_proxy": auth.AUTH_PROXY, "can_write": auth.can_write(g.identity),
-                    "actions": actions.ENABLED, "prod_pattern": actions.PROD.pattern})
+                    "actions": actions.ENABLED, "prod_pattern": actions.PROD.pattern, "explain": explain.ENABLED})
+
+
+@app.post("/api/explain")
+def api_explain():
+    """Claude's read on a failing workload, streamed as server-sent events: data {"text"} deltas, then `event: done`
+    with the rendered HTML. POST only, so a link or prefetch can't spend tokens."""
+    if not explain.ENABLED:
+        return jsonify({"error": "Set ANTHROPIC_API_KEY to turn on explanations."}), 404
+    if request.headers.get("Origin") not in (None, request.host_url.rstrip("/")):
+        abort(403)
+    b = request.get_json(silent=True)
+    if not isinstance(b, dict) or not all(isinstance(b.get(k), str) and b[k] for k in ("cluster", "namespace", "kind", "name")):
+        return jsonify({"error": "send JSON with cluster, namespace, kind and name"}), 400
+    snap = explain.snapshot(b["cluster"], b["namespace"], b["kind"], b["name"], b.get("pod") or None)
+    if snap is None:
+        abort(404)
+
+    def sse():
+        try:
+            for kind, data in explain.stream(snap):
+                yield (f"data: {json.dumps({'text': data})}\n\n" if kind == "text"
+                       else f"event: done\ndata: {json.dumps(data)}\n\n")
+        except Exception as e:  # rate limit, auth, refusal: show it in the panel
+            yield f"event: error\ndata: {json.dumps(f'{type(e).__name__}: {e}'[:400])}\n\n"
+
+    return Response(sse(), mimetype="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
 @app.post("/api/actions/<action>")

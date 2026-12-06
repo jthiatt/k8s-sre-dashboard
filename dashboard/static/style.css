@@ -376,3 +376,9 @@ dialog button:disabled { opacity: .45; cursor: not-allowed; }
 .seg a { padding: .35rem .7rem; color: var(--muted); text-decoration: none; font-size: .85rem; }
 .seg a + a { border-left: 1px solid var(--rule); }
 .seg a.on { background: var(--accent); color: var(--accent-ink); }
+
+.explain { margin: 1rem 0 1.25rem; border-left: 3px solid var(--accent); }
+.explain h2 { margin: 0 0 .5rem; font-size: 1rem; }
+.explain-body.streaming { white-space: pre-wrap; font-family: var(--mono); font-size: .85rem; color: var(--muted); }
+.explain-body h2 { font-size: .95rem; margin: 1rem 0 .35rem; }
+.explain-body code { overflow-wrap: anywhere; }
