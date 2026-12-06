@@ -94,3 +94,11 @@ tests:
           content: {name: GITSYNC_PASSWORD, valueFrom: {secretKeyRef: {name: git-creds, key: password}}}
       - contains: {path: "spec.template.spec.containers[0].env", content: {name: RUNBOOKS_DIR, value: "/app/runbooks:/runbooks/git/root/current/docs/runbooks"}}
       - contains: {path: "spec.template.spec.containers[0].volumeMounts", content: {name: runbooks-git, mountPath: /runbooks/git, readOnly: true}}
+  - it: sets ACTIONS_ENABLED only with actions.enabled
+    set:
+      actions.enabled: true
+    asserts:
+      - contains: {path: "spec.template.spec.containers[0].env", content: {name: ACTIONS_ENABLED, value: "true"}}
+  - it: leaves actions off by default
+    asserts:
+      - notContains: {path: "spec.template.spec.containers[0].env", content: {name: ACTIONS_ENABLED, value: "true"}}

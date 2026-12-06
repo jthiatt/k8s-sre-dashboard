@@ -83,6 +83,11 @@ ingress:
   hosts: []
   tls: []
 
+actions:
+  # -- Restart, scale, delete pod, Argo CD sync/rollback, resize, autoscale (ACTIONS_ENABLED). With rbac.create, also
+  # creates the write ClusterRole. Put the rest (AUTH_PROXY, WRITE_ALLOW, PROD_CONTEXT_PATTERN, ...) in extraEnv.
+  enabled: false
+
 # -- Cluster-wide read-only access (pods, logs, events, workloads, metrics, Trivy reports, Argo CD apps).
 # No Secrets. Set false to bring your own ClusterRole bound to serviceAccount.name.
 rbac:
