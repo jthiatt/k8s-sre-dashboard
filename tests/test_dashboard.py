@@ -22,7 +22,8 @@ def test_owner_strips_pod_template_hash():
                         "ownerReferences": [{"kind": "ReplicaSet", "name": "my-app-v2-7d9f8b6c5"}]}}
     assert workloads.owner(pod) == ("Deployment", "my-app-v2")
     assert workloads.owner({"metadata": {"ownerReferences": [{"kind": "StatefulSet", "name": "pg"}]}}) == ("StatefulSet", "pg")
-    assert workloads.owner({"metadata": {"ownerReferences": [{"kind": "Job", "name": "x"}]}}) is None
+    assert workloads.owner({"metadata": {"ownerReferences": [{"kind": "Job", "name": "x"}]}}) == ("Job", "x")
+    assert workloads.owner({"metadata": {"ownerReferences": [{"kind": "Node", "name": "n"}]}}) is None  # static pod
 
 
 def test_workloads_join_pods_metrics_and_health():
@@ -180,3 +181,37 @@ def test_newer_trivy_reports_classify_by_purl():
     titles = [s["title"] for s in vulns.remediation(report, report["vulnerabilities"])]
     assert any(t.startswith("Rebuild") and "ubuntu" in t for t in titles)
     assert "Upgrade github.com/containerd/containerd/v2 v2.4.1 to 2.4.2 in Go modules" in titles
+
+
+def test_a_limit_without_a_request_is_the_request():
+    spec = {"containers": [{"resources": {"limits": {"cpu": "200m", "memory": "500Mi"}}},
+                           {"resources": {"requests": {"cpu": "100m"}, "limits": {"cpu": "1", "memory": "1Gi"}}}]}
+    got = workloads.requests_limits(spec)
+    assert got["cpu_request"] == pytest.approx(0.3) and got["mem_request"] == 500 * 2**20 + 2**30
+    assert got["cpu_limit"] == pytest.approx(1.2)
+
+
+def test_dependabot_update_jobs_are_not_ci_runs(monkeypatch):
+    run = lambda i, event: {"id": i, "event": event, "status": "completed", "conclusion": "success", "head_sha": "abc",
+                            "created_at": "2026-12-01T00:00:00Z", "updated_at": "2026-12-01T00:01:00Z"}
+    rows = [run(i, "dynamic" if i % 2 else "push") for i in range(50)]
+    monkeypatch.setattr(pipelines, "github", lambda path: {"workflow_runs": rows})
+    got = pipelines.runs("me/real-ci")["runs"]
+    assert [r["id"] for r in got] == list(range(0, 40, 2))  # the dynamic ones dropped, capped at 20
+
+    # 30 Dependabot PR runs, then a main build: the main build still makes the list, after the newest 20
+    rows = [{**run(i, "pull_request"), "head_branch": "dependabot/x"} for i in range(30)] + [run(30, "push"), run(31, "push")]
+    got = pipelines.runs("me/busy-dependabot")["runs"]
+    assert len(got) == 21 and got[-1]["id"] == 30
+
+def test_runbooks_from_several_dirs_later_wins(tmp_path, monkeypatch):
+    from dashboard import runbooks
+    base, extra = tmp_path / "base", tmp_path / "extra"
+    base.mkdir(); extra.mkdir()
+    (base / "dns.md").write_text("# Built-in DNS\n")
+    (base / "nodes.md").write_text("# Nodes\n")
+    (extra / "dns.md").write_text("---\ntitle: Our DNS\n---\n# Our DNS\n")
+    monkeypatch.setattr(runbooks, "RUNBOOKS_DIRS", [base, extra, tmp_path / "missing"])
+    assert sorted(r["title"] for r in runbooks.search("")) == ["Nodes", "Our DNS"]
+    assert runbooks.get("dns")["title"] == "Our DNS" and runbooks.get("nodes")["title"] == "Nodes"
+    assert runbooks.get("../x") is None and runbooks.get("nope") is None

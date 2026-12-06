@@ -1,0 +1,103 @@
+{{- $secret := include "sre.secretName" . }}
+{{- $rb := .Values.runbooks }}
+{{- if and $rb.gitSync.enabled (not $rb.gitSync.repo) }}{{ fail "runbooks.gitSync.repo is required when runbooks.gitSync.enabled is true" }}{{ end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "sre.fullname" . }}
+  labels: {{- include "sre.labels" . | nindent 4 }}
+spec:
+  # One replica: API responses are cached in-process (one gunicorn worker), so more replicas multiply the
+  # load on the API server and the GitHub/Splunk rate limits.
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {{- include "sre.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "sre.selectorLabels" . | nindent 8 }}
+      annotations:
+        {{- if $rb.files }}
+        checksum/runbooks: {{ toJson $rb.files | sha256sum }}
+        {{- end }}
+        {{- with .Values.podAnnotations }}{{ toYaml . | nindent 8 }}{{ end }}
+    spec:
+      serviceAccountName: {{ include "sre.serviceAccountName" . }}
+      securityContext: {runAsNonRoot: true, runAsUser: 65534, runAsGroup: 65534, fsGroup: 65534, seccompProfile: {type: RuntimeDefault}}
+      {{- with .Values.nodeSelector }}
+      nodeSelector: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: dashboard
+          image: {{ printf "%s:%s" .Values.image.repository (.Values.image.tag | default .Chart.AppVersion) }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - {name: http, containerPort: 8080}
+          env:
+            - {name: CLUSTER_NAME, value: {{ required "clusterName is required" .Values.clusterName | quote }}}
+            - {name: COST_CPU_CORE_HOURLY, value: {{ .Values.cost.cpuCoreHourly | quote }}}
+            - {name: COST_MEM_GB_HOURLY, value: {{ .Values.cost.memGbHourly | quote }}}
+            - {name: RIGHTSIZE_HEADROOM, value: {{ .Values.cost.rightsizeHeadroom | quote }}}
+            - {name: RUNBOOKS_DIR, value: {{ include "sre.runbooksDir" . | quote }}}
+            {{- if .Values.splunk.realm }}
+            - {name: SPLUNK_REALM, value: {{ .Values.splunk.realm | quote }}}
+            {{- end }}
+            {{- if $secret }}
+            - name: GITHUB_TOKEN
+              valueFrom: {secretKeyRef: {name: {{ $secret }}, key: {{ .Values.secretKeys.githubToken }}, optional: true}}
+            - name: SPLUNK_API_TOKEN
+              valueFrom: {secretKeyRef: {name: {{ $secret }}, key: {{ .Values.secretKeys.splunkApiToken }}, optional: true}}
+            {{- end }}
+            {{- with .Values.extraEnv }}{{ toYaml . | nindent 12 }}{{ end }}
+          # gunicorn can take a while to boot on a busy node; don't let liveness kill it mid-start
+          startupProbe: {httpGet: {path: /healthz, port: http}, periodSeconds: 2, failureThreshold: 60}
+          readinessProbe: {httpGet: {path: /healthz, port: http}}
+          livenessProbe: {httpGet: {path: /healthz, port: http}}
+          securityContext: {readOnlyRootFilesystem: true, allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
+          resources: {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - {name: tmp, mountPath: /tmp}  # gunicorn's worker heartbeat files
+            {{- if or $rb.files $rb.existingConfigMap }}
+            - {name: runbooks-configmap, mountPath: /runbooks/configmap, readOnly: true}
+            {{- end }}
+            {{- if $rb.gitSync.enabled }}
+            - {name: runbooks-git, mountPath: /runbooks/git, readOnly: true}
+            {{- end }}
+        {{- if $rb.gitSync.enabled }}
+        - name: git-sync
+          image: {{ $rb.gitSync.image }}
+          args:
+            - --repo={{ $rb.gitSync.repo }}
+            - --ref={{ $rb.gitSync.ref }}
+            - --root=/runbooks/git/root  # a directory git-sync creates and owns; git refuses the volume root ("dubious ownership")
+            - --link=current
+            - --period={{ $rb.gitSync.period }}
+            - --depth=1
+          {{- with $rb.gitSync.existingSecret }}
+          env:
+            - name: GITSYNC_USERNAME
+              valueFrom: {secretKeyRef: {name: {{ . }}, key: username}}
+            - name: GITSYNC_PASSWORD
+              valueFrom: {secretKeyRef: {name: {{ . }}, key: password}}
+          {{- end }}
+          securityContext: {readOnlyRootFilesystem: true, allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
+          resources: {{- toYaml $rb.gitSync.resources | nindent 12 }}
+          volumeMounts:
+            - {name: runbooks-git, mountPath: /runbooks/git}
+            - {name: tmp, mountPath: /tmp}
+        {{- end }}
+      volumes:
+        - {name: tmp, emptyDir: {}}
+        {{- if or $rb.files $rb.existingConfigMap }}
+        - name: runbooks-configmap
+          configMap: {name: {{ $rb.existingConfigMap | default (printf "%s-runbooks" (include "sre.fullname" .)) }}}
+        {{- end }}
+        {{- if $rb.gitSync.enabled }}
+        - {name: runbooks-git, emptyDir: {}}
+        {{- end }}

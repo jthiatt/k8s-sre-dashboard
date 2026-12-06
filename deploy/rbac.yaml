@@ -1,5 +1,6 @@
 # Read-only access for the dashboard when it runs in a cluster (also a good model for a kubeconfig user).
 # No Secrets: nothing in the dashboard reads them.
+# The Helm chart (charts/k8s-sre-dashboard/templates/rbac.yaml) has the same rules: keep them in step.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -17,14 +18,23 @@ rules:
   - apiGroups: [apps]
     resources: [deployments, statefulsets, daemonsets]
     verbs: [list]
+  - apiGroups: [batch]
+    resources: [jobs, cronjobs]
+    verbs: [list]
   - apiGroups: [metrics.k8s.io]
     resources: [pods]
     verbs: [list]
   - apiGroups: [aquasecurity.github.io]
-    resources: [vulnerabilityreports]
+    resources: [vulnerabilityreports, configauditreports, exposedsecretreports]
     verbs: [list]
   - apiGroups: [argoproj.io]
     resources: [applications]
+    verbs: [list]
+  - apiGroups: [autoscaling.k8s.io]
+    resources: [verticalpodautoscalers]
+    verbs: [list]
+  - apiGroups: [autoscaling]
+    resources: [horizontalpodautoscalers]
     verbs: [list]
 ---
 apiVersion: rbac.authorization.k8s.io/v1

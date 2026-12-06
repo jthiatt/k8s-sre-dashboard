@@ -122,7 +122,7 @@ def _broken(cluster, name):
 
 @lru_cache(maxsize=None)
 def _world(cluster):
-    w = {k: [] for k in ("deployments", "statefulsets", "daemonsets", "pods", "metrics", "vulns", "apps")}
+    w = {k: [] for k in ("deployments", "statefulsets", "daemonsets", "cronjobs", "jobs", "pods", "metrics", "vulns", "audits", "secrets", "apps")}
     plural = {"Deployment": "deployments", "StatefulSet": "statefulsets", "DaemonSet": "daemonsets"}
     for ns, name, kind, n, cpu, mem, stack in CATALOG:
         if cluster == "staging" and name in ("payments",):
@@ -180,9 +180,101 @@ def _world(cluster):
                     "name": name, "usage": {"cpu": f"{int(cpu_req * load * r.uniform(0.7, 1.2) * 1e9)}n",
                                             "memory": f"{int(mem * min(load * r.uniform(0.9, 1.3), 0.99) * 1024)}Ki"}}]})
         w["vulns"].append(_vuln_report(cluster, ns, name, kind, pod_hash, image, stack))
+        w["audits"].append(_audit_report(ns, name, kind, pod_hash))
+        w["secrets"].append(_secret_report(cluster, ns, name, kind, pod_hash, image))
         if ns in APP_NAMESPACES:
             w["apps"].append(_argo_app(cluster, ns, name, image, broken))
+    _batch(cluster, w)
     return w
+
+
+# (namespace, name, schedule, minutes between runs, cpu, memory Mi)
+CRONJOBS = [("shop", "nightly-report", "0 2 * * *", 1440, "500m", 1024), ("data", "db-backup", "*/30 * * * *", 30, "250m", 256)]
+
+
+def _batch(cluster, w):
+    """CronJobs with their recent Jobs and pods, plus a finished one-off Job. nightly-report's last run failed in prod-us-east-1."""
+    def job(ns, name, image, cpu, mem, ago, took, failed, owner=None):
+        cond = {"type": "Failed", "status": "True", "reason": "BackoffLimitExceeded",
+                "message": "Job has reached the specified backoff limit"} if failed else {"type": "Complete", "status": "True"}
+        md = {"name": name, "namespace": ns, "creationTimestamp": _ts(ago), "labels": {"app.kubernetes.io/name": name.rsplit("-", 1)[0]}}
+        if owner:
+            md["ownerReferences"] = [{"kind": "CronJob", "name": owner}]
+        w["jobs"].append({"metadata": md, "spec": {"completions": 1, "backoffLimit": 2, "template": {"spec": {"containers": [
+            {"name": "main", "image": image, "resources": {"requests": {"cpu": cpu, "memory": f"{mem}Mi"}}}]}}},
+            "status": {"startTime": _ts(ago), "completionTime": None if failed else _ts(ago - took),
+                       "succeeded": 0 if failed else 1, "failed": 3 if failed else 0, "conditions": [cond]}})
+        state = {"terminated": {"reason": "Error" if failed else "Completed", "exitCode": 1 if failed else 0,
+                                "finishedAt": _ts(ago - took)}}
+        w["pods"].append({"metadata": {"name": f"{name}-{_sha(cluster, name)[:5]}", "namespace": ns,
+                                       "ownerReferences": [{"kind": "Job", "name": name}], "creationTimestamp": _ts(ago)},
+                          "spec": {"nodeName": "ip-10-0-12-40.ec2.internal", "containers": [{"name": "main", "image": image}]},
+                          "status": {"phase": "Failed" if failed else "Succeeded",
+                                     "containerStatuses": [{"name": "main", "ready": False, "restartCount": 0, "state": state, "image": image}]}})
+
+    for ns, name, schedule, every, cpu, mem in CRONJOBS:
+        image = f"ghcr.io/acme/{name}:{_sha('commit', name, 0)[:7]}"
+        broken = (cluster, name) == ("prod-us-east-1", "nightly-report")
+        runs = [(i * every * 60 + 600, i == 0 and broken) for i in range(3)]
+        last_ok = next(ago for ago, failed in runs if not failed)
+        w["cronjobs"].append({"metadata": {"name": name, "namespace": ns, "creationTimestamp": _ts(90 * 86400)},
+                              "spec": {"schedule": schedule, "suspend": False, "jobTemplate": {"spec": {"template": {"spec": {"containers": [
+                                  {"name": "main", "image": image, "resources": {"requests": {"cpu": cpu, "memory": f"{mem}Mi"}}}]}}}}},
+                              "status": {"lastScheduleTime": _ts(runs[0][0]), "lastSuccessfulTime": _ts(last_ok)}})
+        for ago, failed in runs:
+            job(ns, f"{name}-{29000000 - ago // 60}", image, cpu, mem, ago, 240 if name == "nightly-report" else 45, failed, owner=name)
+    job("shop", "migrate-orders-v42", f"ghcr.io/acme/checkout:{_sha('commit', 'checkout', 0)[:7]}", "250m", 512, 3 * 86400, 95, False)
+
+
+# (checkID, severity, title, remediation, message template). Every demo workload fails a seeded subset.
+AUDIT_CHECKS = [
+    ("KSV001", "MEDIUM", "Process can elevate its own privileges", "Set 'containers[].securityContext.allowPrivilegeEscalation' to 'false'.",
+     "Container '{c}' of {k} '{n}' should set 'securityContext.allowPrivilegeEscalation' to false"),
+    ("KSV003", "LOW", "Default capabilities: some containers do not drop all", "Add 'ALL' to containers[].securityContext.capabilities.drop.",
+     "Container '{c}' of {k} '{n}' should add 'ALL' to 'securityContext.capabilities.drop'"),
+    ("KSV011", "LOW", "CPU not limited", "Set a limit value under 'containers[].resources.limits.cpu'.",
+     "Container '{c}' of {k} '{n}' should set 'resources.limits.cpu'"),
+    ("KSV012", "MEDIUM", "Runs as root user", "Set 'containers[].securityContext.runAsNonRoot' to true.",
+     "Container '{c}' of {k} '{n}' should set 'securityContext.runAsNonRoot' to true"),
+    ("KSV014", "HIGH", "Root file system is not read-only", "Change 'containers[].securityContext.readOnlyRootFilesystem' to 'true'.",
+     "Container '{c}' of {k} '{n}' should set 'securityContext.readOnlyRootFilesystem' to true"),
+    ("KSV104", "MEDIUM", "Seccomp policies disabled", "Specify seccomp either by annotation or by seccomp profile type having allowed values as per pod security standards",
+     "container \"{c}\" of {k} \"{n}\" in \"{ns}\" namespace should specify a seccomp profile"),
+]
+PRIVILEGED = {"cilium", "splunk-otel-collector-agent"}  # DaemonSets that legitimately need the host, and get flagged for it
+
+
+def _audit_report(ns, name, kind, pod_hash):
+    r = _rng("audit", name)
+    picked = [c for c in AUDIT_CHECKS if r.random() < 0.6]
+    if name in PRIVILEGED:
+        picked += [("KSV017", "HIGH", "Privileged container", "Change 'containers[].securityContext.privileged' to 'false'.",
+                    "Container '{c}' of {k} '{n}' should set 'securityContext.privileged' to false"),
+                   ("KSV023", "MEDIUM", "hostPath volumes mounted", "Do not set 'spec.volumes[*].hostPath'.",
+                    "{k} '{n}' should not set 'spec.template.volumes.hostPath'")]
+    owner = ("ReplicaSet", f"{name}-{pod_hash}") if kind == "Deployment" else (kind, name)
+    checks = [{"checkID": i, "severity": sv, "title": t, "remediation": fix, "success": False, "category": "Kubernetes Security Check",
+               "description": t + ".", "messages": [msg.format(c=name, k=owner[0], n=owner[1], ns=ns)]} for i, sv, t, fix, msg in picked]
+    checks.append({"checkID": "KSV020", "severity": "LOW", "title": "Runs with UID <= 10000", "success": True})
+    return {"metadata": {"name": f"{owner[0].lower()}-{owner[1]}", "namespace": ns,
+                         "labels": {"trivy-operator.resource.kind": owner[0], "trivy-operator.resource.name": owner[1],
+                                    "trivy-operator.resource.namespace": ns}},
+            "report": {"updateTimestamp": _ts(r.randint(3600, 86400)), "checks": checks}}
+
+
+def _secret_report(cluster, ns, name, kind, pod_hash, image):
+    """payments shipped a .env with live-looking AWS keys in its image."""
+    found = [{"target": "/app/.env", "ruleID": "aws-access-key-id", "category": "AWS", "severity": "CRITICAL", "title": "AWS Access Key ID",
+              "match": "AWS_ACCESS_KEY_ID=********************"},
+             {"target": "/app/.env", "ruleID": "aws-secret-access-key", "category": "AWS", "severity": "CRITICAL", "title": "AWS Secret Access Key",
+              "match": "AWS_SECRET_ACCESS_KEY=****************************************"}] if name == "payments" else []
+    owner = ("ReplicaSet", f"{name}-{pod_hash}") if kind == "Deployment" else (kind, name)
+    registry, _, rest = image.partition("/")
+    repo, _, tag = rest.rpartition(":")
+    return {"metadata": {"name": f"{owner[0].lower()}-{owner[1]}-{name}", "namespace": ns,
+                         "labels": {"trivy-operator.resource.kind": owner[0], "trivy-operator.resource.name": owner[1],
+                                    "trivy-operator.resource.namespace": ns, "trivy-operator.container.name": name}},
+            "report": {"registry": {"server": registry}, "artifact": {"repository": repo, "tag": tag}, "secrets": found}}
 
 
 def _vuln_report(cluster, ns, name, kind, pod_hash, image, stack):
@@ -228,23 +320,78 @@ def _argo_app(cluster, ns, name, image, broken):
                        "history": list(reversed(history))}}
 
 
+WRITES = []  # demo actions are recorded, not applied: the demo world is generated, not stored
+
+
+def write(cluster, method, path, body=None):
+    if cluster not in CLUSTERS:
+        raise KeyError(cluster)
+    WRITES.append((cluster, method, path, body))
+    return {}
+
+
 def get(cluster, path, **query):
     if cluster not in CLUSTERS:
         raise KeyError(cluster)
     w = _world(cluster)
-    if path.startswith("/apis/apps/v1/"):
+    if path.startswith(("/apis/apps/v1/", "/apis/batch/v1/")):
         return {"items": w[path.rsplit("/", 1)[1]]}
     if path == "/api/v1/pods":
         return {"items": w["pods"]}
     if path == "/apis/metrics.k8s.io/v1beta1/pods":
         return {"items": w["metrics"]}
+    if path.endswith("/configauditreports"):
+        return {"items": w["audits"]}
+    if path.endswith("/exposedsecretreports"):
+        return {"items": w["secrets"]}
     if path.endswith("/vulnerabilityreports"):
         return {"items": w["vulns"]}
     if path.endswith("/applications"):
         return {"items": w["apps"]}
     if path.endswith("/events"):
         return {"items": _events(cluster, path.split("/")[4])}
+    if path == "/apis/autoscaling.k8s.io/v1":
+        return {"resources": [{"name": "verticalpodautoscalers"}]}
+    if path.endswith("/verticalpodautoscalers"):
+        return {"items": _vpas(cluster)}
+    if path.endswith("/horizontalpodautoscalers"):
+        return {"items": _hpas(cluster)}
     return {}
+
+
+def _hpas(cluster):
+    """web-frontend scales on CPU with room to spare; api-gateway is pinned at its maximum."""
+    out = []
+    for name, mn, mx, util, at_max in (("web-frontend", 2, 8, 64, False), ("api-gateway", 1, 3, 96, True)):
+        d = next((d for d in _world(cluster)["deployments"] if d["metadata"]["name"] == name), None)
+        if not d:
+            continue
+        n = mx if at_max else d["spec"]["replicas"]
+        conds = [{"type": "AbleToScale", "status": "True", "reason": "ReadyForNewScale"},
+                 {"type": "ScalingActive", "status": "True", "reason": "ValidMetricFound"},
+                 {"type": "ScalingLimited", "status": "True" if at_max else "False", "reason": "TooManyReplicas" if at_max else "DesiredWithinRange",
+                  "message": "the desired replica count is more than the maximum replica count" if at_max else ""}]
+        out.append({"metadata": {"name": name, "namespace": "shop"},
+                    "spec": {"scaleTargetRef": {"apiVersion": "apps/v1", "kind": "Deployment", "name": name}, "minReplicas": mn, "maxReplicas": mx,
+                             "metrics": [{"type": "Resource", "resource": {"name": "cpu", "target": {"type": "Utilization", "averageUtilization": 70}}}]},
+                    "status": {"currentReplicas": n, "desiredReplicas": n,
+                               "currentMetrics": [{"type": "Resource", "resource": {"name": "cpu", "current": {"averageUtilization": util}}}], "conditions": conds}})
+    return out
+
+
+def _vpas(cluster):
+    """VPAs in recommend-only mode for a few services, with targets from their usage (catalog: well under its requests)."""
+    out = []
+    for name, cpu, mem in (("catalog", "180m", "310Mi"), ("search", "420m", "1100Mi"), ("checkout", "650m", "1.2Gi")):
+        if not any(d["metadata"]["name"] == name for d in _world(cluster)["deployments"]):
+            continue
+        rec = {"containerName": name, "target": {"cpu": cpu, "memory": mem}, "lowerBound": {"cpu": "100m", "memory": "200Mi"},
+               "upperBound": {"cpu": "1", "memory": "2Gi"}, "uncappedTarget": {"cpu": cpu, "memory": mem}}
+        out.append({"metadata": {"name": name, "namespace": "shop"},
+                    "spec": {"targetRef": {"apiVersion": "apps/v1", "kind": "Deployment", "name": name}, "updatePolicy": {"updateMode": "Off"}},
+                    "status": {"recommendation": {"containerRecommendations": [rec]},
+                               "conditions": [{"type": "RecommendationProvided", "status": "True"}]}})
+    return out
 
 
 def _events(cluster, ns):
@@ -255,6 +402,12 @@ def _events(cluster, ns):
         cs = p["status"]["containerStatuses"][0]
         reason = (cs["state"].get("waiting") or {}).get("reason")
         obj = {"kind": "Pod", "name": p["metadata"]["name"]}
+        if "terminated" in cs["state"]:  # batch pods: the Job records why it gave up
+            if cs["state"]["terminated"]["reason"] == "Error":
+                job = p["metadata"]["ownerReferences"][0]["name"]
+                out.append({"type": "Warning", "reason": "BackoffLimitExceeded", "message": "Job has reached the specified backoff limit",
+                            "count": 1, "involvedObject": {"kind": "Job", "name": job}, "lastTimestamp": cs["state"]["terminated"]["finishedAt"], "metadata": {}})
+            continue
         ev = lambda t, rsn, msg, n, ago: out.append({"type": t, "reason": rsn, "message": msg, "count": n,
                                                       "involvedObject": obj, "lastTimestamp": _ts(ago), "metadata": {}})
         if reason == "CrashLoopBackOff":
@@ -350,7 +503,11 @@ OOM = ["{ts} WARN  [main] c.a.checkout.CacheWarmer : warming price cache: 2,400,
        "{ts} INFO  [main] Terminating due to java.lang.OutOfMemoryError (-XX:+ExitOnOutOfMemoryError)"]
 
 
-def log_lines(cluster, namespace, pod, container=None, tail=500, follow=False):
+def r_count(pod):
+    return _rng("rows", pod).randint(1_000, 90_000)
+
+
+def log_lines(cluster, namespace, pod, container=None, tail=500, follow=False, since_time=None):
     stack = next((s for ns, n, *_, s in CATALOG if pod.startswith(n + "-") and ns == namespace), "default")
     svc = pod.split("-")[0]
     p = next((p for p in _world(cluster)["pods"] if p["metadata"]["name"] == pod), None)
@@ -358,12 +515,27 @@ def log_lines(cluster, namespace, pod, container=None, tail=500, follow=False):
         yield f'Error from server (BadRequest): container "{svc}" in pod "{pod}" is waiting to start: trying and failing to pull image'
         return
     crash = p and (p["status"]["containerStatuses"][0]["state"].get("waiting") or {}).get("reason") == "CrashLoopBackOff"
+    done = p and p["status"]["containerStatuses"][0]["state"].get("terminated")
+    if since_time and (crash or done):  # nothing new after the backlog: the container isn't running
+        return
+    if done:  # a finished batch pod: a short, complete log
+        end = datetime.fromisoformat(done["finishedAt"].replace("Z", "+00:00"))
+        stamp = lambda s: (end - timedelta(seconds=s)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        yield f"{stamp(240)} INFO starting {svc} job"
+        yield f"{stamp(200)} INFO connecting to postgres.data.svc:5432"
+        if done["reason"] == "Error":
+            yield f"{stamp(31)} ERROR query canceled: statement timeout after 30000ms (daily_orders_rollup)"
+            yield f"{stamp(30)} ERROR {svc} failed: exit status 1"
+        else:
+            yield f"{stamp(5)} INFO wrote {r_count(pod)} rows"
+            yield f"{stamp(0)} INFO done"
+        return
     r = _rng("logs", pod)
     templates = LOG_TEMPLATES.get(stack, LOG_TEMPLATES["default"])
     line = lambda t, ts: t.format(ts=ts.strftime("%Y-%m-%dT%H:%M:%S.") + f"{ts.microsecond // 1000:03d}Z", svc=svc,
                                   n=r.randint(1, 12), ms=r.randint(3, 900 if r.random() < 0.1 else 120), id=r.randint(1000, 99999))
     now = datetime.now(timezone.utc)
-    count = min(int(tail or 500), 2000)
+    count = 0 if since_time else min(int(tail or 500), 2000)
     gaps = [r.uniform(0.2, 3) for _ in range(count)]
     for i in range(count):
         ts = now - timedelta(seconds=sum(gaps[i:]))
@@ -378,3 +550,159 @@ def log_lines(cluster, namespace, pod, container=None, tail=500, follow=False):
     while follow:
         time.sleep(r.uniform(0.3, 1.5))
         yield line(r.choice(templates) if r.random() > 0.03 else "{ts} ERROR timeout after {ms}ms calling payments", datetime.now(timezone.utc))
+
+
+def opencost(cluster, window):
+    """OpenCost /allocation/compute (aggregate=namespace,controllerKind,controller, accumulate=false) for the demo
+    world: usage swings with the time of day and week around today's sample, so the trend and averages look real."""
+    import math
+    from dashboard import cost, workloads  # here, not at the top: kube imports demo
+    hourly, n = window == "1d", {"1d": 24, "7d": 7, "30d": 30}[window]
+    hours = 1 if hourly else 24
+    now = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+    if not hourly:
+        now = now.replace(hour=0)
+    steps = []
+    for i in range(n):
+        start = now - timedelta(hours=hours * (n - i))
+        step = {}
+        for w in workloads.workloads(cluster):
+            if w["kind"] in ("CronJob", "Job"):
+                continue
+            r = _rng("oc", cluster, w["name"], i)
+            swing = 1 + 0.35 * math.sin((start.hour if hourly else start.weekday()) / (24 if hourly else 7) * 2 * math.pi) + r.uniform(-0.1, 0.1)
+            growth = 0.85 + 0.15 * i / max(n - 1, 1)
+            cpu_used, mem_used = w["cpu"] * swing * growth, w["memory"] * (0.9 + 0.1 * swing) * growth
+            cpu, mem = max(w["cpu_request"], cpu_used), max(w["mem_request"], mem_used)
+            cpu_cost, ram_cost = cpu * hours * cost.CPU_HOURLY, mem / 2**30 * hours * cost.MEM_HOURLY
+            step[f'{w["namespace"]}/{w["kind"].lower()}/{w["name"]}'] = {
+                "properties": {"cluster": cluster, "namespace": w["namespace"], "controllerKind": w["kind"].lower(), "controller": w["name"]},
+                "window": {"start": start.strftime("%Y-%m-%dT%H:%M:%SZ"), "end": (start + timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%SZ")},
+                "minutes": hours * 60, "cpuCores": cpu, "cpuCoreHours": cpu * hours, "cpuCoreRequestAverage": w["cpu_request"],
+                "cpuCoreUsageAverage": cpu_used, "cpuCost": cpu_cost, "ramBytes": mem, "ramByteHours": mem * hours,
+                "ramByteRequestAverage": w["mem_request"], "ramByteUsageAverage": mem_used, "ramCost": ram_cost,
+                "totalCost": cpu_cost + ram_cost}
+        steps.append(step)
+    return {"code": 200, "data": steps}
+
+
+# ---------- a GitOps repo for fix pull requests (acme/gitops): one Kustomize overlay per app and cluster ----------
+GITOPS = {"branches": {}, "prs": []}
+
+
+def _gitops_files():
+    files = {}
+    for c in CLUSTERS:
+        for a in _world(c)["apps"]:
+            src, imgs = a["spec"].get("source") or {}, (a.get("status") or {}).get("summary", {}).get("images") or []
+            entries = "".join(f"  - name: {i.rsplit(':', 1)[0]}\n    newTag: \"{i.rsplit(':', 1)[1]}\"\n" for i in imgs if ":" in i.rsplit("/", 1)[-1])
+            files[src.get("path", "").strip("/") + "/kustomization.yaml"] = (
+                "apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nresources:\n  - ../../base\n"
+                f"images:\n{entries}")
+    return files
+
+
+def gitops(method, path, body=None):
+    """Enough of the GitHub API for gitops.py: contents, refs, pulls. Writes are recorded, nothing leaves the process."""
+    import base64
+    route, _, query = path.partition("?")
+    ref = dict(p.split("=", 1) for p in query.split("&") if "=" in p).get("ref", "main")
+    main = GITOPS["branches"].setdefault("main", _gitops_files())
+    if method == "GET" and route.endswith("/gitops"):
+        return {"default_branch": "main"}
+    if method == "GET" and "/git/ref/heads/" in route:
+        b = route.rsplit("/heads/", 1)[1]
+        return {"object": {"sha": f"{b}-head"}} if b in GITOPS["branches"] else None
+    if method == "GET" and "/contents/" in route:
+        files, p = GITOPS["branches"].get(ref, main), route.split("/contents/", 1)[1].strip("/")
+        if p in files:
+            return {"path": p, "sha": f"blob-{abs(hash(files[p]))}", "content": base64.b64encode(files[p].encode()).decode()}
+        kids = sorted({f[len(p) + 1:].split("/")[0] for f in files if f.startswith(p + "/")})
+        return [{"name": n, "type": "file" if f"{p}/{n}" in files else "dir"} for n in kids] or None
+    if method == "POST" and route.endswith("/git/refs"):
+        GITOPS["branches"][body["ref"].removeprefix("refs/heads/")] = dict(main)
+        return {}
+    if method == "PUT" and "/contents/" in route:
+        GITOPS["branches"][body["branch"]][route.split("/contents/", 1)[1]] = base64.b64decode(body["content"]).decode()
+        return {}
+    if method == "POST" and route.endswith("/pulls"):
+        n = 100 + len(GITOPS["prs"])
+        GITOPS["prs"].insert(0, {"number": n, "title": body["title"], "html_url": f"https://github.com/acme/gitops/pull/{n}", "body": body["body"],
+                                 "created_at": datetime.now(timezone.utc).isoformat(), "state": "open", "merged_at": None,
+                                 "merge_commit_sha": None, "head": {"ref": body["head"]}, "base": {"ref": body["base"]}})
+        return GITOPS["prs"][0]
+    if method == "GET" and route.endswith("/pulls"):
+        return GITOPS["prs"]
+    raise KeyError(f"demo GitHub doesn't do {method} {route}")
+
+
+# ---------- traffic (Hubble) ----------
+# (source, destination, port, requests/s, 5xx ratio, latency ms, drop reason) inside namespace shop; "world:host" is outside
+TRAFFIC = [("world:203.0.113.7", "web-frontend", 443, 18, 0, 0, None), ("web-frontend", "api-gateway", 8080, 20, 0.003, 25, None),
+           ("api-gateway", "catalog", 8080, 12, 0, 40, None), ("api-gateway", "search", 8080, 6, 0, 120, None),
+           ("api-gateway", "checkout", 8080, 3, 0.02, 180, None), ("api-gateway", "auth", 8080, 8, 0, 10, None),
+           ("checkout", "payments", 8080, 1.5, 0.04, 300, None), ("payments", "world:api.stripe.com", 443, 1.5, 0, 0, None),
+           ("search", "payments", 8080, 0.3, 0, 0, "POLICY_DENIED"), ("notifications", "world:smtp.sendgrid.net", 587, 0.4, 0, 0, None)]
+
+
+def _traffic_edges(cluster):
+    have = {d["metadata"]["name"] for d in _world(cluster)["deployments"] if d["metadata"]["namespace"] == "shop"}
+    ok = lambda n: n.startswith("world:") or n in have
+    edges = [e for e in TRAFFIC if ok(e[0]) and ok(e[1])]
+    return edges + [(n, "kube-system/coredns", 53, 0.5, 0, 2, None) for n in sorted(have) if n != "coredns"]
+
+
+def _ep(n, pod_seq):
+    if n.startswith("world:"):
+        return {"ext": "world", "name": n[6:] if not n[6].isdigit() else "world", "ip": n[6:] if n[6].isdigit() else "198.51.100.20"}
+    ns, name = n.split("/") if "/" in n else ("shop", n)
+    return {"ns": ns, "name": name, "kind": "Deployment", "pod": f"{name}-7d9f8-{'abcde'[pod_seq % 5]}x{pod_seq % 7}"}
+
+
+def flows(cluster, namespace, workload=None, history=0, now=None):
+    """One second of made-up flows (or `history` flows spread over the past) in the shape hubble.normalize gives."""
+    now = now or time.time()
+    edges = [e for e in _traffic_edges(cluster) if namespace in ("shop" if "/" not in e[0] else e[0].split("/")[0],
+                                                                   "shop" if "/" not in e[1] else e[1].split("/")[0])]
+    if workload:
+        edges = [e for e in edges if workload in (e[0].split("/")[-1], e[1].split("/")[-1])]
+    total = sum(e[3] for e in edges) or 1
+    span = max(1.0, history / total / 2) if history else 1.0
+    out = []
+    for src, dst, port, rps, err, ms, drop in edges:
+        for _ in range(int(rps * span) + (random.random() < rps * span % 1)):
+            t, seq = now - random.random() * span, random.randrange(100)
+            s, d = _ep(src, seq), _ep(dst, seq // 3)
+            proto = "UDP" if port == 53 else "TCP"
+            base = {"t": t, "src": s, "dst": d, "proto": proto, "port": port, "reply": False}
+            if drop:
+                out.append({**base, "verdict": "DROPPED", "drop": drop, "summary": "TCP Flags: SYN", "flags": ["SYN"]})
+                continue
+            if port == 53:
+                q = f"{'smtp.internal.acme' if src == 'notifications' and random.random() < 0.3 else 'payments.shop.svc.cluster.local'}."
+                rcode = 3 if q.startswith("smtp.internal") else 0
+                out.append({**base, "verdict": "FORWARDED", "summary": f"DNS Query {q} A", "dns": {"query": q, "rcode": 0, "type": "REQUEST"}})
+                out.append({**base, "t": t + 0.002, "src": d, "dst": s, "reply": True, "verdict": "FORWARDED",
+                            "summary": f"DNS Answer {'NXDOMAIN' if rcode else 'A'} {q}", "dns": {"query": q, "rcode": rcode, "type": "RESPONSE"}})
+            elif port == 8080:
+                path = random.choice(["/api/v1/items", "/api/v1/cart", "/healthz", "/api/v1/orders"])
+                code = 503 if random.random() < err else 200
+                lat = round(random.expovariate(1 / ms), 1)
+                out.append({**base, "verdict": "FORWARDED", "summary": f"HTTP/1.1 GET http://{d['name']}{path}",
+                            "http": {"method": "GET", "url": f"http://{d['name']}{path}", "code": None, "ms": None, "type": "REQUEST"}})
+                out.append({**base, "t": t + lat / 1000, "src": d, "dst": s, "reply": True, "verdict": "FORWARDED",
+                            "summary": f"HTTP/1.1 {code} {lat:.0f}ms (GET http://{d['name']}{path})",
+                            "http": {"method": "GET", "url": f"http://{d['name']}{path}", "code": code, "ms": lat, "type": "RESPONSE"}})
+            else:
+                out.append({**base, "verdict": "FORWARDED", "summary": "TCP Flags: ACK, PSH", "flags": ["ACK"]})
+    out.sort(key=lambda f: f["t"])
+    return out[-history:] if history else out
+
+
+def traffic_metrics(cluster, namespace):
+    if namespace != "shop":
+        return []
+    key = lambda n: _ep(n, 0)["name"] if n.startswith("world:") else n if "/" in n else f"shop/{n}"
+    return [{"from": key(s), "to": key(d), "rps": rps if port == 8080 else 0.0, "errors_rps": round(rps * err, 3) if port == 8080 else 0.0,
+             "p95_ms": round(ms * 3, 1) if port == 8080 else None, "drops_ps": rps if drop else 0.0, "drop_reasons": {drop: rps} if drop else {}}
+            for s, d, port, rps, err, ms, drop in _traffic_edges(cluster)]

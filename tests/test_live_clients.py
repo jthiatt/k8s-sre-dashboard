@@ -130,3 +130,16 @@ def test_app_without_github_repo_explains_annotation():
     app = {"cluster": "c", "name": "x", "revision": "abc", "images": [], "history": [], "ci_repo": None}
     p = pipelines.pipeline(app)
     assert "sre-dashboard/ci-repo" in p["ci_error"] and p["runs"] == []
+
+
+def test_write_sends_patch_type_and_clears_cache(live, monkeypatch):
+    client = live(Resp(200, b'{"kind": "Scale"}'))
+    sent = {}
+    client.param_serialize = lambda method, path, query_params=None, header_params=None, body=None, **kw: (
+        sent.update(method=method, path=path, headers=header_params, body=body) or (method, "https://x" + path, {}, None, []))
+    kube._cache["k"] = (0, 1)
+    assert kube.write("c1", "PATCH", "/apis/apps/v1/namespaces/a/deployments/b/scale", {"spec": {"replicas": 2}}) == {"kind": "Scale"}
+    assert sent["headers"]["Content-Type"] == "application/merge-patch+json" and sent["body"] == {"spec": {"replicas": 2}}
+    assert kube._cache == {}
+    live(Resp(200, b""))
+    assert kube.write("c1", "DELETE", "/api/v1/namespaces/a/pods/p") == {}

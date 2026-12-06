@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>SRE Dashboard</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M12 2l8.66 5v10L12 22l-8.66-5V7z' fill='%2300d1c1'/%3E%3C/svg%3E">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap">
   <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
@@ -17,6 +18,7 @@
     <input id="cmd-input" spellcheck="false" placeholder="workloads, logs checkout, runbook dns, ctx staging" aria-label="Command">
     <ul class="suggest" id="suggest" role="listbox" hidden></ul>
   </form>
+  <span class="user" id="user" hidden></span>
   <button class="icon-btn" id="theme" type="button" aria-label="Toggle light and dark theme" title="Theme"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a9 9 0 1 0 9 9 7 7 0 0 1-9-9z"/></svg></button>
   <button class="icon-btn" id="help-btn" type="button" aria-label="Keyboard shortcuts" title="Shortcuts (?)">?</button>
 </header>
@@ -28,25 +30,39 @@
   <a href="#/pipelines" data-nav="pipelines"><kbd>4</kbd>Pipelines</a>
   <a href="#/status" data-nav="status"><kbd>5</kbd>Status</a>
   <a href="#/runbooks" data-nav="runbooks"><kbd>6</kbd>Runbooks</a>
+  <a href="#/traffic" data-nav="traffic"><kbd>7</kbd>Traffic</a>
   {% if demo %}<p class="demo-note">Demo data</p>{% endif %}
 </nav>
 <main id="view" tabindex="-1"></main>
+<aside id="chat" class="chat" aria-label="Troubleshooting chat" hidden>
+  <header><strong>Ask Claude</strong> <span id="chat-ctx" class="sub mono"></span>
+    <button id="chat-clear" class="btn ghost" type="button" title="Start over">Clear</button>
+    <button id="chat-close" class="btn ghost" type="button" aria-label="Close chat">✕</button></header>
+  <div id="chat-log" class="chat-log" aria-live="polite"></div>
+  <form id="chat-form"><textarea id="chat-text" rows="2" placeholder="Why is checkout restarting? Anything degraded in prod?" aria-label="Your question"></textarea>
+    <button class="btn primary">Ask</button></form>
+  <p class="sub">Claude reads the cluster and runbooks; changes only run when you approve them.</p>
+</aside>
+<div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 <dialog id="help">
   <h2>Keyboard</h2>
   <dl>
     <dt><kbd>:</kbd></dt><dd>Command line</dd>
     <dt><kbd>/</kbd></dt><dd>Filter the current table</dd>
-    <dt><kbd>0</kbd>–<kbd>6</kbd></dt><dd>Jump to a section</dd>
+    <dt><kbd>0</kbd>–<kbd>7</kbd></dt><dd>Jump to a section</dd>
     <dt><kbd>j</kbd> <kbd>k</kbd></dt><dd>Move through rows</dd>
     <dt><kbd>Enter</kbd></dt><dd>Open the selected row</dd>
     <dt><kbd>l</kbd></dt><dd>Logs for the selected workload or pod</dd>
     <dt><kbd>Esc</kbd></dt><dd>Back out</dd>
+    <dt><kbd>c</kbd></dt><dd>Ask Claude to troubleshoot (when on)</dd>
+    <dt><kbd>r</kbd> <kbd>s</kbd> <kbd>d</kbd></dt><dd>Restart, scale the selected workload, delete the selected pod (when actions are on)</dd>
   </dl>
   <h2>Commands</h2>
   <dl>
     <dt><code>wl [text]</code></dt><dd>Workloads, filtered</dd>
     <dt><code>logs &lt;pod or workload&gt;</code></dt><dd>Open logs</dd>
     <dt><code>rb &lt;query&gt;</code></dt><dd>Search runbooks</dd>
+    <dt><code>chat [question]</code></dt><dd>Ask Claude</dd>
     <dt><code>ctx &lt;cluster|all&gt;</code></dt><dd>Switch cluster</dd>
     <dt><code>ns &lt;namespace|all&gt;</code></dt><dd>Switch namespace</dd>
     <dt><code>cost</code> <code>sec</code> <code>pipe</code> <code>status</code></dt><dd>Sections</dd>

@@ -1,0 +1,78 @@
+suite: secret, runbooks ConfigMap, RBAC, ingress
+set:
+  clusterName: prod-us
+tests:
+  - it: creates no Secret without inline tokens, or with an existing Secret
+    template: templates/secret.yaml
+    asserts:
+      - hasDocuments: {count: 0}
+  - it: does not create a Secret when existingSecret is set
+    template: templates/secret.yaml
+    set:
+      existingSecret: tokens
+      github.token: ignored
+    asserts:
+      - hasDocuments: {count: 0}
+  - it: puts only the tokens given in its Secret
+    template: templates/secret.yaml
+    set:
+      splunk.apiToken: abc
+    asserts:
+      - equal: {path: 'stringData["splunk-api-token"]', value: abc}
+      - notExists: {path: 'stringData["github-token"]'}
+  - it: makes a ConfigMap from runbook files
+    template: templates/runbooks-configmap.yaml
+    set:
+      runbooks.files:
+        payments.md: "# Payments"
+    asserts:
+      - equal: {path: 'data["payments.md"]', value: "# Payments"}
+  - it: rejects runbook files that aren't Markdown
+    template: templates/runbooks-configmap.yaml
+    set:
+      runbooks.files:
+        notes.txt: x
+    asserts:
+      - failedTemplate: {errorPattern: "must end in .md"}
+  - it: grants read-only access and never Secrets
+    template: templates/rbac.yaml
+    documentIndex: 0
+    asserts:
+      - isKind: {of: ClusterRole}
+      - notContains: {path: rules, content: {apiGroups: [""], resources: [secrets]}, any: true}
+      - contains: {path: rules, content: {apiGroups: [batch], resources: [jobs, cronjobs], verbs: [list]}}
+  - it: binds the role to the chart's ServiceAccount in the release namespace
+    template: templates/rbac.yaml
+    documentIndex: 1
+    release:
+      namespace: tools
+    asserts:
+      - equal: {path: "subjects[0].namespace", value: tools}
+  - it: skips RBAC when told to
+    template: templates/rbac.yaml
+    set:
+      rbac.create: false
+    asserts:
+      - hasDocuments: {count: 0}
+  - it: has no Ingress by default
+    template: templates/ingress.yaml
+    asserts:
+      - hasDocuments: {count: 0}
+  - it: needs a host for the Ingress
+    template: templates/ingress.yaml
+    set:
+      ingress.enabled: true
+    asserts:
+      - failedTemplate: {errorPattern: "ingress.hosts needs at least one host"}
+  - it: adds an Ingress with the oauth2-proxy annotations
+    template: templates/ingress.yaml
+    set:
+      ingress.enabled: true
+      ingress.className: nginx
+      ingress.hosts: [sre.example.com]
+      ingress.annotations:
+        nginx.ingress.kubernetes.io/auth-url: https://auth.example.com/oauth2/auth
+    asserts:
+      - equal: {path: spec.ingressClassName, value: nginx}
+      - equal: {path: "spec.rules[0].host", value: sre.example.com}
+      - equal: {path: "metadata.annotations['nginx.ingress.kubernetes.io/auth-url']", value: https://auth.example.com/oauth2/auth}

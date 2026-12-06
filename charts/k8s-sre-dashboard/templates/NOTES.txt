@@ -1,0 +1,15 @@
+The dashboard for {{ .Values.clusterName }} is starting.
+{{- if .Values.ingress.enabled }}
+
+Open: http{{ if .Values.ingress.tls }}s{{ end }}://{{ first .Values.ingress.hosts }}
+{{- else }}
+
+It has no login, so it is only reachable inside the cluster. To open it:
+
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "sre.fullname" . }} 8080:{{ .Values.service.port }}
+  open http://localhost:8080
+{{- end }}
+{{- if not .Values.splunk.realm }}
+
+Status page: off (set splunk.realm and a Splunk API token to turn it on).
+{{- end }}

@@ -9,13 +9,15 @@ like k9s, in a browser.
 | Section | Shows | Source |
 |---|---|---|
 | **Overview** | What needs attention now: degraded workloads, active incidents, critical CVEs; per-cluster health, usage and cost | everything below |
-| **Workloads** | Deployments, StatefulSets, DaemonSets per cluster: readiness, restarts, CPU/memory used vs requested, pods, events | Kubernetes API, metrics-server |
-| **Cost** | Monthly estimate per workload, namespace and cluster; idle spend; rightsizing suggestions | requests + live usage × your prices |
-| **Security** | Image CVEs per workload, ranked by risk, with remediation steps ordered by what each one clears | [Trivy Operator](https://aquasecurity.github.io/trivy-operator/) `VulnerabilityReport`s |
+| **Workloads** | Deployments, StatefulSets, DaemonSets, CronJobs and Jobs per cluster: readiness, restarts, CPU/memory used vs requested, pods, events; a CronJob's recent runs and whether it's overdue | Kubernetes API, metrics-server |
+| **Cost** | Monthly cost per workload, namespace and cluster over 1, 7 or 30 days, with trends; idle spend; rightsizing from p95 | [OpenCost](https://www.opencost.io/), Prometheus, or requests + live usage × your prices |
+| **Security** | Image CVEs per workload, ranked by risk, with remediation steps ordered by what each one clears; failed Kubernetes security checks (root, privileged, no limits, hostPath…) with their fixes; secrets baked into images | [Trivy Operator](https://aquasecurity.github.io/trivy-operator/) `VulnerabilityReport`s, `ConfigAuditReport`s, `ExposedSecretReport`s |
 | **Pipelines** | Argo CD sync/health/history per app, joined to the GitHub Actions runs that built what's deployed | Argo CD `Application`s, GitHub API |
 | **Status** | The [k8s-health](https://github.com/jthiatt/k8s-health) status page: each service's state, 30-day uptime, incidents | Splunk Observability Cloud |
+| **Explain** | On a failing workload or pod, Claude reads its logs, events and last deploy and says what's wrong and what to do | Claude API (`ANTHROPIC_API_KEY`) |
+| **Chat** | Ask Claude to troubleshoot; it investigates with read-only tools, follows runbooks, and proposes fixes you approve | Claude API (`ANTHROPIC_API_KEY`) |
 | **Runbooks** | Searchable Markdown runbooks, linked from status services and from pod failure states | `runbooks/*.md` |
-| **Logs** | Live-tailing pod logs with regex filter, errors-only, previous container, download | Kubernetes API |
+| **Logs** | Live-tailing pod logs, one pod or every pod of a workload merged by timestamp; regex filter, errors-only, previous container, download | Kubernetes API |
 
 ## Try it
 
@@ -42,10 +44,35 @@ In a pod, it uses its ServiceAccount: apply [`deploy/rbac.yaml`](deploy/rbac.yam
 docker run -p 127.0.0.1:8080:8080 -v ~/.kube/config:/kube/config:ro -e KUBECONFIG=/kube/config ghcr.io/jthiatt/k8s-sre-dashboard:edge
 ```
 
+### In the cluster, with Helm
+
+```bash
+helm install sre oci://ghcr.io/jthiatt/charts/k8s-sre-dashboard -n sre --create-namespace \
+  --set clusterName=prod-us-east-1
+kubectl -n sre port-forward svc/sre-k8s-sre-dashboard 8080:80
+```
+
+One replica with a read-only ClusterRole (no Secrets), non-root and a read-only filesystem. Common values:
+
+| Value | |
+|---|---|
+| `clusterName` | required; the name shown for this cluster |
+| `cost.cpuCoreHourly`, `cost.memGbHourly` | your prices |
+| `existingSecret` | Secret with `github-token` and/or `splunk-api-token` (or set `github.token` / `splunk.apiToken` inline) |
+| `splunk.realm` | turns on the Status page |
+| `runbooks.files` | your runbooks as `name.md: <markdown>`; a built-in with the same name is replaced |
+| `runbooks.existingConfigMap` | or a ConfigMap of `*.md` files |
+| `runbooks.gitSync.enabled`, `.repo`, `.subPath` | or keep a runbook repo synced by a git-sync sidecar |
+| `ingress.enabled` | off by default; [`values.yaml`](charts/k8s-sre-dashboard/values.yaml) has an oauth2-proxy example. Don't expose it without SSO |
+
+See [`values.yaml`](charts/k8s-sre-dashboard/values.yaml) for the rest. The chart shows the cluster it runs in;
+for several clusters, run it on a laptop with your kubeconfig (above) or install it in each cluster.
+
 Contexts that authenticate with an exec plugin (`aws eks get-token`, `gke-gcloud-auth-plugin`) need that CLI in the
 image, so on a laptop running it with `uv` is simpler.
 
-**The dashboard has no login.** It can read every pod's logs, so put it behind your SSO (for example oauth2-proxy) or keep it on localhost.
+**The dashboard has no login of its own.** It can read every pod's logs, so put it behind your SSO and turn on
+[sign-in](#sign-in-and-audit), or keep it on localhost.
 
 ### What each section needs
 
@@ -53,8 +80,10 @@ image, so on a laptop running it with `uv` is simpler.
 |---|---|---|
 | Workloads | read access to pods, events, apps/v1 | – |
 | Usage, efficiency | [metrics-server](https://github.com/kubernetes-sigs/metrics-server) | shows "no metrics"; cost uses requests only |
+| Cost history, trends | `OPENCOST_URL` and/or `PROMETHEUS_URL` | one live sample, with a note saying so |
 | Security | Trivy Operator in the cluster | "not scanned" |
 | Pipelines | Argo CD Applications in the cluster; `GITHUB_TOKEN` for CI runs | apps without CI history |
+| Traffic | Cilium with Hubble Relay, `HUBBLE_RELAY_URL`; Hubble metrics in `PROMETHEUS_URL` for 5-minute rates | the section says how to configure it; edge details without 5-minute numbers |
 | Status | `SPLUNK_REALM`, `SPLUNK_API_TOKEN` (API, read) and the k8s-health agents | a setup note |
 
 ### Configuration
@@ -68,9 +97,222 @@ image, so on a laptop running it with `uv` is simpler.
 | `COST_CPU_CORE_HOURLY` | `0.031611` | your blended price per core-hour (default: OpenCost's) |
 | `COST_MEM_GB_HOURLY` | `0.004237` | price per GiB-hour |
 | `RIGHTSIZE_HEADROOM` | `1.3` | suggested request = usage × this |
+| `OPENCOST_URL` | – | OpenCost's API (`http://opencost.opencost:9003`), or `context=url,context=url` for one per cluster |
+| `HUBBLE_RELAY_URL` | in a pod: `hubble-relay.kube-system.svc:80` | Hubble Relay's gRPC address (plaintext), same per-cluster form as `PROMETHEUS_URL` |
+| `TRAFFIC_MAX_STREAMS` | `20` | live Traffic streams open at once (each holds a relay connection) |
+| `PROMETHEUS_URL` | – | Prometheus with cAdvisor metrics (`http://prometheus-server.monitoring`), same per-cluster form |
+| `HISTORY_CACHE_SECONDS` | `600` | how long OpenCost/Prometheus results are reused |
 | `GITHUB_TOKEN` | – | read access to Actions on your repos; without it, public repos only at 60 requests/hour |
 | `SPLUNK_REALM`, `SPLUNK_API_TOKEN` | – | turns on Status; the other k8s-health status variables (`DETECTOR_MATCH`, `HISTORY_DAYS`, …) work too |
-| `RUNBOOKS_DIR` | `./runbooks` | mount a ConfigMap or git-sync your runbook repo here |
+| `LOG_MAX_STREAMS` | `20` | most containers one merged log follows at once (one thread each) |
+| `AUTH_PROXY` | off | `true`: trust the auth proxy's user header; requests without it get 401 |
+| `AUTH_USER_HEADERS` / `AUTH_GROUPS_HEADERS` | `X-Forwarded-Email,X-Auth-Request-Email` / `X-Forwarded-Groups,X-Auth-Request-Groups` | first header present wins |
+| `AUTH_SIGN_IN_URL` | `/oauth2/start` | where the UI sends you when you're not signed in (`?rd=` is added) |
+| `WRITE_ALLOW` | everyone signed in | emails and groups allowed to make changes, comma-separated |
+| `ACTIONS_ENABLED` | off | `true`: restart, scale, delete pod, Argo CD sync and rollback (see [Actions](#actions)) |
+| `PROD_CONTEXT_PATTERN` | `prod` | regex; on matching clusters an action needs the object's name typed |
+| `MAX_REPLICAS` | `100` | the most a scale action may set |
+| `ANTHROPIC_API_KEY` | – | turns on **Explain this** (see [Explain with Claude](#explain-with-claude)) |
+| `EXPLAIN_MODEL` / `EXPLAIN_LOG_LINES` | `claude-opus-5-5` / `120` | model, and log lines per container sent |
+| `CHAT_MAX_TOOL_CALLS` / `CHAT_MAX_TOKENS` | `40` / `600000` | per-conversation limits for the troubleshooting chat |
+| `MAX_CPU` / `MAX_MEMORY` | `16` / `64Gi` | per-container ceilings for Resize |
+| `GITOPS_TOKEN` | `GITHUB_TOKEN` | token with contents and pull-request write access to your GitOps repos, for fix pull requests |
+| `DASHBOARD_URL` | – | this dashboard's URL, linked from fix pull requests |
+| `RUNBOOKS_DIR` | `./runbooks` | one or more directories separated by `:`; a later directory's file replaces an earlier one's with the same name |
+
+### CronJobs and Jobs
+
+A CronJob is **degraded** when its last finished run failed, or when it hasn't succeeded for more than twice its
+usual interval (estimated from the gaps between its recent runs, plus 5 minutes). Its Jobs appear as runs on the
+CronJob, not as separate workloads. Batch pods only count toward cost while they're running.
+
+### Sign-in and audit
+
+Put an auth proxy in front (oauth2-proxy, an ingress `auth-url`, Google IAP…) and set `AUTH_PROXY=true`. The
+dashboard then takes the user from the proxy's header, shows it in the top bar, refuses API calls without it, and
+writes a JSON line to stdout for every change someone tries (allowed or denied):
+
+```json
+{"ts": "2026-12-05T21:40:31.286+00:00", "audit": true, "user": "ana@acme.io", "groups": ["sre"], "action": "restart",
+ "cluster": "prod-us-east-1", "namespace": "shop", "kind": "Deployment", "name": "checkout", "result": "ok"}
+```
+
+Who may change things: with `AUTH_PROXY`, signed-in users (or only `WRITE_ALLOW`); without it, on a laptop, you
+(audited as `local:<user>`, with your kubeconfig's permissions); without it in a pod, nobody.
+
+Only trust the header when the proxy is the only way in. Anyone who can reach the pod directly can send it, so
+limit the pod's ingress to your ingress controller with a NetworkPolicy. With the Helm chart and ingress-nginx:
+
+```yaml
+extraEnv:
+  - {name: AUTH_PROXY, value: "true"}
+  - {name: AUTH_SIGN_IN_URL, value: "https://auth.example.com/oauth2/start"}
+  - {name: WRITE_ALLOW, value: "sre@example.com"}       # a group, as your IdP names it
+ingress:
+  enabled: true
+  className: nginx
+  hosts: [sre.example.com]
+  annotations:
+    nginx.ingress.kubernetes.io/auth-url: https://auth.example.com/oauth2/auth
+    nginx.ingress.kubernetes.io/auth-signin: https://auth.example.com/oauth2/start?rd=$scheme://$host$escaped_request_uri
+    nginx.ingress.kubernetes.io/auth-response-headers: X-Auth-Request-Email,X-Auth-Request-Groups
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
+```
+
+oauth2-proxy only sends groups with `--set-xauthrequest` and a provider that returns them (`--oidc-groups-claim`).
+
+### Actions
+
+With `ACTIONS_ENABLED=true`, people [allowed to make changes](#sign-in-and-audit) can act on what they're looking at:
+
+| Action | Where | Key | Does |
+|---|---|---|---|
+| Restart | Deployment, StatefulSet, DaemonSet | `r` | `kubectl rollout restart` (bumps the pod template's `restartedAt`) |
+| Scale | Deployment, StatefulSet | `s` | sets replicas through the `scale` subresource |
+| Delete pod | a workload's Pods tab | `d` | its controller replaces it |
+| Sync | Argo CD app | | syncs to the target revision (sets the Application's `operation`, as the Argo CD API does) |
+| Roll back | Argo CD app, a deploy-history entry | | syncs to that revision. Refused while auto-sync is on, since Argo CD would undo it |
+| Update image | Deployment, StatefulSet, DaemonSet (workload page, Security) | | sets one container's image (`kubectl set image`), optionally requiring non-root; shows the rollout with a **Roll back** button. Refused when an Argo CD app with auto-sync manages it: change the image in Git instead |
+| Resize | Deployment, StatefulSet, DaemonSet (Resources tab) | | sets one container's CPU and memory requests and limits; see [Resizing](#resizing) |
+| Autoscale | Deployment, StatefulSet (Resources tab) | | creates or changes the workload's HPA, or removes it; see [Autoscaling](#autoscaling) |
+| VPA | same | | creates, changes the mode of, or removes the workload's VerticalPodAutoscaler |
+| Open fix PR | Argo CD-managed workload (workload page, Security) | | a pull request in the app's Git repo that changes the image; see [Fix pull requests](#fix-pull-requests) |
+
+Every action asks first, naming the cluster, namespace and object. On clusters matching `PROD_CONTEXT_PATTERN` you
+type the name to confirm (the API checks this too). Every attempt is written to the [audit log](#sign-in-and-audit).
+In a cluster, also apply [`deploy/rbac-actions.yaml`](deploy/rbac-actions.yaml): `patch` on workloads, their `scale`
+and Argo CD Applications, `delete` on pods, nothing else. Bind it per namespace with RoleBindings to limit where
+actions work.
+
+### Resizing
+
+A workload's **Resources** tab shows, per container, the CPU and memory requests and limits next to peak usage, with
+up to two recommendations:
+- **From usage:** peak usage (p95 when Prometheus history is configured) × `RIGHTSIZE_HEADROOM`; memory limit equal to
+  the request; no CPU limit, since it throttles. After an OOMKill, usage stops at the limit, so the memory limit goes
+  up by half.
+- **From the VPA:** its target, when a VerticalPodAutoscaler covers the workload.
+
+**Apply…** opens Resize pre-filled; **Edit…** starts from the current values. The dialog shows the monthly cost change
+and warns about a memory limit below peak use (OOM), a CPU limit close to peak use (throttling), and a limit below
+its request. Afterwards a banner tracks the rollout, with **Roll back the sizes**. Resize is refused where Argo CD
+auto-sync would revert it: change those in Git.
+
+With the VPA installed (`autoscaling.k8s.io`), the tab can create one in **Off** mode (recommend only, the default),
+switch it to Initial, Recreate or Auto, or remove it. Auto and Recreate are refused alongside an HPA on CPU or memory,
+since the two would fight. Without the VPA, the tab says so and uses the dashboard's own numbers. The chat can
+propose a resize (e.g. more memory for an OOMKilled container) or a VPA, and you can adjust the numbers when
+approving.
+
+### Autoscaling
+
+The Resources tab also shows the workload's HorizontalPodAutoscaler: current replicas against min and max, each
+metric's current and target utilization, and any condition that's failing. The Workloads list shows the HPA range
+under Ready and marks one **at max**, which means it wants more replicas than it's allowed.
+
+**Autoscale…** creates an `autoscaling/v2` HPA (min, max up to `MAX_REPLICAS`, a CPU target and an optional memory
+target, as % of the request); **Change…** edits it and **Stop autoscaling…** removes it, leaving replicas where they
+are. Autoscale is refused when a container has no request for the metric (utilization can't be measured) and beside
+a VPA in Auto or Recreate mode. For an Argo CD app it reminds you to drop `spec.replicas` from Git (or ignore it), so a
+sync doesn't fight the HPA. Scale still works on an autoscaled workload, but warns that the HPA will change it back.
+The chat can propose autoscale, e.g. a higher max for an HPA stuck at its limit.
+
+### Fix pull requests
+
+For a workload deployed by Argo CD, the lasting fix for a vulnerable image is a change in Git: a patch on the cluster
+would be reverted by auto-sync, or drift from Git otherwise. **Open fix PR…** finds where the image is set under the
+Application's source path:
+- **Kustomize:** the `images:` entry (`newTag`, `newName`, `digest`), in the overlay or the bases it pulls in
+- **Helm:** `repository` and `tag` in the Application's value files (or `values.yaml`)
+- **Plain manifests:** the container's `image:`
+
+It only proceeds when there's exactly one place to change; otherwise it says where it looked. The confirmation
+shows the repo, the file, the one-line diff and the CVEs fixed before anything is written. The dashboard then edits
+that one value as text (comments and formatting stay), commits it to a new `sre-dashboard/…` branch from the
+tracked branch, and opens a pull request listing the CVEs and who asked. It never pushes to the tracked branch and
+never merges.
+
+The workload's Pipeline tab and the Pipelines page list these pull requests: open, merged and waiting for a sync,
+or deployed (Argo CD synced the merge commit). The troubleshooting chat proposes a fix PR instead of **Update image**
+for Argo-managed workloads. Needs `GITOPS_TOKEN` (or `GITHUB_TOKEN`) with contents and pull-request write access to
+the repo. GitHub only; a Helm chart installed from a chart repository can't be changed this way.
+
+### Explain with Claude
+
+With `ANTHROPIC_API_KEY` set, degraded or down workloads and pods that aren't running get an **Explain this** button.
+The dashboard sends Claude one bounded snapshot:
+- the workload's status, replicas, resources and conditions
+- its pods' states and recent events
+- the failing pod's last 120 log lines, for the current and the previous container
+- its last Argo CD sync and CI run
+- the runbooks that match
+
+It never sends Secrets or environment variables (the dashboard doesn't read them), and log values that look like
+credentials (`password=…`, `Authorization: Bearer …`) are masked. The answer streams in as likely cause, evidence
+(quoted lines), next steps and runbook links. It's kept per pod and restart count, so clicking again costs nothing
+until the pod restarts. The fixed instructions are marked for prompt caching. A request Claude's safety checks
+decline is retried on Anthropic's recommended fallback model (`fallbacks: "default"`).
+
+Explanations are a starting point; check the quoted evidence before acting.
+
+### Troubleshooting chat
+
+Press <kbd>c</kbd>, or type `:chat why is checkout restarting?`, to open a chat about whatever you're viewing (it
+starts with that cluster, namespace and workload). Claude investigates with read-only tools:
+- cluster overview and workload lists
+- one workload's status, pods, events, cost, and its last Argo CD sync and CI run
+- pod logs (bounded, credentials masked)
+- recent deploys, Trivy findings, the status page
+- runbook search and full runbooks
+
+It looks for a matching runbook before proposing a fix, cites the log lines and events it relied on, and offers to
+draft a runbook when none matches. No tool can read Secrets or environment variables.
+
+With a definite root cause, Claude can **propose** one of the [actions](#actions) (restart, scale, delete pod, update image, Argo CD sync or
+rollback), stating the cause, the evidence, the runbook step, and the expected effect and risk. Nothing runs until
+you approve it. Approval opens the same confirmation as the buttons (prod-looking clusters need the name typed) and
+goes through the same `ACTIONS_ENABLED` and write-allowlist checks. Proposals are only offered to people who can
+make changes. Every proposal, approval, rejection and result is in the audit log with the conversation id. After an
+action runs, Claude checks whether it worked.
+
+Conversations are kept in memory for 4 hours, belong to the person who started them, and stop at
+`CHAT_MAX_TOOL_CALLS` tool calls or `CHAT_MAX_TOKENS` tokens. The instructions and tool definitions are cached.
+
+### Traffic
+
+**Traffic** (`7`, or `:traffic checkout`) and each workload's **Traffic** tab show live flows from Hubble for a
+namespace or one workload:
+- **A service map:** workloads as nodes, with peers outside the namespace (other namespaces, DNS, the host, the
+  internet by DNS name) as outlined nodes. Edges are drawn client → server, thicker for more flows, amber when 5xx
+  responses reach 1% and red and dashed when flows are dropped. Dots travel along the edges as flows arrive (not with
+  reduced motion). Hover or focus an edge or node for its numbers; click a workload to open its Traffic tab.
+- **Flows/s, dropped/s, HTTP 5xx and p95 latency** over the last 60 seconds.
+- **A live flow table** (pause, show only drops, HTTP errors or DNS failures, filter by text), and **Connections**,
+  the map as a table, with 5-minute request rate, error rate, p95 latency and drops/s per edge from Hubble's
+  Prometheus metrics when they exist.
+
+The chat has a `traffic` tool too, so it can tell a NetworkPolicy drop (`POLICY_DENIED`) from a failing service.
+
+Hubble needs:
+- **Relay:** `hubble.relay.enabled=true`. In a pod, the dashboard dials `hubble-relay.kube-system.svc:80`; allow that in
+  any NetworkPolicy around the dashboard. From a laptop: `kubectl port-forward -n kube-system svc/hubble-relay 4245:80`
+  and `HUBBLE_RELAY_URL=localhost:4245`.
+- **HTTP details:** Hubble only sees requests that go through Cilium's proxy, which an L7 rule turns on (see
+  [examples/traffic-lab.yaml](examples/traffic-lab.yaml)). Note that Envoy retries some 5xx responses, so random
+  failures can be hidden.
+- **Metrics** (optional): `hubble.metrics.enabled` with
+  `httpV2:labelsContext=source_namespace,source_workload,destination_namespace,destination_workload` and
+  `drop:sourceContext=workload-name;destinationContext=workload-name`, scraped by the Prometheus in `PROMETHEUS_URL`.
+
+The protobuf messages in `dashboard/hubble_pb` are generated from Cilium's API; `dashboard/hubble_pb/__init__.py`
+says how to regenerate them.
+
+### Merged logs
+
+`logs <workload>` (or **All pods' logs** on a workload) streams every pod and container in one view, each line tagged
+with its pod. History is fetched per pod and merged by timestamp; after that, lines interleave as they arrive. Pods
+from a rollout or reschedule join within about 10 seconds, and deleted pods' streams end. Running pods are followed
+first when there are more than `LOG_MAX_STREAMS` containers.
 
 ### Linking CI to deploys
 
@@ -81,14 +323,25 @@ In GitOps the source is usually a config repo, so set the annotation to the **ap
 
 ### How cost is estimated
 
-Each resource is billed at the larger of its request and its current usage, the OpenCost allocation model.
-The difference between request and usage is idle spend. Usage is a point-in-time sample from metrics-server,
-so treat rightsizing suggestions as a starting point and check p95 usage before cutting requests.
+Pick a window (1d, 7d, 30d) on the Cost page. Each cluster uses the best source it has:
+
+| Source | Cost | Rightsizing | Trend |
+|---|---|---|---|
+| **OpenCost** (`OPENCOST_URL`) | its allocations (`/allocation/compute`, per controller), as a monthly rate | the window's average usage | daily (hourly for 1d) per cluster and namespace |
+| **Prometheus** (`PROMETHEUS_URL`) | max(request, average usage) × your prices | **p95** per pod over the window | daily usage cost |
+| **both** | OpenCost, falling back to Prometheus for workloads OpenCost hasn't attributed | p95 from Prometheus | OpenCost |
+| **neither** | max(request, current usage) × your prices, the OpenCost model on one metrics-server sample | current usage | – |
+
+Average usage is total core-seconds (and byte-seconds) divided by the time the workload could have run: the window,
+but no longer than it has existed or than Prometheus has data. So a Deployment created yesterday isn't averaged
+over 30 days. Pods are matched to workloads by name, so pods from old ReplicaSets still count. Each suggestion says
+which numbers it came from; one built on a single sample or an average says to check p95 before cutting requests.
+A container with a limit and no request is counted at its limit, as Kubernetes schedules it.
 
 ## Keyboard
 
-`:` command line (`wl checkout`, `logs payments`, `rb dns`, `ctx staging`, `ns shop`) · `/` filter ·
-`0`–`6` sections · `j`/`k` move · `Enter` open · `l` logs for the selected row · `Esc` back · `?` help
+`:` command line (`wl checkout`, `logs payments` (every pod; a pod name for one), `rb dns`, `ctx staging`, `ns shop`) · `/` filter ·
+`0`–`7` sections · `j`/`k` move · `Enter` open · `l` logs for the selected row · `Esc` back · `?` help
 
 ## Runbooks
 
@@ -107,7 +360,14 @@ tags: dns, networking
 
 ```bash
 uv run pytest --cov=dashboard   # CI requires 90% coverage
+uv run pytest -m ui --browser-channel chrome   # browser tests on the demo data, using your Chrome
+helm unittest charts/k8s-sre-dashboard   # chart tests (helm-unittest plugin)
 ```
+
+The browser tests (`tests/ui/`) load every view, the workload tabs, the `:` commands, keyboard navigation, log
+streaming and filtering, and check that no page scrolls sideways at phone width. They fail on any console error.
+Without Chrome, run `uv run playwright install chromium` once and drop `--browser-channel`. On failure in CI, the
+Playwright traces are uploaded as an artifact (open one with `uv run playwright show-trace`).
 
 The whole Kubernetes side goes through `kube.get(cluster, path)`, which returns the API's JSON. The demo source
 fakes only that function, so every parser runs the same code in demo and live mode.

@@ -18,6 +18,20 @@ jobs:
       - run: uv sync --frozen
       - run: uv run pytest --cov=dashboard --cov-report=term-missing --cov-fail-under=90
 
+  ui:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+      - run: uv sync --frozen
+      - run: uv run playwright install --with-deps chromium
+      - run: uv run pytest -m ui --tracing retain-on-failure --output test-results
+      - if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: playwright-traces
+          path: test-results/
+
   image:
     needs: test
     runs-on: ubuntu-latest
@@ -65,3 +79,43 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
+
+  chart:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: azure/setup-helm@v5
+        with:
+          version: v4.3.0
+      - run: helm lint charts/k8s-sre-dashboard --set clusterName=ci
+      - name: Chart unit tests (helm-unittest)
+        run: |
+          helm plugin install https://github.com/helm-unittest/helm-unittest --version v1.2.1 --verify=false
+          helm unittest charts/k8s-sre-dashboard
+      - name: Render with every option on
+        run: >
+          helm template ci charts/k8s-sre-dashboard --set clusterName=ci
+          --set github.token=x --set splunk.realm=us1 --set splunk.apiToken=y
+          --set-string 'runbooks.files.ours\.md=# Ours'
+          --set runbooks.gitSync.enabled=true --set runbooks.gitSync.repo=https://github.com/acme/runbooks
+          --set ingress.enabled=true --set 'ingress.hosts[0]=sre.example.com' > /dev/null
+
+  # On a v* tag, publish the chart with the same version as the image: oci://ghcr.io/<owner>/charts/k8s-sre-dashboard
+  chart-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [chart, image]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: azure/setup-helm@v5
+        with:
+          version: v4.3.0
+      - name: Package and push
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          helm package charts/k8s-sre-dashboard --version "$version" --app-version "$version"
+          echo "${{ secrets.GITHUB_TOKEN }}" | helm registry login ghcr.io -u "${{ github.actor }}" --password-stdin
+          helm push "k8s-sre-dashboard-$version.tgz" "oci://ghcr.io/${{ github.repository_owner }}/charts"
