@@ -1,0 +1,103 @@
+# -- Name shown for this cluster. Required.
+clusterName: ""
+
+image:
+  repository: ghcr.io/jthiatt/k8s-sre-dashboard
+  tag: ""  # defaults to the chart's appVersion; "edge" is the latest main build
+  pullPolicy: IfNotPresent
+
+# -- Prices for the cost estimates (OpenCost's defaults). Set your blended on-demand/reserved prices.
+cost:
+  cpuCoreHourly: "0.031611"
+  memGbHourly: "0.004237"
+  rightsizeHeadroom: "1.3"
+
+github:
+  # -- Token with read access to Actions on your app repos, for CI runs on the Pipelines page.
+  # Prefer existingSecret; an inline token ends up in the release's values.
+  token: ""
+
+splunk:
+  # -- Turns on the Status page (k8s-health). Realm, e.g. us1.
+  realm: ""
+  # -- Splunk Observability API token (read). Prefer existingSecret.
+  apiToken: ""
+
+# -- Secret holding the tokens, instead of the inline values above. Either key may be absent.
+existingSecret: ""
+secretKeys:
+  githubToken: github-token
+  splunkApiToken: splunk-api-token
+
+runbooks:
+  # -- Keep the runbooks built into the image (CoreDNS, CrashLoopBackOff, OOMKilled, ...).
+  builtin: true
+  # -- Your own runbooks, as file name -> Markdown. A file with a built-in's name replaces it.
+  files: {}
+    # payments.md: |
+    #   ---
+    #   title: Payments API
+    #   services: payments
+    #   ---
+    #   # Payments API
+  # -- Or an existing ConfigMap of *.md files (e.g. made by your runbook repo's CI).
+  existingConfigMap: ""
+  # -- Or keep a runbook repo checked out with a git-sync sidecar; changes show up within `period`.
+  gitSync:
+    enabled: false
+    repo: ""            # https://github.com/acme/runbooks
+    ref: main
+    subPath: ""         # directory in the repo that holds the *.md files
+    period: 60s
+    # -- Secret with `username` and `password` (a token) for a private repo.
+    existingSecret: ""
+    image: registry.k8s.io/git-sync/git-sync:v4.8.1
+    resources:
+      requests: {cpu: 10m, memory: 32Mi}
+      limits: {memory: 128Mi}
+
+# -- Extra environment variables for the dashboard, e.g. KUBE_TIMEOUT_SECONDS or the k8s-health status
+# variables (DETECTOR_MATCH, HISTORY_DAYS).
+extraEnv: []
+
+service:
+  type: ClusterIP
+  port: 80
+
+# -- The dashboard has no login and can read every pod's logs: only expose it behind SSO.
+# Example with ingress-nginx and oauth2-proxy (installed separately at auth.example.com):
+#   ingress:
+#     enabled: true
+#     className: nginx
+#     hosts: [sre.example.com]
+#     tls: [{hosts: [sre.example.com], secretName: sre-tls}]
+#     annotations:
+#       nginx.ingress.kubernetes.io/auth-url: https://auth.example.com/oauth2/auth
+#       nginx.ingress.kubernetes.io/auth-signin: https://auth.example.com/oauth2/start?rd=$scheme://$host$escaped_request_uri
+#       nginx.ingress.kubernetes.io/auth-response-headers: X-Auth-Request-User,X-Auth-Request-Email
+#       nginx.ingress.kubernetes.io/proxy-buffering: "off"   # log streaming (server-sent events)
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  hosts: []
+  tls: []
+
+# -- Cluster-wide read-only access (pods, logs, events, workloads, metrics, Trivy reports, Argo CD apps).
+# No Secrets. Set false to bring your own ClusterRole bound to serviceAccount.name.
+rbac:
+  create: true
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+
+resources:
+  requests: {cpu: 100m, memory: 256Mi}
+  limits: {memory: 512Mi}
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
+podAnnotations: {}

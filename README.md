@@ -42,6 +42,30 @@ In a pod, it uses its ServiceAccount: apply [`deploy/rbac.yaml`](deploy/rbac.yam
 docker run -p 127.0.0.1:8080:8080 -v ~/.kube/config:/kube/config:ro -e KUBECONFIG=/kube/config ghcr.io/jthiatt/k8s-sre-dashboard:edge
 ```
 
+### In the cluster, with Helm
+
+```bash
+helm install sre oci://ghcr.io/jthiatt/charts/k8s-sre-dashboard -n sre --create-namespace \
+  --set clusterName=prod-us-east-1
+kubectl -n sre port-forward svc/sre-k8s-sre-dashboard 8080:80
+```
+
+One replica with a read-only ClusterRole (no Secrets), non-root and a read-only filesystem. Common values:
+
+| Value | |
+|---|---|
+| `clusterName` | required; the name shown for this cluster |
+| `cost.cpuCoreHourly`, `cost.memGbHourly` | your prices |
+| `existingSecret` | Secret with `github-token` and/or `splunk-api-token` (or set `github.token` / `splunk.apiToken` inline) |
+| `splunk.realm` | turns on the Status page |
+| `runbooks.files` | your runbooks as `name.md: <markdown>`; a built-in with the same name is replaced |
+| `runbooks.existingConfigMap` | or a ConfigMap of `*.md` files |
+| `runbooks.gitSync.enabled`, `.repo`, `.subPath` | or keep a runbook repo synced by a git-sync sidecar |
+| `ingress.enabled` | off by default; [`values.yaml`](charts/k8s-sre-dashboard/values.yaml) has an oauth2-proxy example. Don't expose it without SSO |
+
+See [`values.yaml`](charts/k8s-sre-dashboard/values.yaml) for the rest. The chart shows the cluster it runs in;
+for several clusters, run it on a laptop with your kubeconfig (above) or install it in each cluster.
+
 Contexts that authenticate with an exec plugin (`aws eks get-token`, `gke-gcloud-auth-plugin`) need that CLI in the
 image, so on a laptop running it with `uv` is simpler.
 
@@ -70,7 +94,7 @@ image, so on a laptop running it with `uv` is simpler.
 | `RIGHTSIZE_HEADROOM` | `1.3` | suggested request = usage × this |
 | `GITHUB_TOKEN` | – | read access to Actions on your repos; without it, public repos only at 60 requests/hour |
 | `SPLUNK_REALM`, `SPLUNK_API_TOKEN` | – | turns on Status; the other k8s-health status variables (`DETECTOR_MATCH`, `HISTORY_DAYS`, …) work too |
-| `RUNBOOKS_DIR` | `./runbooks` | mount a ConfigMap or git-sync your runbook repo here |
+| `RUNBOOKS_DIR` | `./runbooks` | one or more directories separated by `:`; a later directory's file replaces an earlier one's with the same name |
 
 ### CronJobs and Jobs
 
@@ -113,6 +137,7 @@ tags: dns, networking
 
 ```bash
 uv run pytest --cov=dashboard   # CI requires 90% coverage
+helm unittest charts/k8s-sre-dashboard   # chart tests (helm-unittest plugin)
 ```
 
 The whole Kubernetes side goes through `kube.get(cluster, path)`, which returns the API's JSON. The demo source

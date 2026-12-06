@@ -1,5 +1,6 @@
 # Read-only access for the dashboard when it runs in a cluster (also a good model for a kubeconfig user).
 # No Secrets: nothing in the dashboard reads them.
+# The Helm chart (charts/k8s-sre-dashboard/templates/rbac.yaml) has the same rules: keep them in step.
 apiVersion: v1
 kind: ServiceAccount
 metadata:

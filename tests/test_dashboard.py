@@ -181,3 +181,16 @@ def test_newer_trivy_reports_classify_by_purl():
     titles = [s["title"] for s in vulns.remediation(report, report["vulnerabilities"])]
     assert any(t.startswith("Rebuild") and "ubuntu" in t for t in titles)
     assert "Upgrade github.com/containerd/containerd/v2 v2.4.1 to 2.4.2 in Go modules" in titles
+
+
+def test_runbooks_from_several_dirs_later_wins(tmp_path, monkeypatch):
+    from dashboard import runbooks
+    base, extra = tmp_path / "base", tmp_path / "extra"
+    base.mkdir(); extra.mkdir()
+    (base / "dns.md").write_text("# Built-in DNS\n")
+    (base / "nodes.md").write_text("# Nodes\n")
+    (extra / "dns.md").write_text("---\ntitle: Our DNS\n---\n# Our DNS\n")
+    monkeypatch.setattr(runbooks, "RUNBOOKS_DIRS", [base, extra, tmp_path / "missing"])
+    assert sorted(r["title"] for r in runbooks.search("")) == ["Nodes", "Our DNS"]
+    assert runbooks.get("dns")["title"] == "Our DNS" and runbooks.get("nodes")["title"] == "Nodes"
+    assert runbooks.get("../x") is None and runbooks.get("nope") is None

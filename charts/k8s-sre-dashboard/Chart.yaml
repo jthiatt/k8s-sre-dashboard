@@ -1,0 +1,10 @@
+apiVersion: v2
+name: k8s-sre-dashboard
+description: A k9s-style SRE dashboard for a Kubernetes cluster's workloads, cost, vulnerabilities, pipelines, status, runbooks and logs.
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+home: https://github.com/jthiatt/k8s-sre-dashboard
+sources:
+  - https://github.com/jthiatt/k8s-sre-dashboard
+keywords: [kubernetes, sre, dashboard, cost, trivy, argocd, runbooks]
