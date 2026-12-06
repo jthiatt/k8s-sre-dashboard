@@ -354,7 +354,29 @@ def get(cluster, path, **query):
         return {"resources": [{"name": "verticalpodautoscalers"}]}
     if path.endswith("/verticalpodautoscalers"):
         return {"items": _vpas(cluster)}
+    if path.endswith("/horizontalpodautoscalers"):
+        return {"items": _hpas(cluster)}
     return {}
+
+
+def _hpas(cluster):
+    """web-frontend scales on CPU with room to spare; api-gateway is pinned at its maximum."""
+    out = []
+    for name, mn, mx, util, at_max in (("web-frontend", 2, 8, 64, False), ("api-gateway", 1, 3, 96, True)):
+        d = next((d for d in _world(cluster)["deployments"] if d["metadata"]["name"] == name), None)
+        if not d:
+            continue
+        n = mx if at_max else d["spec"]["replicas"]
+        conds = [{"type": "AbleToScale", "status": "True", "reason": "ReadyForNewScale"},
+                 {"type": "ScalingActive", "status": "True", "reason": "ValidMetricFound"},
+                 {"type": "ScalingLimited", "status": "True" if at_max else "False", "reason": "TooManyReplicas" if at_max else "DesiredWithinRange",
+                  "message": "the desired replica count is more than the maximum replica count" if at_max else ""}]
+        out.append({"metadata": {"name": name, "namespace": "shop"},
+                    "spec": {"scaleTargetRef": {"apiVersion": "apps/v1", "kind": "Deployment", "name": name}, "minReplicas": mn, "maxReplicas": mx,
+                             "metrics": [{"type": "Resource", "resource": {"name": "cpu", "target": {"type": "Utilization", "averageUtilization": 70}}}]},
+                    "status": {"currentReplicas": n, "desiredReplicas": n,
+                               "currentMetrics": [{"type": "Resource", "resource": {"name": "cpu", "current": {"averageUtilization": util}}}], "conditions": conds}})
+    return out
 
 
 def _vpas(cluster):

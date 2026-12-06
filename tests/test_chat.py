@@ -319,3 +319,17 @@ def test_chat_resize_refused_under_auto_sync(model):
     events(r)
     res = json.loads(r.headers["X-Proposal"])
     assert res["status"] == "failed" and "auto-sync" in res["result"] and demo.WRITES == []
+
+
+def test_chat_proposes_a_higher_max_for_an_hpa_at_its_limit(model):
+    model.script += [([text("Pinned at 3."), use("propose_action", {"action": "autoscale", "cluster": C, "namespace": NS, "kind": "Deployment", "name": "api-gateway",
+                                                                    "min_replicas": 1, "max_replicas": 6, "cpu_percent": 70, "root_cause": "HPA at max",
+                                                                    "evidence": "ScalingLimited TooManyReplicas", "runbook": "", "expected_effect": "room to scale",
+                                                                    "risk": "more pods"}, 2)], "tool_use")]
+    ev = events(ask("api-gateway is slow"))
+    model.script.append(([text("Done.")], "end_turn"))
+    r = app.test_client().post(f"/api/chat/{ev[-1][1]['id']}/proposals/p1", json={"decision": "approve", "confirm": "api-gateway", "max_replicas": 8})
+    events(r)
+    assert json.loads(r.headers["X-Proposal"])["status"] == "done"
+    (_, method, path, body), = demo.WRITES
+    assert method == "PATCH" and path.endswith("/horizontalpodautoscalers/api-gateway") and body["spec"]["maxReplicas"] == 8

@@ -206,7 +206,7 @@ views.workloads = async (_, q) => {
     { id: "name", label: "Name", sort: (w) => w.name, cell: (w) => html`<span class="name">${w.name}</span><div class="sub">${w.namespace}${multi ? ` · ${w.cluster}` : ""}</div>` },
     { id: "kind", label: "Kind", opt: true, sort: (w) => w.kind, cell: (w) => w.kind },
     { id: "ready", label: "Ready", cls: "num", sort: (w) => isBatch(w) ? -1 : w.ready / (w.desired || 1),
-      cell: (w) => isBatch(w) ? html`<span class="sub">${w.health_reason}</span>` : `${w.ready}/${w.desired}` },
+      cell: (w) => isBatch(w) ? html`<span class="sub">${w.health_reason}</span>` : html`${w.ready}/${w.desired}${w.hpa ? html`<div class="sub">HPA ${w.hpa.min}–${w.hpa.max}${w.hpa.at_max ? html` <span class="badge HIGH">at max</span>` : ""}</div>` : ""}` },
     { id: "restarts", label: "Restarts", cls: "num", sort: (w) => w.restarts, cell: (w) => w.restarts },
     { id: "cpu", label: "CPU", opt: true, sort: (w) => w.cpu, cell: (w) => meter(w.cpu, w.cpu_request, fmtCpu, w.has_metrics) },
     { id: "mem", label: "Memory", opt: true, sort: (w) => w.memory, cell: (w) => meter(w.memory, w.mem_request, fmtMem, w.has_metrics) },
@@ -241,7 +241,7 @@ views.workload = async ([cluster, ns, kind, name], q) => {
       <div class="filters">${firstBad ? html`<a class="btn primary" href="${logHref(cluster, ns, firstBad.name)}">View logs</a>` : ""}
         ${w.pods.length > 1 ? html`<a class="btn" href="${wlLogHref({ cluster, namespace: ns, kind, name })}">All pods' logs</a>` : ""}
         ${canAct() && RESTARTABLE.includes(kind) ? actBtn("restart", { cluster, namespace: ns, kind, name }, "Restart", "r") : ""}
-        ${canAct() && SCALABLE.includes(kind) ? actBtn("scale", { cluster, namespace: ns, kind, name, replicas: w.desired }, "Scale", "s") : ""}
+        ${canAct() && SCALABLE.includes(kind) ? actBtn("scale", { cluster, namespace: ns, kind, name, replicas: w.desired, hpa: w.resources?.hpa }, "Scale", "s") : ""}
         ${canAct() && RESTARTABLE.includes(kind) && w.argo_app ? actBtn("gitops-pr", { cluster, namespace: ns, kind, name, containers: w.containers }, "Open fix PR…") : ""}
         ${canAct() && RESTARTABLE.includes(kind) && !w.pipeline?.auto_sync ? actBtn("set-image", { cluster, namespace: ns, kind, name, containers: w.containers, cves: vs.scanned ? vs.counts : null }, "Update image…") : ""}
       ${me?.explain && ["degraded", "down"].includes(w.health) ? explainBtn({ cluster, namespace: ns, kind, name }) : ""}
@@ -373,6 +373,8 @@ function resourcesPanel(w, t0) {
       <td class="num">${fmtMem(c.mem_used)}${c.mem_limit && c.mem_used > 0.9 * c.mem_limit ? html` <span class="badge HIGH">near limit</span>` : ""}</td>
       <td class="wrap">${recCell(c, c.recommendation, "From usage")}${recCell(c, c.vpa, "VPA")}${!c.recommendation && !c.vpa ? html`<span class="muted">No usage data yet</span>` : ""}</td>
       <td>${act ? rt(c, {}, "Edit…") : ""}</td></tr>`)}</tbody></table></div>
+    <h3 style="margin:1.25rem 0 .5rem">Horizontal Pod Autoscaler</h3>
+    ${hpaSection(w, r, t0)}
     <h3 style="margin:1.25rem 0 .5rem">Vertical Pod Autoscaler</h3>
     ${!r.vpa_supported ? html`<p class="muted">VPA isn't installed in this cluster, so the recommendation above comes from the dashboard's own usage numbers. Install the <a href="https://github.com/kubernetes/autoscaler/tree/master/vertical-pod-autoscaler" target="_blank" rel="noopener">VPA</a> recommender for recommendations from longer history.</p>`
       : r.vpa ? html`<p>VPA <span class="mono">${r.vpa.name}</span> in <strong>${r.vpa.mode}</strong> mode: ${VPA_MODES[r.vpa.mode] || ""}
@@ -380,6 +382,20 @@ function resourcesPanel(w, t0) {
         ${canAct() ? html`<div class="filters">${actBtn("vpa", { ...t0, mode: r.vpa.mode }, "Change mode…")} ${actBtn("vpa", { ...t0, mode: "remove" }, "Remove VPA…")}</div>` : ""}`
       : html`<p class="muted">No VPA for this workload. One in Off mode gathers recommendations without changing anything.</p>
         ${canAct() ? actBtn("vpa", { ...t0, mode: "Off" }, "Create VPA…") : ""}`}`;
+}
+
+function hpaSection(w, r, t0) {
+  const h = r.hpa, t = { ...t0, hpa: h, replicas: r.replicas, argo_app: w.argo_app };
+  if (!["Deployment", "StatefulSet"].includes(t0.kind)) return html`<p class="muted">Only Deployments and StatefulSets can autoscale.</p>`;
+  if (!h) return html`<p class="muted">No HPA: replicas stay at ${r.replicas} whatever the load.</p>${canAct() ? actBtn("autoscale", t, "Autoscale…") : ""}`;
+  const limited = h.conditions.find((c) => c.type === "ScalingLimited" && c.status === "True");
+  const bad = h.conditions.filter((c) => c.type !== "ScalingLimited" && c.status === "False");
+  return html`
+    ${h.at_max ? html`<div class="banner err">At its maximum of ${h.max} replicas${limited?.message ? `: ${limited.message}` : ""}. Raise the maximum, or give each pod more resources.</div>` : ""}
+    ${bad.map((c) => html`<div class="banner err">${c.type}: ${c.reason} ${c.message}</div>`)}
+    <p>HPA <span class="mono">${h.name}</span>: <strong>${h.current ?? "?"}</strong> replicas (min ${h.min}, max ${h.max})${h.desired != null && h.desired !== h.current ? `, scaling to ${h.desired}` : ""}</p>
+    <ul class="plain" style="margin-bottom:.75rem">${h.metrics.map((m) => html`<li>${m.resource || m.type}: ${m.current != null ? `${m.current}%` : "–"} of requests, target ${m.target != null ? `${m.target}%` : "–"}</li>`)}</ul>
+    ${canAct() ? html`<div class="filters">${actBtn("autoscale", t, "Change…")} ${actBtn("autoscale-off", t, "Stop autoscaling…")}</div>` : ""}`;
 }
 
 function pipelinePanel(p) {
@@ -943,7 +959,7 @@ function toast(text, kind = "ok") {
 function confirmAction(action, t) {
   const [verb, noun] = { restart: ["Restart", t.kind], scale: ["Scale", t.kind], "delete-pod": ["Delete", "pod"],
     "argo-sync": ["Sync", "Argo CD app"], "argo-rollback": ["Roll back", "Argo CD app"], "set-image": ["Update image", `of ${t.kind}`], "gitops-pr": ["Open pull request", `for ${t.kind}`],
-    "set-resources": ["Resize", `${t.kind}`], vpa: [t.mode === "remove" ? "Remove VPA of" : "Set VPA for", t.kind] }[action];
+    "set-resources": ["Resize", `${t.kind}`], autoscale: [t.hpa ? "Change autoscaler of" : "Autoscale", t.kind], "autoscale-off": ["Stop autoscaling", t.kind], vpa: [t.mode === "remove" ? "Remove VPA of" : "Set VPA for", t.kind] }[action];
   const cs = t.containers || [], oldImage = (cs.find((c) => c.name === t.container) || cs[0])?.image || t.old_image || t.images?.[0];
   const typed = new RegExp(me.prod_pattern, "i").test(t.cluster);
   const d = document.createElement("dialog");
@@ -977,6 +993,15 @@ function confirmAction(action, t) {
       <p class="sub warn-text" id="cf-tagwarn" hidden>No specific tag: you can't tell later what's running, and the next pull may change it.</p>
       <label class="check"><input type="checkbox" id="cf-nonroot" ${t.run_as_non_root ? raw("checked") : ""}> Require non-root (the image must support it)</label>
       <p class="sub">Pods are replaced one at a time. Trivy re-scans the new image on its own schedule.</p>` : ""}
+    ${action === "scale" && t.hpa ? html`<p class="warn-text">An HPA manages replicas (${t.hpa.min}–${t.hpa.max}) and will change this back. Change the autoscaler on the Resources tab instead.</p>` : ""}
+    ${action === "autoscale" ? html`<div class="grid2">
+        <label class="field">Min replicas <input id="cf-min" type="number" min="1" step="1" required value="${(t.hpa_prefill || t.hpa)?.min ?? Math.max(2, t.replicas || 1)}"></label>
+        <label class="field">Max replicas <input id="cf-max" type="number" min="1" step="1" required value="${(t.hpa_prefill || t.hpa)?.max ?? Math.max(4, (t.replicas || 1) * 3)}"></label>
+        <label class="field">CPU target % <span class="sub">of the request</span> <input id="cf-cpu" type="number" min="10" max="500" step="1" placeholder="none" value="${(t.hpa_prefill || t.hpa) ? ((t.hpa_prefill || t.hpa).metrics.find((m) => m.resource === "cpu")?.target ?? "") : 70}"></label>
+        <label class="field">Memory target % <span class="sub">optional</span> <input id="cf-memp" type="number" min="10" max="500" step="1" placeholder="none" value="${(t.hpa_prefill || t.hpa)?.metrics.find((m) => m.resource === "memory")?.target ?? ""}"></label></div>
+      <p class="sub">Replicas are added when average use goes above the target and removed (slowly) when it falls below. Min 2 or more keeps it available during a rollout or node loss.</p>
+      ${t.argo_app ? html`<p class="warn-text">Argo CD app ${t.argo_app} sets replicas too: remove spec.replicas from Git (or ignore it) so syncs don't fight the HPA.</p>` : ""}` : ""}
+    ${action === "autoscale-off" ? html`<p class="sub">Replicas stay at the current count until you scale them.</p>` : ""}
     ${action === "scale" ? html`<label class="field">Replicas <input id="cf-replicas" type="number" min="0" step="1" required value="${t.replicas ?? 1}"></label>` : ""}
     ${typed ? html`<label class="field">${t.cluster} looks like production. Type <code>${t.name}</code> to confirm <input id="cf-name" autocomplete="off" spellcheck="false" required></label>` : ""}
     <div class="actions"><button value="" formnovalidate class="ghost">Cancel</button><button value="ok" id="cf-ok" class="${action === "delete-pod" ? "danger" : ""}">${verb}</button></div>
@@ -1037,6 +1062,8 @@ function confirmAction(action, t) {
         return [k, v === el.dataset.now ? null : v];  // unchanged: null leaves it; cleared: "" removes it
       })) : {}),
       ...(action === "vpa" ? { mode: $("#cf-mode", d)?.value || t.mode } : {}),
+      ...(action === "autoscale" ? Object.fromEntries([["min_replicas", "min"], ["max_replicas", "max"], ["cpu_percent", "cpu"], ["memory_percent", "memp"]]
+        .map(([k, id]) => [k, $(`#cf-${id}`, d).value === "" ? null : Number($(`#cf-${id}`, d).value)])) : {}),
       ...(imgEl ? { image: imgEl.value.trim(), container: $("#cf-container", d)?.value || cs[0]?.name, run_as_non_root: $("#cf-nonroot", d)?.checked, old_image: $("#cf-old", d)?.textContent } : {}) } : null);
     d.remove();
   }));
@@ -1170,7 +1197,7 @@ function proposalCard(p) {
   const el = document.createElement("div");
   el.className = "msg proposal";
   el.dataset.pid = p.id;
-  const verb = { restart: "Restart", scale: `Scale to ${p.replicas}`, "delete-pod": "Delete pod", "argo-sync": "Sync", "argo-rollback": `Roll back to history ${p.history_id}`, "set-image": "Update image of", "gitops-pr": "Open a fix PR for", "set-resources": "Resize", vpa: p.mode === "remove" ? "Remove the VPA of" : `Set a VPA (${p.mode}) for` }[p.action] || p.action;
+  const verb = { restart: "Restart", scale: `Scale to ${p.replicas}`, "delete-pod": "Delete pod", "argo-sync": "Sync", "argo-rollback": `Roll back to history ${p.history_id}`, "set-image": "Update image of", "gitops-pr": "Open a fix PR for", "set-resources": "Resize", autoscale: `Autoscale (${p.min_replicas}–${p.max_replicas}${p.cpu_percent ? `, CPU ${p.cpu_percent}%` : ""}${p.memory_percent ? `, memory ${p.memory_percent}%` : ""})`, "autoscale-off": "Stop autoscaling", vpa: p.mode === "remove" ? "Remove the VPA of" : `Set a VPA (${p.mode}) for` }[p.action] || p.action;
   draw(el, html`<h3>Proposed: ${verb} <span class="mono">${p.name}</span></h3>
     <p class="sub mono">${p.cluster} / ${p.namespace}</p>
     ${p.action === "set-resources" ? html`<p class="mono">${p.container || ""} ${["cpu_request", "cpu_limit", "mem_request", "mem_limit"].filter((k) => p[k] != null).map((k) => `${k.replace("_", " ").replace("mem", "memory")} ${p.current?.[k] || "none"} → ${p[k] || "none"}`).join(" · ")}</p>` : ""}
@@ -1188,6 +1215,8 @@ function proposalCard(p) {
       answer = await confirmAction(p.action, p.action === "set-resources" ? { ...p,
         current: { requests: { cpu: cur.cpu_request, memory: cur.mem_request }, limits: { cpu: cur.cpu_limit, memory: cur.mem_limit } },
         prefill: Object.fromEntries(["cpu_request", "cpu_limit", "mem_request", "mem_limit"].filter((k) => p[k] != null).map((k) => [k, p[k]])) }
+        : p.action === "autoscale" ? { ...p, hpa_prefill: { min: p.min_replicas, max: p.max_replicas, metrics: [
+          ...(p.cpu_percent ? [{ resource: "cpu", target: p.cpu_percent }] : []), ...(p.memory_percent ? [{ resource: "memory", target: p.memory_percent }] : [])] } }
         : { ...p, revision: `#${p.history_id}` });
       if (!answer) return;
     }

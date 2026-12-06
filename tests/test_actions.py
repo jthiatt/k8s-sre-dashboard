@@ -23,6 +23,7 @@ def api(monkeypatch):
     monkeypatch.setattr(kube, "DEMO", False)
     monkeypatch.setattr(kube, "clusters", lambda: ["staging", "prod-us"])
     monkeypatch.setattr(actions.pipelines, "apps", lambda c: APPS)
+    monkeypatch.setattr(actions.resources, "hpa_for", lambda c, ns, k, n: None)
     writes = []
     monkeypatch.setattr(kube, "write", lambda c, method, path, body=None, patch="merge": writes.append((c, method, path, body, patch)) or {})
     client = app.test_client()

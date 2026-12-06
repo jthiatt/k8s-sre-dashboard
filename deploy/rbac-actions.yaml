@@ -15,6 +15,9 @@ rules:
   - apiGroups: [""]    # delete pod
     resources: [pods]
     verbs: [delete]
+  - apiGroups: [autoscaling]  # create, change or remove a HorizontalPodAutoscaler
+    resources: [horizontalpodautoscalers]
+    verbs: [create, patch, delete]
   - apiGroups: [autoscaling.k8s.io]  # create, change or remove a VerticalPodAutoscaler
     resources: [verticalpodautoscalers]
     verbs: [create, patch, delete]

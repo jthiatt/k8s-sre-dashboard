@@ -147,6 +147,7 @@ With `ACTIONS_ENABLED=true`, people [allowed to make changes](#sign-in-and-audit
 | Roll back | Argo CD app, a deploy-history entry | | syncs to that revision. Refused while auto-sync is on, since Argo CD would undo it |
 | Update image | Deployment, StatefulSet, DaemonSet (workload page, Security) | | sets one container's image (`kubectl set image`), optionally requiring non-root; shows the rollout with a **Roll back** button. Refused when an Argo CD app with auto-sync manages it: change the image in Git instead |
 | Resize | Deployment, StatefulSet, DaemonSet (Resources tab) | | sets one container's CPU and memory requests and limits; see [Resizing](#resizing) |
+| Autoscale | Deployment, StatefulSet (Resources tab) | | creates or changes the workload's HPA, or removes it; see [Autoscaling](#autoscaling) |
 | VPA | same | | creates, changes the mode of, or removes the workload's VerticalPodAutoscaler |
 | Open fix PR | Argo CD-managed workload (workload page, Security) | | a pull request in the app's Git repo that changes the image; see [Fix pull requests](#fix-pull-requests) |
 
@@ -175,6 +176,19 @@ switch it to Initial, Recreate or Auto, or remove it. Auto and Recreate are refu
 since the two would fight. Without the VPA, the tab says so and uses the dashboard's own numbers. The chat can
 propose a resize (e.g. more memory for an OOMKilled container) or a VPA, and you can adjust the numbers when
 approving.
+
+### Autoscaling
+
+The Resources tab also shows the workload's HorizontalPodAutoscaler: current replicas against min and max, each
+metric's current and target utilization, and any condition that's failing. The Workloads list shows the HPA range
+under Ready and marks one **at max**, which means it wants more replicas than it's allowed.
+
+**Autoscale…** creates an `autoscaling/v2` HPA (min, max up to `MAX_REPLICAS`, a CPU target and an optional memory
+target, as % of the request); **Change…** edits it and **Stop autoscaling…** removes it, leaving replicas where they
+are. Autoscale is refused when a container has no request for the metric (utilization can't be measured) and beside
+a VPA in Auto or Recreate mode. For an Argo CD app it reminds you to drop `spec.replicas` from Git (or ignore it), so a
+sync doesn't fight the HPA. Scale still works on an autoscaled workload, but warns that the HPA will change it back.
+The chat can propose autoscale, e.g. a higher max for an HPA stuck at its limit.
 
 ### Fix pull requests
 

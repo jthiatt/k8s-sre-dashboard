@@ -44,7 +44,9 @@ def scale(cluster, namespace, name, user, kind=None, replicas=None, **_):
     if not isinstance(replicas, int) or isinstance(replicas, bool) or not 0 <= replicas <= MAX_REPLICAS:
         raise Refused(f"Replicas must be a whole number from 0 to {MAX_REPLICAS} (MAX_REPLICAS)")
     kube.write(cluster, "PATCH", f"/apis/apps/v1/namespaces/{namespace}/{plural}/{name}/scale", {"spec": {"replicas": replicas}})
-    return f"Scaled {kind} {namespace}/{name} to {replicas}"
+    h = resources.hpa_for(cluster, namespace, kind, name)
+    return f"Scaled {kind} {namespace}/{name} to {replicas}" + (
+        f". HPA {h['name']} manages replicas ({h['min']}–{h['max']}) and will change this back; change the autoscaler instead" if h else "")
 
 
 def delete_pod(cluster, namespace, name, user, **_):
@@ -182,12 +184,59 @@ def set_resources(cluster, namespace, name, user, kind=None, container=None, **v
 
 def _hpa_on_resources(cluster, namespace, kind, name):
     """An HPA scaling this workload on CPU or memory utilization (fights a VPA that changes those requests)."""
-    for h in kube.items(cluster, f"/apis/autoscaling/v2/namespaces/{namespace}/horizontalpodautoscalers"):
-        ref = (h.get("spec") or {}).get("scaleTargetRef") or {}
-        if (ref.get("kind"), ref.get("name")) == (kind, name) and any(
-                m.get("type") in ("Resource", "ContainerResource") for m in (h["spec"].get("metrics") or [])):
-            return h["metadata"]["name"]
-    return None
+    h = resources.hpa_for(cluster, namespace, kind, name)
+    return h["name"] if h and any(m["type"] in ("Resource", "ContainerResource") for m in h["metrics"]) else None
+
+
+def _whole(v, lo, hi, label):
+    if not isinstance(v, int) or isinstance(v, bool) or not lo <= v <= hi:
+        raise Refused(f"{label} must be a whole number from {lo} to {hi}")
+    return v
+
+
+def autoscale(cluster, namespace, name, user, kind=None, min_replicas=None, max_replicas=None, cpu_percent=None, memory_percent=None, **_):
+    """Create or update the workload's HorizontalPodAutoscaler (autoscaling/v2) on CPU and/or memory utilization."""
+    _workload(kind, ("Deployment", "StatefulSet"))
+    mn = _whole(min_replicas, 1, MAX_REPLICAS, "Minimum replicas")
+    mx = _whole(max_replicas, mn, MAX_REPLICAS, f"Maximum replicas (MAX_REPLICAS {MAX_REPLICAS})")
+    targets = {r: _whole(v, 10, 500, f"{r.upper() if r == 'cpu' else r.title()} target %") for r, v in (("cpu", cpu_percent), ("memory", memory_percent)) if v is not None}
+    if not targets:
+        raise Refused("Give a CPU and/or memory target utilization (percent of the request)")
+    w = workloads.find(cluster, namespace, kind, name)
+    if not w:
+        raise Refused(f"No {kind} {namespace}/{name}")
+    for r in targets:  # utilization is usage / request: every container needs the request
+        if missing := [c["name"] for c in w["containers"] if c[f"{'cpu' if r == 'cpu' else 'mem'}_request"] is None]:
+            raise Refused(f"Container {', '.join(missing)} has no {r} request, so {r} utilization can't be measured. Resize it first")
+    v = resources.vpa_for(cluster, namespace, kind, name)
+    if v and v["mode"] in ("Auto", "Recreate"):
+        raise Refused(f"VPA {v['name']} in {v['mode']} mode changes the requests this HPA measures against; they'd fight. Set the VPA to Off or Initial first")
+    spec = {"minReplicas": mn, "maxReplicas": mx, "metrics": [
+        {"type": "Resource", "resource": {"name": r, "target": {"type": "Utilization", "averageUtilization": t}}} for r, t in targets.items()]}
+    h = resources.hpa_for(cluster, namespace, kind, name)
+    base = f"{resources.HPA_API}/namespaces/{namespace}/horizontalpodautoscalers"
+    if h:
+        kube.write(cluster, "PATCH", f"{base}/{h['name']}", {"spec": spec})  # merge patch: the metrics list is replaced
+        msg = f"HPA {h['name']} now scales {name} between {mn} and {mx}"
+    else:
+        kube.write(cluster, "POST", base, {"apiVersion": "autoscaling/v2", "kind": "HorizontalPodAutoscaler",
+                                           "metadata": {"name": name, "namespace": namespace, "labels": {"app.kubernetes.io/managed-by": "sre-dashboard"}},
+                                           "spec": {"scaleTargetRef": {"apiVersion": "apps/v1", "kind": kind, "name": name}, **spec}})
+        msg = f"Created HPA {name}: {mn}–{mx} replicas"
+    msg += " on " + " and ".join(f"{r} {t}%" for r, t in targets.items())
+    if w.get("argo_app"):
+        msg += (f". Argo CD app {w['argo_app']} also sets replicas: remove spec.replicas from Git (or add an ignoreDifferences "
+                "for /spec/replicas) so a sync doesn't fight the autoscaler")
+    return msg
+
+
+def autoscale_off(cluster, namespace, name, user, kind=None, **_):
+    _workload(kind, ("Deployment", "StatefulSet"))
+    h = resources.hpa_for(cluster, namespace, kind, name)
+    if not h:
+        raise Refused(f"{name} has no HPA")
+    kube.write(cluster, "DELETE", f"{resources.HPA_API}/namespaces/{namespace}/horizontalpodautoscalers/{h['name']}")
+    return f"Removed HPA {h['name']}; {name} stays at {h['current'] if h['current'] is not None else 'its current'} replicas"
 
 
 def vpa(cluster, namespace, name, user, kind=None, mode=None, min_allowed=None, max_allowed=None, **_):
@@ -249,8 +298,10 @@ def set_image(cluster, namespace, name, user, kind=None, image=None, container=N
 # action -> (kind of object it acts on, function)
 ACTIONS = {"restart": (None, restart), "scale": (None, scale), "delete-pod": ("Pod", delete_pod),
            "argo-sync": ("Application", argo_sync), "argo-rollback": ("Application", argo_rollback),
-           "set-image": (None, set_image), "gitops-pr": (None, gitops_pr), "set-resources": (None, set_resources), "vpa": (None, vpa)}
-PARAMS = ("replicas", "history_id", "image", "container", "run_as_non_root", "run_as_user", *FIELDS, "mode", "min_allowed", "max_allowed")
+           "set-image": (None, set_image), "gitops-pr": (None, gitops_pr), "set-resources": (None, set_resources), "vpa": (None, vpa),
+           "autoscale": (None, autoscale), "autoscale-off": (None, autoscale_off)}
+PARAMS = ("replicas", "history_id", "image", "container", "run_as_non_root", "run_as_user", *FIELDS, "mode", "min_allowed", "max_allowed",
+          "min_replicas", "max_replicas", "cpu_percent", "memory_percent")
 
 
 def perform(ident, action, b, **audit):
