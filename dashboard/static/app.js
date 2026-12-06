@@ -377,14 +377,37 @@ function pipelinePanel(p) {
       : p.ci_error ? "" : html`<p class="muted">No workflow runs in ${p.ci_repo}. If CI lives in another repo, set the <code>sre-dashboard/ci-repo</code> annotation on the Application.</p>`}</div></div>`;
 }
 
-views.cost = async () => {
-  const d = await api(scoped("/api/cost"));
+// A one-series trend: cost per step (hour or day), hover a point for its value.
+function spark(values, steps, hourly) {
+  if (!values || values.length < 2) return "";
+  const W = 96, H = 22, max = Math.max(...values, 1e-9), x = (i) => 2 + i * (W - 4) / (values.length - 1), y = (v) => H - 2 - (v / max) * (H - 4);
+  const label = (i) => steps?.[i] ? new Date(steps[i]).toLocaleString(undefined, hourly ? { hour: "numeric", day: "numeric", month: "short" } : { month: "short", day: "numeric" }) : `#${i + 1}`;
+  return raw(`<svg class="spark" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="cost trend, ${esc(money(values[0]))} to ${esc(money(values.at(-1)))} per ${hourly ? "hour" : "day"}">
+    <polyline points="${values.map((v, i) => `${x(i).toFixed(1)},${y(v).toFixed(1)}`).join(" ")}"/>
+    ${values.map((v, i) => `<circle cx="${x(i).toFixed(1)}" cy="${y(v).toFixed(1)}" r="5"><title>${esc(label(i))}: ${esc(money(v))}</title></circle>`).join("")}</svg>`);
+}
+
+views.cost = async (_, q) => {
+  const window = q.get("window") || store.get("costWindow", "7d");
+  const d = await api(scoped(`/api/cost?window=${enc(window)}`));
+  const hist = Object.values(d.history || {}), sources = new Set(hist.map((h) => h.source));
+  const hourly = d.window === "1d", stepsOf = (c) => d.history?.[c]?.steps;
+  const both = hist.some((h) => h.source === "opencost" && h.usage_source === "prometheus");
+  const basis = both ? `Allocated cost from OpenCost where it has attributed a workload, otherwise requests and average usage from Prometheus; rightsizing from p95. Over the last ${d.window}, as a monthly rate.`
+    : sources.size === 1 && sources.has("opencost") ? `Allocated cost from OpenCost over the last ${d.window}, as a monthly rate.`
+    : sources.size === 1 && sources.has("prometheus") ? `Requests and average usage over the last ${d.window} from Prometheus, at $${d.prices.cpu_core_hourly}/core-hour and $${d.prices.mem_gb_hourly}/GB-hour.`
+    : sources.has("opencost") || sources.has("prometheus") ? `OpenCost or Prometheus history over the last ${d.window} where available; elsewhere one live sample.`
+    : `Estimated from requests and live usage at $${d.prices.cpu_core_hourly}/core-hour and $${d.prices.mem_gb_hourly}/GB-hour.`;
+  const sampled = hist.length === 0 || sources.has(null);
   const rows = d.workloads.filter(inNs);
   const savings = rows.reduce((a, r) => a + (r.recommendation?.save_monthly || 0), 0);
   const max = Math.max(...d.by_cluster.map((c) => c.monthly), 1);
-  draw(view, html`<div class="head"><div><h1>Cost</h1><p class="muted">Estimated from requests and live usage at $${d.prices.cpu_core_hourly}/core-hour and $${d.prices.mem_gb_hourly}/GB-hour.</p></div>
-      ${filterBox("cost", "Filter workloads")}</div>
+  draw(view, html`<div class="head"><div><h1>Cost</h1><p class="muted">${basis}</p></div>
+      <div class="filters">${sources.has("opencost") || sources.has("prometheus") ? html`<div class="seg" role="group" aria-label="Window">${d.windows.map((w) => html`<a href="#/cost?window=${w}" class="${w === d.window ? "on" : ""}" ${w === d.window ? raw('aria-current="true"') : ""}>${w}</a>`)}</div>` : ""}
+      ${filterBox("cost", "Filter workloads")}</div></div>
     ${errBanner(d.errors)}
+    ${hist.filter((h) => h.error).map((h) => html`<div class="banner err">Cost history unavailable, using one live sample instead: <span class="mono">${h.error}</span></div>`)}
+    ${sampled ? html`<div class="banner">Usage is one metrics-server sample, so a quiet moment makes everything look over-provisioned. Set <code>OPENCOST_URL</code> or <code>PROMETHEUS_URL</code> for cost and usage over 1, 7 or 30 days.</div>` : ""}
     <dl class="figures">
       <div><dt>Est. monthly</dt><dd>${money(d.total_monthly)}</dd></div>
       <div><dt>Idle (requested, unused)</dt><dd>${money(d.idle_monthly)}<small> ${pct(d.idle_monthly / d.total_monthly)}</small></dd></div>
@@ -393,9 +416,9 @@ views.cost = async () => {
     </dl>
     <div class="cols">
       <section><h2>By cluster</h2><div class="hbar">${d.by_cluster.map((c) => html`<span class="mono">${c.cluster}</span>
-        <span class="track" title="${c.cluster}: ${money(c.monthly)} a month, ${money(c.idle_monthly)} idle"><i style="width:${(c.monthly / max) * 100}%"></i></span><span class="v">${money(c.monthly)}</span>`)}</div></section>
+        <span class="track" title="${c.cluster}: ${money(c.monthly)} a month, ${money(c.idle_monthly)} idle"><i style="width:${(c.monthly / max) * 100}%"></i></span><span class="v">${spark(c.trend, stepsOf(c.cluster), hourly)} ${money(c.monthly)}</span>`)}</div></section>
       <section><h2>Top namespaces</h2><div class="hbar">${d.by_namespace.filter(inNs).slice(0, 8).map((n) => html`<span class="mono">${n.namespace}<span class="sub"> ${n.cluster}</span></span>
-        <span class="track" title="${money(n.monthly)} a month"><i style="width:${(n.monthly / max) * 100}%"></i></span><span class="v">${money(n.monthly)}</span>`)}</div></section>
+        <span class="track" title="${money(n.monthly)} a month"><i style="width:${(n.monthly / max) * 100}%"></i></span><span class="v">${spark(n.trend, stepsOf(n.cluster), hourly)} ${money(n.monthly)}</span>`)}</div></section>
     </div>
     <section><h2>Workloads</h2><div id="cost-t"></div></section>`);
   const t = makeTable($("#cost-t"), [
@@ -409,6 +432,7 @@ views.cost = async () => {
   ], { filterKey: "cost", match: (r) => `${r.name} ${r.namespace} ${r.cluster}`, initialSort: { id: "monthly", dir: "desc" } });
   view.addEventListener("refilter", t.render);
   t.set(rows.map((r) => ({ ...r, href: wlHref(r, "cost") })));
+  if (q.get("window")) store.set("costWindow", window);
   return { cleanup: () => view.removeEventListener("refilter", t.render) };
 };
 

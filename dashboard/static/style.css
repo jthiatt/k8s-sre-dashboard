@@ -367,3 +367,12 @@ dialog button:disabled { opacity: .45; cursor: not-allowed; }
   padding: .7rem 1rem; border-radius: 8px; background: var(--surface); border: 1px solid var(--rule); box-shadow: 0 6px 24px rgba(0,0,0,.3); z-index: 20; }
 .toast.ok { border-left: 4px solid var(--up); }
 .toast.err { border-left: 4px solid var(--down); }
+
+.spark { vertical-align: middle; margin-right: .5rem; overflow: visible; }
+.spark polyline { fill: none; stroke: var(--accent); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.spark circle { fill: transparent; }
+.spark circle:hover { fill: var(--accent); }
+.seg { display: inline-flex; border: 1px solid var(--rule); border-radius: 6px; overflow: hidden; }
+.seg a { padding: .35rem .7rem; color: var(--muted); text-decoration: none; font-size: .85rem; }
+.seg a + a { border-left: 1px solid var(--rule); }
+.seg a.on { background: var(--accent); color: var(--accent-ink); }

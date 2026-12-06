@@ -509,3 +509,37 @@ def log_lines(cluster, namespace, pod, container=None, tail=500, follow=False, s
     while follow:
         time.sleep(r.uniform(0.3, 1.5))
         yield line(r.choice(templates) if r.random() > 0.03 else "{ts} ERROR timeout after {ms}ms calling payments", datetime.now(timezone.utc))
+
+
+def opencost(cluster, window):
+    """OpenCost /allocation/compute (aggregate=namespace,controllerKind,controller, accumulate=false) for the demo
+    world: usage swings with the time of day and week around today's sample, so the trend and averages look real."""
+    import math
+    from dashboard import cost, workloads  # here, not at the top: kube imports demo
+    hourly, n = window == "1d", {"1d": 24, "7d": 7, "30d": 30}[window]
+    hours = 1 if hourly else 24
+    now = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+    if not hourly:
+        now = now.replace(hour=0)
+    steps = []
+    for i in range(n):
+        start = now - timedelta(hours=hours * (n - i))
+        step = {}
+        for w in workloads.workloads(cluster):
+            if w["kind"] in ("CronJob", "Job"):
+                continue
+            r = _rng("oc", cluster, w["name"], i)
+            swing = 1 + 0.35 * math.sin((start.hour if hourly else start.weekday()) / (24 if hourly else 7) * 2 * math.pi) + r.uniform(-0.1, 0.1)
+            growth = 0.85 + 0.15 * i / max(n - 1, 1)
+            cpu_used, mem_used = w["cpu"] * swing * growth, w["memory"] * (0.9 + 0.1 * swing) * growth
+            cpu, mem = max(w["cpu_request"], cpu_used), max(w["mem_request"], mem_used)
+            cpu_cost, ram_cost = cpu * hours * cost.CPU_HOURLY, mem / 2**30 * hours * cost.MEM_HOURLY
+            step[f'{w["namespace"]}/{w["kind"].lower()}/{w["name"]}'] = {
+                "properties": {"cluster": cluster, "namespace": w["namespace"], "controllerKind": w["kind"].lower(), "controller": w["name"]},
+                "window": {"start": start.strftime("%Y-%m-%dT%H:%M:%SZ"), "end": (start + timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%SZ")},
+                "minutes": hours * 60, "cpuCores": cpu, "cpuCoreHours": cpu * hours, "cpuCoreRequestAverage": w["cpu_request"],
+                "cpuCoreUsageAverage": cpu_used, "cpuCost": cpu_cost, "ramBytes": mem, "ramByteHours": mem * hours,
+                "ramByteRequestAverage": w["mem_request"], "ramByteUsageAverage": mem_used, "ramCost": ram_cost,
+                "totalCost": cpu_cost + ram_cost}
+        steps.append(step)
+    return {"code": 200, "data": steps}

@@ -10,36 +10,67 @@ HEADROOM = float(os.environ.get("RIGHTSIZE_HEADROOM", "1.3"))  # suggested reque
 GIB = 2**30
 
 
-def workload_cost(w):
-    cpu, mem = max(w["cpu_request"], w["cpu"]), max(w["mem_request"], w["memory"]) / GIB
+def workload_cost(w, h=None, window=None):
+    """Monthly cost. h: this workload's history (history.for_cluster) over `window`, if a source is configured."""
+    h = h or {}
+    if h.get("hours"):  # OpenCost: real allocated cost over the window, as a monthly rate
+        rate = HOURS_PER_MONTH / h["hours"]
+        cpu_price = h["cpu_cost"] / h["cpu_core_hours"] if h["cpu_core_hours"] else CPU_HOURLY
+        mem_price = h["mem_cost"] / h["mem_gib_hours"] if h["mem_gib_hours"] else MEM_HOURLY
+        idle = (max(h["cpu_req_core_hours"] - h["cpu_used_core_hours"], 0) * cpu_price
+                + max(h["mem_req_gib_hours"] - h["mem_used_gib_hours"], 0) * mem_price) * rate
+        return {"monthly": h["cost"] * rate, "cpu_monthly": h["cpu_cost"] * rate, "mem_monthly": h["mem_cost"] * rate,
+                "idle_monthly": idle, "source": "opencost", "window": window,
+                "cpu_efficiency": h["cpu_used_core_hours"] / h["cpu_req_core_hours"] if h["cpu_req_core_hours"] else None,
+                "mem_efficiency": h["mem_used_gib_hours"] / h["mem_req_gib_hours"] if h["mem_req_gib_hours"] else None}
+    averaged = "cpu_avg" in h  # Prometheus: average usage over the window instead of one sample
+    used_cpu, used_mem = (h["cpu_avg"], h.get("mem_avg", 0)) if averaged else (w["cpu"], w["memory"])
+    has = averaged or w["has_metrics"]
+    cpu, mem = max(w["cpu_request"], used_cpu), max(w["mem_request"], used_mem) / GIB
     cpu_cost, mem_cost = cpu * CPU_HOURLY * HOURS_PER_MONTH, mem * MEM_HOURLY * HOURS_PER_MONTH
-    idle = (max(w["cpu_request"] - w["cpu"], 0) * CPU_HOURLY
-            + max(w["mem_request"] - w["memory"], 0) / GIB * MEM_HOURLY) * HOURS_PER_MONTH
+    idle = (max(w["cpu_request"] - used_cpu, 0) * CPU_HOURLY
+            + max(w["mem_request"] - used_mem, 0) / GIB * MEM_HOURLY) * HOURS_PER_MONTH
     return {
         "monthly": cpu_cost + mem_cost, "cpu_monthly": cpu_cost, "mem_monthly": mem_cost,
-        "idle_monthly": idle if w["has_metrics"] else None,
-        "cpu_efficiency": w["cpu"] / w["cpu_request"] if w["cpu_request"] and w["has_metrics"] else None,
-        "mem_efficiency": w["memory"] / w["mem_request"] if w["mem_request"] and w["has_metrics"] else None,
+        "idle_monthly": idle if has else None, "source": "prometheus" if averaged else "sample",
+        "window": window if averaged else None,
+        "cpu_efficiency": used_cpu / w["cpu_request"] if w["cpu_request"] and has else None,
+        "mem_efficiency": used_mem / w["mem_request"] if w["mem_request"] and has else None,
     }
 
 
-def recommendation(w, c):
+def basis(w, h, window):
+    """Per-pod CPU and memory to size requests from, and where those numbers came from."""
+    pods = max(len(w["pods"]), 1)
+    if "cpu_p95" in h:
+        return h["cpu_p95"], h.get("mem_p95", 0), f"p95 over {window} (Prometheus)"
+    if h.get("hours"):
+        return h["cpu_used_core_hours"] / h["hours"] / pods, h["mem_used_gib_hours"] * GIB / h["hours"] / pods, f"{window} average (OpenCost)"
+    if "cpu_avg" in h:
+        return h["cpu_avg"] / pods, h.get("mem_avg", 0) / pods, f"{window} average (Prometheus)"
+    return w["cpu"] / pods, w["memory"] / pods, "current usage (one metrics-server sample)"
+
+
+def recommendation(w, c, h=None, window=None):
     """A rightsizing suggestion for over-requested workloads (per pod), or for ones with no requests at all."""
+    h = h or {}
     pods = max(len(w["pods"]), 1)
     if not w["cpu_request"] and not w["mem_request"]:
         return {"kind": "no-requests", "text": "No resource requests set. The scheduler can't place it reliably and "
                 "its cost lands on whoever shares the node. Set requests from observed usage."}
     if c["idle_monthly"] is None or c["idle_monthly"] < 5:
         return None
-    cpu = max(w["cpu"] / pods * HEADROOM, 0.01)
-    mem = max(w["memory"] / pods * HEADROOM, 16 * 2**20)
+    cpu_used, mem_used, source = basis(w, h, window)
+    cpu = max(cpu_used * HEADROOM, 0.01)
+    mem = max(mem_used * HEADROOM, 16 * 2**20)
     save = (max(w["cpu_request"] - cpu * pods, 0) * CPU_HOURLY
             + max(w["mem_request"] - mem * pods, 0) / GIB * MEM_HOURLY) * HOURS_PER_MONTH
     if save < 5:
         return None
-    return {"kind": "rightsize", "save_monthly": save, "cpu_request": cpu, "mem_request": mem,
+    check = "" if "p95" in source else ", then watch p95 before going lower"
+    return {"kind": "rightsize", "save_monthly": save, "cpu_request": cpu, "mem_request": mem, "basis": source,
             "text": f"Requests are well above usage. Try cpu: {fmt_cpu(cpu)}, memory: {fmt_mem(mem)} per pod "
-                    f"(current usage plus {round((HEADROOM - 1) * 100)}% headroom), then watch p95 before going lower."}
+                    f"({source} plus {round((HEADROOM - 1) * 100)}% headroom){check}."}
 
 
 def fmt_cpu(cores):
@@ -50,20 +81,30 @@ def fmt_mem(b):
     return f"{round(b / 2**20)}Mi" if b < GIB else f"{b / GIB:.2g}Gi"
 
 
-def summarize(ws):
-    """-> totals by cluster and namespace, plus the workloads sorted by spend."""
+def summarize(ws, hist=None):
+    """-> totals by cluster and namespace (with a cost trend when there's history), and the workloads by spend.
+    hist: {cluster: history.for_cluster(...)}."""
+    hist = hist or {}
     rows, by_cluster, by_ns = [], {}, {}
     for w in ws:
-        c = workload_cost(w)
+        hc = hist.get(w["cluster"]) or {}
+        h = (hc.get("workloads") or {}).get((w["namespace"], w["kind"], w["name"]))
+        c = workload_cost(w, h, hc.get("window"))
         rows.append({**{k: w[k] for k in ("cluster", "namespace", "kind", "name", "cpu", "memory", "cpu_request", "mem_request")},
-                     **c, "recommendation": recommendation(w, c)})
+                     **c, "recommendation": recommendation(w, c, h, hc.get("window"))})
         for bucket, key in ((by_cluster, w["cluster"]), (by_ns, (w["cluster"], w["namespace"]))):
             b = bucket.setdefault(key, {"monthly": 0.0, "idle_monthly": 0.0})
             b["monthly"] += c["monthly"]
             b["idle_monthly"] += c["idle_monthly"] or 0
+    for cluster, b in by_cluster.items():
+        b["trend"] = [p["total"] for p in (hist.get(cluster) or {}).get("trend", [])]
+    for (cluster, ns), b in by_ns.items():
+        b["trend"] = [p["namespaces"].get(ns, 0) for p in (hist.get(cluster) or {}).get("trend", [])]
     rows.sort(key=lambda r: -r["monthly"])
     return {
         "prices": {"cpu_core_hourly": CPU_HOURLY, "mem_gb_hourly": MEM_HOURLY},
+        "history": {c: {**{k: v[k] for k in ("source", "usage_source", "window", "error")},
+                        "steps": [p["start"] for p in v["trend"]]} for c, v in hist.items()},
         "total_monthly": sum(r["monthly"] for r in rows),
         "idle_monthly": sum(r["idle_monthly"] or 0 for r in rows),
         "by_cluster": [{"cluster": k, **v} for k, v in sorted(by_cluster.items(), key=lambda kv: -kv[1]["monthly"])],

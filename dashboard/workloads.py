@@ -82,10 +82,12 @@ def requests_limits(template_spec):
     out = {"cpu_request": 0.0, "cpu_limit": 0.0, "mem_request": 0.0, "mem_limit": 0.0}
     for c in template_spec.get("containers", []):
         r = c.get("resources") or {}
-        out["cpu_request"] += qty((r.get("requests") or {}).get("cpu"))
-        out["mem_request"] += qty((r.get("requests") or {}).get("memory"))
-        out["cpu_limit"] += qty((r.get("limits") or {}).get("cpu"))
-        out["mem_limit"] += qty((r.get("limits") or {}).get("memory"))
+        req, lim = r.get("requests") or {}, r.get("limits") or {}
+        # a limit without a request: Kubernetes sets the request to the limit
+        out["cpu_request"] += qty(req.get("cpu") or lim.get("cpu"))
+        out["mem_request"] += qty(req.get("memory") or lim.get("memory"))
+        out["cpu_limit"] += qty(lim.get("cpu"))
+        out["mem_limit"] += qty(lim.get("memory"))
     return out
 
 

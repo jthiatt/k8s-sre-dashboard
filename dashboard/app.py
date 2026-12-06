@@ -5,7 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from flask import Flask, Response, abort, g, jsonify, render_template, request
 
-from dashboard import actions, auth, logs, misconfig, cost, kube, pipelines, runbooks, status, vulns, workloads
+from dashboard import actions, auth, history, logs, misconfig, cost, kube, pipelines, runbooks, status, vulns, workloads
 
 app = Flask(__name__)
 pool = ThreadPoolExecutor(max_workers=16)
@@ -23,14 +23,22 @@ def per_cluster(fn, cluster=None):
     return out, errors
 
 
+def cost_history(cluster, ws, window=None):
+    """OpenCost/Prometheus history for a cluster (cached), or an empty one when neither is configured."""
+    return history.for_cluster(cluster, window, ws, (cost.CPU_HOURLY, cost.MEM_HOURLY))
+
+
 def enriched(cluster):
     """Workloads with their cost and vulnerability summary attached."""
     reports = vulns.reports(cluster)
+    ws = workloads.workloads(cluster)
+    hist = cost_history(cluster, ws)
     rows = []
-    for w in workloads.workloads(cluster):
+    for w in ws:
+        h = hist["workloads"].get((w["namespace"], w["kind"], w["name"]))
         rows.append({**{k: v for k, v in w.items() if k != "pods"}, "pod_count": len(w["pods"]),
                      "pods_brief": [{k: p[k] for k in ("name", "status", "containers")} for p in w["pods"]],
-                     "cost": cost.workload_cost(w),
+                     "cost": cost.workload_cost(w, h, hist["window"]),
                      "vulns": vulns.summary(reports.get((w["namespace"], w["kind"], w["name"]), []))})
     return rows
 
@@ -128,12 +136,14 @@ def api_workload(cluster, namespace, kind, name):
     audit = misconfig.audits(cluster).get((namespace, kind, name))
     app_name = w["argo_app"]
     argo = next((a for a in pipelines.apps(cluster) if a["name"] == app_name), None) if app_name else None
-    c = cost.workload_cost(w)
+    hist = cost_history(cluster, workloads.workloads(cluster))
+    h = hist["workloads"].get((namespace, kind, name))
+    c = cost.workload_cost(w, h, hist["window"])
     states = {p["status"] for p in w["pods"]} | {p["last_termination"] for p in w["pods"] if p["last_termination"]}
     if w["batch"]:  # a finished pod's Error isn't a crash loop; the Job's reason (BackoffLimitExceeded) picks the runbook
         runs = w["batch"].get("runs") or [w["batch"]]
         states = (states - {"Error", "Completed"}) | {r.get("reason") or r.get("state") for r in runs[:1]}
-    return jsonify({**w, "cost": c, "recommendation": cost.recommendation(w, c),
+    return jsonify({**w, "cost": c, "recommendation": cost.recommendation(w, c, h, hist["window"]),
                     "vuln_summary": vulns.summary(reports), "vuln_reports": reports,
                     "misconfig": audit, "exposed_secrets": misconfig.secrets(cluster).get((namespace, kind, name), []),
                     "events": workloads.events(cluster, namespace, name),
@@ -143,8 +153,10 @@ def api_workload(cluster, namespace, kind, name):
 
 @app.get("/api/cost")
 def api_cost():
+    window = history.window_or_default(request.args.get("window"))
     rows, errors = per_cluster(workloads.workloads, request.args.get("cluster"))
-    return jsonify({**cost.summarize(rows), "errors": errors})
+    hist = {c: cost_history(c, [w for w in rows if w["cluster"] == c], window) for c in {w["cluster"] for w in rows}}
+    return jsonify({**cost.summarize(rows, hist), "window": window, "windows": list(history.WINDOWS), "errors": errors})
 
 
 @app.get("/api/vulns")
