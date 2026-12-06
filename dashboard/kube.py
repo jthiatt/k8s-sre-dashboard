@@ -63,13 +63,15 @@ def _call(cluster, path, query, stream=False, method="GET", body=None, content_t
         method, path, query_params=[(k, v) for k, v in query.items() if v not in (None, "")],
         header_params={"Accept": "application/json", **({"Content-Type": content_type} if content_type else {})},
         body=body, auth_settings=["BearerToken"])
-    from urllib3.exceptions import HTTPError
+    from urllib3.exceptions import HTTPError, ReadTimeoutError
     try:
         resp = api.call_api(method, url, header_params=headers, body=body, post_params=post,
                             _request_timeout=(CONNECT_TIMEOUT, None if stream else TIMEOUT)).response
     except HTTPError as e:  # connect/read timeout, refused, DNS, TLS
-        _down[cluster] = (time.time(), f"{type(e).__name__}: {e}"[:200])
-        raise ConnectionError(_down[cluster][1]) from e
+        msg = f"{type(e).__name__}: {e}"[:200]
+        if not isinstance(getattr(e, "reason", None) or e, ReadTimeoutError):  # one slow call isn't a dead cluster
+            _down[cluster] = (time.time(), msg)
+        raise ConnectionError(msg) from e
     _down.pop(cluster, None)
     if not 200 <= resp.status < 300:
         raise ApiError(resp.status, resp.reason, resp.data)

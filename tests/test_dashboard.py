@@ -166,6 +166,32 @@ def test_unreachable_cluster_fails_fast_after_first_timeout(monkeypatch):
     assert calls == [(kube.CONNECT_TIMEOUT, kube.TIMEOUT)]  # only the first call waited
 
 
+def test_a_slow_call_does_not_mark_the_cluster_down(monkeypatch):
+    from urllib3.exceptions import MaxRetryError, ReadTimeoutError
+
+    from dashboard import kube
+
+    calls = []
+
+    class SlowMetrics:
+        def param_serialize(self, method, path, **kw):
+            return "GET", path, {}, None, []
+
+        def call_api(self, method, url, **kw):
+            calls.append(url)
+            if "metrics" in url:  # a hung APIService
+                raise MaxRetryError(None, url, ReadTimeoutError(None, url, "read timed out"))
+            return type("R", (), {"response": type("Resp", (), {"status": 200, "data": b"{}", "reason": "OK"})()})()
+
+    monkeypatch.setattr(kube, "DEMO", False)
+    monkeypatch.setattr(kube, "clusters", lambda: ["slow"])
+    monkeypatch.setattr(kube, "_client", lambda c: SlowMetrics())
+    monkeypatch.setattr(kube, "_down", {})
+    with pytest.raises(ConnectionError):
+        kube.get("slow", "/apis/metrics.k8s.io/v1beta1/pods")
+    assert kube.get("slow", "/api/v1/pods") == {} and "slow" not in kube._down
+
+
 @pytest.mark.parametrize("installed,fixed,want", [("v2.4.1", "2.2.10, 2.3.7, 2.4.2", "2.4.2"), ("v1.27.3", "1.26.11, 1.27.4", "1.27.4"),
                                                   ("1.0.0", "1.2.0", "1.2.0"), ("9.9", "1.0, 2.0", "2.0")])
 def test_fix_for_picks_the_installed_branch(installed, fixed, want):
