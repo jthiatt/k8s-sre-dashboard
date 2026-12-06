@@ -93,3 +93,31 @@ def test_pod_still_starting_is_retried_quietly(monkeypatch):
     gen.close()
     assert out[0][0] == "sys" and "waiting to start" in out[0][1]  # the backlog says why it's empty
     assert out[1:] == [("sys", "api-new22 joined"), ("line", "api-new22", "app", "2026-12-05T10:00:09Z up")]
+
+
+def test_a_restarted_container_is_followed_again_without_repeats(monkeypatch):
+    monkeypatch.setattr(logs, "RESCAN_SECONDS", 0)
+    monkeypatch.setattr(logs, "PING_SECONDS", 3600)
+    monkeypatch.setattr(logs.workloads, "find", lambda *a: {"pods": [{"name": "api-crash", "status": "Running", "containers": ["app"]}]})
+    follows = []
+
+    def log_lines(cluster, ns, pod, container=None, tail=500, follow=False, since_time=None, on_open=None):
+        if not follow:  # backlog, then the follow overlaps it (sinceTime is whole seconds)
+            yield from ["2026-12-05T10:00:01.2Z a", "2026-12-05T10:00:01.5Z b"]
+            return
+        follows.append(since_time)
+        if len(follows) == 1:  # the first run of the container, until it crashes
+            yield from ["2026-12-05T10:00:01.2Z a", "2026-12-05T10:00:01.5Z b", "2026-12-05T10:00:02Z c"]
+        elif len(follows) == 2:  # after the restart
+            yield from ["2026-12-05T10:00:02Z c", "2026-12-05T10:00:20Z restarted"]
+    monkeypatch.setattr(logs.kube, "log_lines", log_lines)
+    gen = logs.merged("c", "ns", "Deployment", "api")
+    out = []
+    for ev in gen:
+        out.append(ev)
+        if ev[0] == "line" and ev[3].endswith("restarted"):
+            break
+    gen.close()
+    lines = [e[3].split()[-1] for e in out if e[0] == "line"]
+    assert lines == ["a", "b", "c", "restarted"]  # nothing twice, and the second run shows up
+    assert follows[1] == "2026-12-05T10:00:02Z" and ("sys", "api-crash joined") not in out
