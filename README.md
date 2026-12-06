@@ -9,7 +9,7 @@ like k9s, in a browser.
 | Section | Shows | Source |
 |---|---|---|
 | **Overview** | What needs attention now: degraded workloads, active incidents, critical CVEs; per-cluster health, usage and cost | everything below |
-| **Workloads** | Deployments, StatefulSets, DaemonSets per cluster: readiness, restarts, CPU/memory used vs requested, pods, events | Kubernetes API, metrics-server |
+| **Workloads** | Deployments, StatefulSets, DaemonSets, CronJobs and Jobs per cluster: readiness, restarts, CPU/memory used vs requested, pods, events; a CronJob's recent runs and whether it's overdue | Kubernetes API, metrics-server |
 | **Cost** | Monthly estimate per workload, namespace and cluster; idle spend; rightsizing suggestions | requests + live usage × your prices |
 | **Security** | Image CVEs per workload, ranked by risk, with remediation steps ordered by what each one clears | [Trivy Operator](https://aquasecurity.github.io/trivy-operator/) `VulnerabilityReport`s |
 | **Pipelines** | Argo CD sync/health/history per app, joined to the GitHub Actions runs that built what's deployed | Argo CD `Application`s, GitHub API |
@@ -71,6 +71,12 @@ image, so on a laptop running it with `uv` is simpler.
 | `GITHUB_TOKEN` | – | read access to Actions on your repos; without it, public repos only at 60 requests/hour |
 | `SPLUNK_REALM`, `SPLUNK_API_TOKEN` | – | turns on Status; the other k8s-health status variables (`DETECTOR_MATCH`, `HISTORY_DAYS`, …) work too |
 | `RUNBOOKS_DIR` | `./runbooks` | mount a ConfigMap or git-sync your runbook repo here |
+
+### CronJobs and Jobs
+
+A CronJob is **degraded** when its last finished run failed, or when it hasn't succeeded for more than twice its
+usual interval (estimated from the gaps between its recent runs, plus 5 minutes). Its Jobs appear as runs on the
+CronJob, not as separate workloads. Batch pods only count toward cost while they're running.
 
 ### Linking CI to deploys
 

@@ -65,6 +65,10 @@ function meter(used, req, fmt, hasMetrics = true) {
   return html`<span class="meter ${f > 1 ? "over" : ""}" title="${label}${f != null ? ` · ${pct(f)} of request` : ""}">
     <span class="bar"><i style="width:${Math.min((f ?? 0) * 100, 100)}%"></i></span><span class="lbl">${label}</span></span>`;
 }
+const podOk = (p) => /^(Running|Completed|Succeeded)$/.test(p.status);  // finished batch pods are fine
+const firstBadPod = (pods) => pods.find((p) => !podOk(p)) || pods.find((p) => p.status !== "Completed") || pods[0];
+const isBatch = (w) => w.kind === "CronJob" || w.kind === "Job";
+const readyText = (w) => isBatch(w) ? w.health_reason : `${w.ready}/${w.desired} ready`;
 const reasonCls = (s) => /BackOff|Err|OOM|Error|Failed|Invalid/.test(s) ? "reason-bad" : /Running|Completed|Succeeded/.test(s) ? "" : "reason-warn";
 const wlHref = (w, tab) => `#/w/${enc(w.cluster)}/${enc(w.namespace)}/${w.kind}/${enc(w.name)}${tab ? `?tab=${tab}` : ""}`;
 const logHref = (cluster, ns, pod, container) => `#/logs/${enc(cluster)}/${enc(ns)}/${enc(pod)}${container ? `?container=${enc(container)}` : ""}`;
@@ -150,9 +154,9 @@ views.overview = async () => {
           ${incidents.map((i) => html`<li>${st("alert", "alert")}<span class="what"><a href="#/status">${i.rule || i.detector}</a>
             <span class="sub"> · ${i.severity}, since ${dur(Math.round((Date.now() - i.started_ms) / 1000))} ago</span></span></li>`)}
           ${problems.slice(0, 12).map((w) => {
-            const bad = w.pods_brief.filter((p) => p.status !== "Running");
+            const bad = w.pods_brief.filter((p) => !podOk(p));
             return html`<li>${st(w.health)}<span class="what"><a class="name" href="${wlHref(w)}">${w.name}</a>
-              <span class="sub"> ${w.cluster}/${w.namespace} · ${w.ready}/${w.desired} ready${bad.length ? ` · ${[...new Set(bad.map((p) => p.status))].join(", ")}` : ""}</span></span>
+              <span class="sub"> ${w.cluster}/${w.namespace} · ${readyText(w)}${bad.length && !isBatch(w) ? ` · ${[...new Set(bad.map((p) => p.status))].join(", ")}` : ""}</span></span>
               ${bad[0] ? html`<a class="btn" href="${logHref(w.cluster, w.namespace, bad[0].name)}">Logs</a>` : ""}</li>`;
           })}</ul>` : html`<p class="muted">No degraded workloads or active incidents.</p>`}
       </section>
@@ -193,7 +197,8 @@ views.workloads = async (_, q) => {
     { id: "health", label: "Health", sort: (w) => ({ down: 0, degraded: 1, healthy: 3 })[w.health] ?? 2, cell: (w) => st(w.health) },
     { id: "name", label: "Name", sort: (w) => w.name, cell: (w) => html`<span class="name">${w.name}</span><div class="sub">${w.namespace}${multi ? ` · ${w.cluster}` : ""}</div>` },
     { id: "kind", label: "Kind", opt: true, sort: (w) => w.kind, cell: (w) => w.kind },
-    { id: "ready", label: "Ready", cls: "num", sort: (w) => w.ready / (w.desired || 1), cell: (w) => `${w.ready}/${w.desired}` },
+    { id: "ready", label: "Ready", cls: "num", sort: (w) => isBatch(w) ? -1 : w.ready / (w.desired || 1),
+      cell: (w) => isBatch(w) ? html`<span class="sub">${w.health_reason}</span>` : `${w.ready}/${w.desired}` },
     { id: "restarts", label: "Restarts", cls: "num", sort: (w) => w.restarts, cell: (w) => w.restarts },
     { id: "cpu", label: "CPU", opt: true, sort: (w) => w.cpu, cell: (w) => meter(w.cpu, w.cpu_request, fmtCpu, w.has_metrics) },
     { id: "mem", label: "Memory", opt: true, sort: (w) => w.memory, cell: (w) => meter(w.memory, w.mem_request, fmtMem, w.has_metrics) },
@@ -205,7 +210,7 @@ views.workloads = async (_, q) => {
   const refresh = async () => {
     const d = await loadWorkloads();
     const rows = d.workloads.filter((w) => (!state.cluster || w.cluster === state.cluster) && inNs(w) && (!problemsOnly || w.health === "down" || w.health === "degraded"))
-      .map((w) => ({ ...w, href: wlHref(w), logs: w.pods_brief[0] ? logHref(w.cluster, w.namespace, (w.pods_brief.find((p) => p.status !== "Running") || w.pods_brief[0]).name) : null }));
+      .map((w) => ({ ...w, href: wlHref(w), logs: w.pods_brief[0] ? logHref(w.cluster, w.namespace, firstBadPod(w.pods_brief).name) : null }));
     draw($("#wl-err"), html`${errBanner(d.errors)}`);
     $("#wl-sub").textContent = `${plural(rows.length, "workload")} in ${state.cluster || "all clusters"}${state.ns ? ` / ${state.ns}` : ""}`;
     table.set(rows);
@@ -216,15 +221,15 @@ views.workloads = async (_, q) => {
 
 views.workload = async ([cluster, ns, kind, name], q) => {
   const w = await api(`/api/workloads/${enc(cluster)}/${enc(ns)}/${kind}/${enc(name)}`);
-  const tab = q.get("tab") || "pods";
-  const firstBad = w.pods.find((p) => p.status !== "Running") || w.pods[0];
+  const tab = q.get("tab") || (w.batch?.runs ? "runs" : "pods");
+  const firstBad = w.pods.length ? firstBadPod(w.pods) : null;
   const vs = w.vuln_summary;
-  const tabs = [["pods", "Pods", w.pods.length], ["events", "Events", w.events.length], ["cost", "Cost"],
+  const tabs = [...(w.batch?.runs ? [["runs", "Runs", w.batch.runs.length]] : []), ["pods", "Pods", w.pods.length], ["events", "Events", w.events.length], ["cost", "Cost"],
     ["security", "Security", vs.scanned ? vs.counts.CRITICAL + vs.counts.HIGH : null], ["pipeline", "Pipeline"],
     ["runbooks", "Runbooks", w.runbooks.length], ["spec", "Spec"]];
   draw(view, html`
     <div class="crumbs"><a href="#/workloads?ctx=${enc(cluster)}">${cluster}</a> / ${ns} / ${kind}</div>
-    <div class="head"><div><h1 class="name">${name}</h1><p>${st(w.health)} <span class="muted">· ${w.ready}/${w.desired} ready · up ${dur(w.age)}${w.argo_app ? ` · Argo app ${w.argo_app}` : ""}</span></p></div>
+    <div class="head"><div><h1 class="name">${name}</h1><p>${st(w.health)} <span class="muted">· ${readyText(w)}${w.batch?.schedule ? html` · <code>${w.batch.schedule}</code> · last success ${w.batch.last_success ? `${since(w.batch.last_success)} ago` : "never"}` : ` · up ${dur(w.age)}`}${w.argo_app ? ` · Argo app ${w.argo_app}` : ""}</span></p></div>
       <div class="filters">${firstBad ? html`<a class="btn primary" href="${logHref(cluster, ns, firstBad.name)}">View logs</a>` : ""}
       ${w.runbooks.slice(0, 2).map((r) => html`<a class="btn" href="#/runbooks/${r.slug}">Runbook: ${r.title}</a>`)}</div></div>
     <dl class="figures">
@@ -239,6 +244,14 @@ views.workload = async ([cluster, ns, kind, name], q) => {
   $$("[data-tab]").forEach((b) => b.addEventListener("click", () => history.replaceState(null, "", `${wlHref(w, b.dataset.tab)}`) || render()));
   const el = $("#tab");
   ({
+    runs: () => makeTable(el, [
+      { id: "name", label: "Job", sort: (r) => r.started || "", cell: (r) => html`<span class="name">${r.name}</span>` },
+      { id: "state", label: "Result", sort: (r) => r.state, cell: (r) => html`${st({ Complete: "success", Failed: "failure", Running: "in_progress" }[r.state], r.state)}${r.reason ? html`<div class="sub reason-bad">${r.reason}</div>` : ""}` },
+      { id: "started", label: "Started", cls: "num", sort: (r) => r.started || "", cell: (r) => r.started ? `${since(r.started)} ago` : "–" },
+      { id: "took", label: "Took", cls: "num", sort: (r) => r.duration ?? -1, cell: (r) => dur(r.duration) },
+      { id: "logs", label: "", cell: (r) => { const p = w.pods.find((p) => p.name.startsWith(r.name + "-")); return p ? html`<a class="btn" href="${logHref(cluster, ns, p.name)}">Logs</a>` : html`<span class="sub">pod removed</span>`; } },
+    ], { initialSort: { id: "name", dir: "desc" }, empty: w.batch.suspended ? "Suspended: no runs are scheduled." : "No runs kept. Raise successfulJobsHistoryLimit to keep more." })
+      .set(w.batch.runs.map((r) => { const p = w.pods.find((p) => p.name.startsWith(r.name + "-")); return { ...r, href: p ? logHref(cluster, ns, p.name) : null }; })),
     pods: () => makeTable(el, [
       { id: "name", label: "Pod", sort: (p) => p.name, cell: (p) => html`<span class="name">${p.name}</span>` },
       { id: "status", label: "Status", sort: (p) => p.status, cell: (p) => html`<span class="${reasonCls(p.status)}">${p.status}</span>` },
@@ -630,7 +643,7 @@ async function openLogs(text) {
   const pods = cache.workloads.flatMap((w) => w.pods_brief.map((p) => ({ ...p, w })));
   const pod = pods.find((p) => p.name.toLowerCase() === t)
     || pods.filter((p) => p.name.toLowerCase().includes(t) || p.w.name.toLowerCase().includes(t))
-      .filter((p) => !state.cluster || p.w.cluster === state.cluster).sort((a, b) => (a.status === "Running") - (b.status === "Running"))[0];
+      .filter((p) => !state.cluster || p.w.cluster === state.cluster).sort((a, b) => podOk(a) - podOk(b))[0];
   if (pod) go(logHref(pod.w.cluster, pod.w.namespace, pod.name));
   else go(`#/workloads?filter=${enc(text)}`);
 }
