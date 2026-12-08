@@ -87,6 +87,9 @@ actions:
   # -- Restart, scale, delete pod, Argo CD sync/rollback, resize, autoscale (ACTIONS_ENABLED). With rbac.create, also
   # creates the write ClusterRole. Put the rest (AUTH_PROXY, WRITE_ALLOW, PROD_CONTEXT_PATTERN, ...) in extraEnv.
   enabled: false
+  # -- Also allow shells in running pods from a pod's Terminal button (TERMINAL_ENABLED), and add pods/exec to the
+  # write ClusterRole. Needs enabled. A shell can read the pod's mounted secrets and reach what the pod can reach.
+  terminal: false
 
 # -- Cluster-wide read-only access (pods, logs, events, workloads, metrics, Trivy reports, Argo CD apps).
 # No Secrets. Set false to bring your own ClusterRole bound to serviceAccount.name.

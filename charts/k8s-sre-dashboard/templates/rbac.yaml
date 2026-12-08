@@ -41,7 +41,8 @@ subjects:
   - {kind: ServiceAccount, name: {{ include "sre.serviceAccountName" . }}, namespace: {{ .Release.Namespace }}}
 {{- if .Values.actions.enabled }}
 ---
-# Write access for the actions; keep in step with deploy/rbac-actions.yaml. No create on workloads, no Secrets, no exec.
+# Write access for the actions; keep in step with deploy/rbac-actions.yaml (and rbac-terminal.yaml). No create on
+# workloads, no Secrets; exec only with actions.terminal.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -63,6 +64,11 @@ rules:
   - apiGroups: [argoproj.io]
     resources: [applications]
     verbs: [patch]
+  {{- if .Values.actions.terminal }}
+  - apiGroups: [""]  # the Terminal: create for the websocket upgrade (1.31+), get for older API servers
+    resources: [pods/exec]
+    verbs: [create, get]
+  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

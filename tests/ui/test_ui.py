@@ -571,3 +571,37 @@ def test_traffic_from_the_rail_and_command(page, base_url):
     expect(page).to_have_url(re.compile(r"#/traffic$"))
     expect(page.locator("#tv-ns")).to_have_value("shop")
     expect(page.locator(".t-svg")).to_be_visible()
+
+
+def test_terminal_from_a_pod_type_and_exit(page, base_url, errors, actions_on, monkeypatch):
+    from dashboard import terminal
+    go(page, base_url, "/w/staging/shop/Deployment/web-frontend")
+    expect(page.locator("a.btn", has_text="Terminal")).to_have_count(0)  # actions on, terminal off
+    monkeypatch.setattr(terminal, "ENABLED", True)
+    page.reload()  # same hash: goto wouldn't reload /api/me
+    page.locator("a.btn", has_text="Terminal").first.click()
+    expect(page.locator("#tm-stat")).to_have_text("Connected · web-frontend")
+    rows = page.locator(".xterm-rows")
+    expect(rows).to_contain_text("pretend shell")
+    page.keyboard.type("ls -la")
+    page.keyboard.press("Escape")  # stays in the terminal (vi needs it) instead of blurring
+    page.keyboard.press("Enter")
+    expect(rows).to_contain_text("ls: not run (demo)")
+    page.keyboard.type("exit")
+    page.keyboard.press("Enter")
+    expect(page.locator("#tm-stat")).to_have_text("The shell exited.")
+    assert errors == []
+
+
+def test_terminal_on_prod_asks_for_the_pod_name(page, base_url, actions_on, monkeypatch):
+    from dashboard import kube, terminal
+    monkeypatch.setattr(terminal, "ENABLED", True)
+    pod = next(p["metadata"] for p in kube.get("prod-us-east-1", "/api/v1/pods")["items"] if p["status"]["phase"] == "Running")
+    go(page, base_url, f"/term/prod-us-east-1/{pod['namespace']}/{pod['name']}")
+    expect(page.locator("#tm-stat")).to_contain_text("looks like production")
+    page.locator("#tm-confirm").fill("wrong")
+    page.get_by_role("button", name="Connect").click()
+    expect(page.locator("#tm-stat")).to_contain_text("type the name")
+    page.locator("#tm-confirm").fill(pod["name"])
+    page.locator("#tm-confirm").press("Enter")
+    expect(page.locator("#tm-stat")).to_contain_text("Connected")

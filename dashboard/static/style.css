@@ -272,6 +272,7 @@ pre { background: var(--ink); border: 1px solid var(--rule); border-radius: 6px;
   padding: .5rem 0; font: 12.5px/1.55 var(--mono);
 }
 :root[data-theme="light"] .logs { background: #0f1d29; }
+.term { height: calc(100vh - 15rem); min-height: 20rem; padding: .5rem; background: #08131c; border: 1px solid var(--rule); border-radius: 8px; }
 .logs div { padding: 0 .9rem; white-space: pre; }
 .logs.wrap div { white-space: pre-wrap; overflow-wrap: anywhere; }
 .logs div:hover { background: rgba(255, 255, 255, .04); }

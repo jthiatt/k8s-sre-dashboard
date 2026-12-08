@@ -300,6 +300,7 @@ views.workload = async ([cluster, ns, kind, name], q) => {
       { id: "logs", label: "", cell: (p) => html`<a class="btn" href="${logHref(cluster, ns, p.name)}">Logs</a>
         ${p.restarts ? html`<a class="btn" href="${logHref(cluster, ns, p.name)}${"?previous=1"}">Previous</a>` : ""}
         ${me?.explain && !["Running", "Completed"].includes(p.status) ? explainBtn({ cluster, namespace: ns, kind, name, pod: p.name }, "Explain") : ""}
+        ${me?.terminal && canAct() && p.status === "Running" ? html`<a class="btn" href="${termHref(cluster, ns, p.name)}" title="Open a shell in this pod (t)">Terminal</a>` : ""}
         ${canAct() ? actBtn("delete-pod", { cluster, namespace: ns, name: p.name }, "Delete", "d") : ""}` },
     ], { empty: "No pods." }).set(w.pods.map((p) => ({ ...p, href: logHref(cluster, ns, p.name), logs: logHref(cluster, ns, p.name) }))),
     events: () => makeTable(el, [
@@ -1020,10 +1021,76 @@ views.traffic = async (_, q) => {
   return { cleanup: p.stop };
 };
 
+// ---------- terminal: a shell in a running pod (#68, TERMINAL_ENABLED) ----------
+const termHref = (cluster, ns, pod, container) => `#/term/${enc(cluster)}/${enc(ns)}/${enc(pod)}${container ? `?container=${enc(container)}` : ""}`;
+let xtermReady = null;
+const loadXterm = () => xtermReady ||= new Promise((ok, fail) => {  // ~0.5 MB: only when a terminal opens
+  const css = document.createElement("link");
+  css.rel = "stylesheet"; css.href = "/static/vendor/xterm/xterm.css"; document.head.append(css);
+  const add = (src, next) => { const s = document.createElement("script"); s.src = src; s.onload = next;
+    s.onerror = () => { xtermReady = null; fail(new Error(`couldn't load ${src}`)); }; document.head.append(s); };
+  add("/static/vendor/xterm/xterm.js", () => add("/static/vendor/xterm/addon-fit.js", ok));
+});
+
+views.term = async ([cluster, ns, pod], q) => {
+  if (!cache.workloads) await loadWorkloads().catch(() => {});
+  const wl = (cache.workloads || []).find((w) => w.cluster === cluster && w.namespace === ns && w.pods_brief.some((p) => p.name === pod));
+  const prod = new RegExp(me.prod_pattern, "i").test(cluster);
+  draw(view, html`<div class="crumbs"><a href="#/workloads?ctx=${enc(cluster)}">${cluster}</a> / ${ns}${wl ? html` / <a href="${wlHref(wl)}">${wl.name}</a>` : ""}</div>
+    <div class="head"><div><h1 class="name">${pod}</h1><div class="sub">Terminal</div></div>
+      <span class="logstat" id="tm-stat" aria-live="polite"></span></div>
+    <div class="logbar"><select class="filter" id="tm-c" aria-label="Container" hidden></select>
+      ${prod ? html`<input class="filter" id="tm-confirm" placeholder="Type ${pod} to connect" aria-label="Type the pod name to confirm" autocomplete="off">` : ""}
+      <button class="btn" id="tm-go" type="button">${prod ? "Connect" : "Reconnect"}</button>
+      <a class="btn" href="${logHref(cluster, ns, pod)}">Logs</a></div>
+    <div class="term" id="term"></div>`);
+  const stat = (t, cls = "") => { const s = $("#tm-stat"); s.textContent = t; s.className = `logstat ${cls}`; };
+  if (!me?.terminal || !me?.can_write) { stat(me?.terminal ? "You don't have permission to open a terminal." : "The terminal is turned off (TERMINAL_ENABLED).", "err-text"); $("#tm-go").hidden = true; return; }
+  stat("Loading…");
+  await loadXterm();
+  const term = new Terminal({ cursorBlink: true, fontFamily: "'IBM Plex Mono', ui-monospace, monospace", fontSize: 13, scrollback: 5000, theme: { background: "#08131c" } });
+  const fit = new FitAddon.FitAddon();
+  term.loadAddon(fit); term.open($("#term")); fit.fit();
+  const ro = new ResizeObserver(() => fit.fit()); ro.observe($("#term"));
+  let sid = null, ctrl = null, queue = "", sending = false, container = q.get("container") || "";
+  const send = (body) => fetch(`/api/terminal/${sid}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  const flush = async () => {  // keystrokes in order, batched while a request is in flight
+    if (sending || !queue || !sid) return;
+    sending = true; const data = queue; queue = "";
+    try { await send({ data }); } catch { /* the stream reports the end */ } finally { sending = false; flush(); }
+  };
+  term.onData((d) => { queue += d; flush(); });
+  term.onResize(({ cols, rows }) => sid && send({ cols, rows }).catch(() => {}));
+  const connect = async () => {
+    ctrl?.abort(); ctrl = new AbortController(); sid = null; queue = "";
+    term.reset(); stat("Connecting…");
+    try {
+      const r = await fetch("/api/terminal", { method: "POST", headers: { "Content-Type": "application/json" }, signal: ctrl.signal,
+        body: JSON.stringify({ cluster, namespace: ns, name: pod, container, confirm: $("#tm-confirm")?.value.trim(), cols: term.cols, rows: term.rows }) });
+      if (!r.ok) { const j = await r.json().catch(() => ({})); stat(j.message || j.error || `HTTP ${r.status}`, "err-text"); return; }
+      await readSSE(r, (ev, d) => {
+        if (ev === "open") {
+          sid = d.id; container = d.container; stat(`Connected · ${d.container}`, "on"); term.focus();
+          const sel = $("#tm-c"); sel.hidden = d.containers.length < 2;
+          draw(sel, html`${d.containers.map((c) => html`<option ${c === d.container ? "selected" : ""}>${c}</option>`)}`);
+        } else if (ev === "out") term.write(Uint8Array.from(atob(d), (c) => c.charCodeAt(0)));
+        else if (ev === "end") { sid = null; stat(d); term.write(`\r\n\x1b[2m[${d}]\x1b[0m\r\n`); }
+      });
+      if (sid) { sid = null; stat("Disconnected.", "err-text"); }
+    } catch (e) { if (e.name !== "AbortError") stat(`Disconnected: ${e.message}`, "err-text"); }
+  };
+  $("#tm-go").addEventListener("click", connect);
+  $("#tm-confirm")?.addEventListener("keydown", (e) => { if (e.key === "Enter") connect(); });
+  $("#tm-c").addEventListener("change", (e) => { container = e.target.value; history.replaceState(null, "", termHref(cluster, ns, pod, container)); connect(); });
+  if (prod) { stat(`${cluster} looks like production: type the pod's name to connect.`); $("#tm-confirm").focus(); } else connect();
+  return { cleanup: () => { ctrl?.abort(); ro.disconnect(); term.dispose(); } };
+};
+
 const routes = [
   [/^\/?$/, "overview", "overview"], [/^\/workloads$/, "workloads", "workloads"],
   [/^\/w\/([^/]+)\/([^/]+)\/([^/]+)\/([^/]+)$/, "workload", "workloads"],
   [/^\/logs\/([^/]+)\/([^/]+)\/([^/]+)$/, "logs", "workloads"],
+  [/^\/term\/([^/]+)\/([^/]+)\/([^/]+)$/, "term", "workloads"],
   [/^\/logs\/([^/]+)\/([^/]+)\/(Deployment|StatefulSet|DaemonSet|CronJob|Job)\/([^/]+)$/, "logs", "workloads"],
   [/^\/cost$/, "cost", "cost"], [/^\/security$/, "security", "security"],
   [/^\/pipelines$/, "pipelines", "pipelines"], [/^\/pipelines\/([^/]+)\/([^/]+)$/, "pipeline", "pipelines"],
@@ -1156,7 +1223,7 @@ document.addEventListener("keydown", (e) => {
   const typing = e.target.matches("input, select, textarea");
   if (e.metaKey || e.ctrlKey || e.altKey || document.querySelector("dialog[open]")) return;
   if (typing) {
-    if (e.key === "Escape" && e.target !== input) e.target.blur();
+    if (e.key === "Escape" && e.target !== input && !e.target.closest(".xterm")) e.target.blur();  // vi needs Escape
     return;
   }
   const rows = $$("tr[data-href]", view);
@@ -1182,6 +1249,7 @@ document.addEventListener("keydown", (e) => {
   else if (e.key === "l" && sel?.dataset.logs) location.hash = sel.dataset.logs;
   else if ((e.key === "r" || e.key === "s") && canAct() && (rowWorkload(sel) || current.target)) act(e.key === "r" ? "restart" : "scale", rowWorkload(sel) || current.target);
   else if (e.key === "d" && canAct() && rowPod(sel)) act("delete-pod", rowPod(sel));
+  else if (e.key === "t" && me?.terminal && canAct() && rowPod(sel)) { const p = rowPod(sel); location.hash = termHref(p.cluster, p.namespace, p.name); }
   else if (e.key === "Escape" && location.hash.split("/").length > 2) history.back();
 });
 

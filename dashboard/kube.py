@@ -130,6 +130,23 @@ def log_lines(cluster, namespace, pod, container=None, tail=500, follow=False, p
         yield buf.decode("utf-8", "replace")
 
 
+def exec_ws(cluster, namespace, pod, container, command):
+    """An interactive exec (stdin, tty) -> a kubernetes WSClient: update(), read_channel(), write_channel(), close().
+    Built here rather than with kubernetes.stream.stream, which swaps call_api on the shared ApiClient while it
+    connects (other threads' requests would go out as websockets) and keeps all output in memory."""
+    if DEMO:
+        return demo.exec_ws(cluster, namespace, pod, container, command)
+    if cluster not in clusters():
+        raise NotFound(f"unknown cluster {cluster}")
+    from kubernetes.stream.ws_client import WSClient, get_websocket_url
+    api = _client(cluster)
+    query = [*([("container", container)] if container else []), *(("command", c) for c in command),
+             ("stdin", "true"), ("stdout", "true"), ("stderr", "true"), ("tty", "true")]
+    _, url, headers, _, _ = api.param_serialize("GET", f"/api/v1/namespaces/{namespace}/pods/{pod}/exec",
+                                                query_params=query, auth_settings=["BearerToken"])
+    return WSClient(api.configuration, get_websocket_url(url), headers, False, binary=True)
+
+
 _cache = {}
 
 

@@ -1,0 +1,24 @@
+# Opt-in shells in pods for the Terminal (ACTIONS_ENABLED=true and TERMINAL_ENABLED=true). Apply on top of
+# rbac-actions.yaml. A shell can read whatever the pod mounts (Secrets included) and reach what the pod can reach;
+# to allow it in some namespaces only, bind the ClusterRole with a RoleBinding in each of them instead.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: sre-dashboard-terminal
+rules:
+  - apiGroups: [""]  # create for the websocket upgrade (Kubernetes 1.31+), get for older API servers
+    resources: [pods/exec]
+    verbs: [create, get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: sre-dashboard-terminal
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: sre-dashboard-terminal
+subjects:
+  - kind: ServiceAccount
+    name: sre-dashboard
+    namespace: sre-dashboard

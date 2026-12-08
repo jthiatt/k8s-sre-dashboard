@@ -143,3 +143,20 @@ def test_write_sends_patch_type_and_clears_cache(live, monkeypatch):
     assert kube._cache == {}
     live(Resp(200, b""))
     assert kube.write("c1", "DELETE", "/api/v1/namespaces/a/pods/p") == {}
+
+
+def test_exec_ws_builds_the_websocket_url(monkeypatch):
+    from kubernetes.client import ApiClient, Configuration
+    from kubernetes.stream import ws_client
+    cfg = Configuration(host="https://k8s.example:6443", api_key={"authorization": "t0k"}, api_key_prefix={"authorization": "Bearer"})
+    monkeypatch.setattr(kube, "DEMO", False)
+    monkeypatch.setattr(kube, "clusters", lambda: ["c1"])
+    monkeypatch.setattr(kube, "_client", lambda c: ApiClient(cfg))
+    monkeypatch.setattr(ws_client, "WSClient", lambda conf, url, headers, capture_all, binary: (url, headers, capture_all, binary))
+    url, headers, capture_all, binary = kube.exec_ws("c1", "shop", "web-1", None, ["/bin/sh", "-c", "exec sh"])
+    assert url == ("wss://k8s.example:6443/api/v1/namespaces/shop/pods/web-1/exec?command=/bin/sh&command=-c&command=exec%20sh"
+                   "&stdin=true&stdout=true&stderr=true&tty=true")
+    assert headers["authorization"] == "Bearer t0k" and capture_all is False and binary is True
+    assert "container=web" in kube.exec_ws("c1", "shop", "web-1", "web", ["sh"])[0]
+    with pytest.raises(kube.NotFound):
+        kube.exec_ws("other", "shop", "web-1", None, ["sh"])

@@ -304,6 +304,22 @@ PARAMS = ("replicas", "history_id", "image", "container", "run_as_non_root", "ru
           "min_replicas", "max_replicas", "cpu_percent", "memory_percent")
 
 
+def check(ident, b):
+    """Why this user can't act on b's cluster/namespace/name -> (result, HTTP status, message), or None if they can."""
+    cluster, namespace, name = b.get("cluster"), b.get("namespace"), b.get("name")
+    if not ENABLED:
+        return "denied", 403, "Actions are turned off (ACTIONS_ENABLED)."
+    if not auth.can_write(ident):
+        return "denied", 403, "You don't have permission to make changes."
+    if not all(isinstance(v, str) and v for v in (cluster, namespace, name)) or cluster not in kube.clusters():
+        return "refused", 400, "cluster, namespace and name are required"
+    if not (kube.NAME.match(namespace) and kube.NAME.match(name)):  # they go into API paths: no "/", "..", "?"
+        return "refused", 400, "namespace and name must be Kubernetes names"
+    if needs_typed_name(cluster) and b.get("confirm") != name:
+        return "refused", 400, f"{cluster} looks like production: type the name ({name}) to confirm."
+    return None
+
+
 def perform(ident, action, b, **audit):
     """Check, run and audit one action -> ({"ok", "message"}, HTTP status). The endpoint and chat approvals share it.
     b: cluster, namespace, kind, name, replicas / history_id, confirm. audit: extra fields for the audit line."""
@@ -315,16 +331,8 @@ def perform(ident, action, b, **audit):
         auth.audit(ident, action, cluster, namespace, kind, name, result=result, message=message, **extra, **audit)
         return {"ok": result == "ok", "message": message}, status
 
-    if not ENABLED:
-        return done("denied", 403, "Actions are turned off (ACTIONS_ENABLED).")
-    if not auth.can_write(ident):
-        return done("denied", 403, "You don't have permission to make changes.")
-    if not all(isinstance(v, str) and v for v in (cluster, namespace, name)) or cluster not in kube.clusters():
-        return done("refused", 400, "cluster, namespace and name are required")
-    if not (kube.NAME.match(namespace) and kube.NAME.match(name)):  # they go into API paths: no "/", "..", "?"
-        return done("refused", 400, "namespace and name must be Kubernetes names")
-    if needs_typed_name(cluster) and b.get("confirm") != name:
-        return done("refused", 400, f"{cluster} looks like production: type the name ({name}) to confirm.")
+    if no := check(ident, b):
+        return done(*no)
     try:
         message = ACTIONS[action][1](cluster, namespace, name, ident["user"], kind=kind, **extra)
     except Refused as e:
