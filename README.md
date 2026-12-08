@@ -21,17 +21,36 @@ like k9s, in a browser.
 
 ## Screenshots
 
-From a local Cilium cluster running the labs in `examples/`.
+From a local Cilium cluster running the labs in `examples/`, except Pipelines and Status, which come from the
+`DEMO=1` data (they need Argo CD, GitHub and Splunk).
 
 **Overview:** what needs attention now across clusters: degraded workloads, critical CVEs, CPU throttling, and
 per-cluster health, usage and cost.
 
 ![Overview: health, critical vulnerabilities, CPU throttling and clusters](docs/img/overview.png)
 
-**Traffic:** live Hubble flows for a namespace. `web → api` is amber (about 10% 5xx) and `web → payments` is red
-and dashed (dropped by a NetworkPolicy).
+**Workloads:** every Deployment, StatefulSet, DaemonSet, CronJob and Job: readiness, restarts, CPU and memory against
+requests, throttling, cost and vulnerabilities. Filter, or show only problems or throttled workloads.
 
-![Traffic: service map and live flows](docs/img/traffic.png)
+![Workloads: health, usage, cost and vulnerabilities per workload](docs/img/workloads.png)
+
+**A workload:** its pods, events, resources, cost, security, pipeline, runbooks, traffic and spec, with actions
+(restart, scale, update image) when they're on. Each pod has its logs, a terminal and delete.
+
+![A workload's Pods tab with Logs, Terminal and Delete per pod](docs/img/workload-pods.png)
+
+**Resources:** requests and limits against peak usage per container, CPU throttling, a recommendation to apply, and
+the workload's autoscalers.
+
+![Resources: a CPU-throttled container with a recommendation to remove its CPU limit](docs/img/resources.png)
+
+**Logs:** one pod, or every pod of a workload merged by timestamp, live; filter by regex, errors only, download.
+
+![Logs: a workload's pods merged and followed, with errors highlighted](docs/img/logs.png)
+
+**Terminal:** a shell in a running pod, in the page (see [Terminal](#terminal)).
+
+![Terminal: a bash shell in a running nginx pod](docs/img/terminal.png)
 
 **Cost:** monthly cost per cluster, namespace and workload from Prometheus, with idle spend and rightsizing.
 
@@ -40,6 +59,26 @@ and dashed (dropped by a NetworkPolicy).
 **Security:** Trivy Operator findings for an end-of-life nginx image, ranked by risk, with the fix that clears the most.
 
 ![Security: CVEs by workload and the most widespread CVEs](docs/img/security.png)
+
+**Pipelines:** Argo CD apps with their sync and health, joined to the GitHub Actions runs that built them.
+
+![Pipelines: Argo CD apps, deploys and CI runs](docs/img/pipelines.png)
+
+**Status:** the [k8s-health](https://github.com/jthiatt/k8s-health) status page: each service's state and 30-day
+uptime per cluster, and recent incidents.
+
+![Status: services per cluster with 30-day uptime bars](docs/img/status.png)
+
+**Runbooks:** Markdown runbooks, linked from failing pods and status services.
+
+![Runbooks: the OOMKilled runbook](docs/img/runbook.png)
+
+**Traffic:** live Hubble flows for a namespace. `web → api` is amber (about 10% 5xx) and `web → payments` is red
+and dashed (dropped by a NetworkPolicy).
+
+![Traffic: service map and live flows](docs/img/traffic.png)
+
+Explain and the troubleshooting chat aren't shown: they need a Claude API key.
 
 ## Try it
 
