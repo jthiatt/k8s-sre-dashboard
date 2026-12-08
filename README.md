@@ -23,6 +23,11 @@ like k9s, in a browser.
 
 From a local Cilium cluster running the labs in `examples/`.
 
+**Overview:** what needs attention now across clusters: degraded workloads, critical CVEs, CPU throttling, and
+per-cluster health, usage and cost.
+
+![Overview: health, critical vulnerabilities, CPU throttling and clusters](docs/img/overview.png)
+
 **Traffic:** live Hubble flows for a namespace. `web → api` is amber (about 10% 5xx) and `web → payments` is red
 and dashed (dropped by a NetworkPolicy).
 
