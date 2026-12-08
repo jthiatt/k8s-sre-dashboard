@@ -47,6 +47,9 @@ spec:
             - {name: RUNBOOKS_DIR, value: {{ include "sre.runbooksDir" . | quote }}}
             {{- if .Values.actions.enabled }}
             - {name: ACTIONS_ENABLED, value: "true"}
+            {{- if .Values.actions.terminal }}
+            - {name: TERMINAL_ENABLED, value: "true"}
+            {{- end }}
             {{- end }}
             {{- if .Values.splunk.realm }}
             - {name: SPLUNK_REALM, value: {{ .Values.splunk.realm | quote }}}

@@ -9,7 +9,7 @@ from urllib.parse import urlparse
 
 from flask import stream_with_context, Flask, Response, abort, g, jsonify, render_template, request
 
-from dashboard import actions, auth, chat, explain, gitops, hubble, resources, history, logs, misconfig, cost, kube, pipelines, runbooks, status, throttling, vulns, workloads
+from dashboard import actions, auth, chat, explain, gitops, hubble, resources, history, logs, misconfig, cost, kube, pipelines, runbooks, status, terminal, throttling, vulns, workloads
 
 app = Flask(__name__)
 pool = ThreadPoolExecutor(max_workers=16)
@@ -62,7 +62,7 @@ def who():
 @app.get("/api/me")
 def api_me():
     return jsonify({**g.identity, "auth_proxy": auth.AUTH_PROXY, "can_write": auth.can_write(g.identity),
-                    "actions": actions.ENABLED, "prod_pattern": actions.PROD.pattern, "explain": explain.ENABLED, "chat": explain.ENABLED and g.identity.get("user") is not None,
+                    "actions": actions.ENABLED, "terminal": actions.ENABLED and terminal.ENABLED, "prod_pattern": actions.PROD.pattern, "explain": explain.ENABLED, "chat": explain.ENABLED and g.identity.get("user") is not None,
                     "traffic": [c for c in kube.clusters() if hubble.enabled(c)]})
 
 
@@ -389,6 +389,51 @@ def api_traffic(cluster, namespace):
             yield ev("error", f"{type(e).__name__}: {e}"[:400])
 
     return Response(gen(), mimetype="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+@app.post("/api/terminal")
+def api_terminal():
+    """Open a shell in a pod. JSON body: cluster, namespace, name (the pod), container, confirm, cols, rows.
+    Server-sent events: `open` ({id, container, containers}), `out` (base64 bytes), `end` (why it ended)."""
+    if cross_site():
+        abort(403)
+    b = request.get_json(force=False, silent=True)
+    if not isinstance(b, dict):
+        return jsonify({"error": "send a JSON object with Content-Type: application/json"}), 415
+    s, err = terminal.open_session(g.identity, b)
+    if err:
+        return jsonify(err[0]), err[1]
+    out = terminal.output(s)
+
+    def gen():
+        try:
+            yield f"event: open\ndata: {json.dumps({k: s[k] for k in ('id', 'container', 'containers')})}\n\n"
+            for kind, data in out:
+                yield ": ping\n\n" if kind == "ping" else f"event: {kind}\ndata: {json.dumps(data)}\n\n"
+        finally:
+            out.close()
+    resp = Response(gen(), mimetype="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+    resp.call_on_close(lambda: terminal.close(s))  # the tab went away before the stream started
+    return resp
+
+
+@app.post("/api/terminal/<sid>")
+def api_terminal_input(sid):
+    """Keystrokes ({"data": "..."}) or a resize ({"cols", "rows"}) for a terminal this user opened."""
+    if cross_site():
+        abort(403)
+    s, b = terminal.find(g.identity, sid), request.get_json(force=False, silent=True)
+    if not s:
+        return jsonify({"error": "no such terminal (it ended?)"}), 404
+    if not isinstance(b, dict):
+        return jsonify({"error": "send a JSON object with Content-Type: application/json"}), 415
+    try:
+        if isinstance(b.get("data"), str):
+            terminal.write(s, b["data"][:65536])
+        terminal.resize(s, b.get("cols"), b.get("rows"))
+    except Exception as e:  # the shell went away mid-keystroke
+        return jsonify({"error": f"{type(e).__name__}: {e}"[:300]}), 410
+    return "", 204
 
 
 @app.get("/api/logs/<cluster>/<namespace>/<pod>")

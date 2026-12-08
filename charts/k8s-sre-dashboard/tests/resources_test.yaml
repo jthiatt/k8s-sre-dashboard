@@ -56,6 +56,21 @@ tests:
       - isKind: {of: ClusterRole}
       - contains: {path: rules, content: {apiGroups: [""], resources: [pods], verbs: [delete]}}
       - notContains: {path: rules, content: {apiGroups: [""], resources: [secrets]}, any: true}
+  - it: allows exec only with actions.terminal
+    template: templates/rbac.yaml
+    set:
+      actions.enabled: true
+    documentIndex: 2
+    asserts:
+      - notContains: {path: rules, content: {apiGroups: [""], resources: [pods/exec], verbs: [create, get]}}
+  - it: adds pods/exec to the write role with actions.terminal
+    template: templates/rbac.yaml
+    set:
+      actions.enabled: true
+      actions.terminal: true
+    documentIndex: 2
+    asserts:
+      - contains: {path: rules, content: {apiGroups: [""], resources: [pods/exec], verbs: [create, get]}}
   - it: binds the role to the chart's ServiceAccount in the release namespace
     template: templates/rbac.yaml
     documentIndex: 1

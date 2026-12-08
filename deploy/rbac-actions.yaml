@@ -1,5 +1,5 @@
 # Opt-in write access for the dashboard's actions (ACTIONS_ENABLED=true). Apply on top of rbac.yaml.
-# Only the verbs the actions use: no create, no Secrets, no exec. To limit actions to some namespaces, bind the
+# Only the verbs the actions use: no create, no Secrets, no exec (that is rbac-terminal.yaml, for the Terminal). To limit actions to some namespaces, bind the
 # ClusterRole with a RoleBinding in each of them instead of the ClusterRoleBinding.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole

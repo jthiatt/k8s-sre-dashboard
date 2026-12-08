@@ -133,6 +133,8 @@ image, so on a laptop running it with `uv` is simpler.
 | `AUTH_SIGN_IN_URL` | `/oauth2/start` | where the UI sends you when you're not signed in (`?rd=` is added) |
 | `WRITE_ALLOW` | everyone signed in | emails and groups allowed to make changes, comma-separated |
 | `ACTIONS_ENABLED` | off | `true`: restart, scale, delete pod, Argo CD sync and rollback (see [Actions](#actions)) |
+| `TERMINAL_ENABLED` | off | `true` (with `ACTIONS_ENABLED`): shells in running pods (see [Terminal](#terminal)) |
+| `TERMINAL_MAX_SESSIONS` | `10` | terminals open at once (each holds a server thread) |
 | `PROD_CONTEXT_PATTERN` | `prod` | regex; on matching clusters an action needs the object's name typed |
 | `MAX_REPLICAS` | `100` | the most a scale action may set |
 | `ANTHROPIC_API_KEY` | – | turns on **Explain this** (see [Explain with Claude](#explain-with-claude)) |
@@ -200,12 +202,30 @@ With `ACTIONS_ENABLED=true`, people [allowed to make changes](#sign-in-and-audit
 | Autoscale | Deployment, StatefulSet (Resources tab) | | creates or changes the workload's HPA, or removes it; see [Autoscaling](#autoscaling) |
 | VPA | same | | creates, changes the mode of, or removes the workload's VerticalPodAutoscaler |
 | Open fix PR | Argo CD-managed workload (workload page, Security) | | a pull request in the app's Git repo that changes the image; see [Fix pull requests](#fix-pull-requests) |
+| Terminal | a running pod (Pods tab) | `t` | a shell in the pod, with `TERMINAL_ENABLED` too; see [Terminal](#terminal) |
 
 Every action asks first, naming the cluster, namespace and object. On clusters matching `PROD_CONTEXT_PATTERN` you
 type the name to confirm (the API checks this too). Every attempt is written to the [audit log](#sign-in-and-audit).
 In a cluster, also apply [`deploy/rbac-actions.yaml`](deploy/rbac-actions.yaml): `patch` on workloads, their `scale`
 and Argo CD Applications, `delete` on pods, create/patch/delete on HPAs and VPAs, nothing else. Bind it per namespace
 with RoleBindings to limit where actions work. With the Helm chart, `--set actions.enabled=true` does both.
+
+### Terminal
+
+With `TERMINAL_ENABLED=true` as well as `ACTIONS_ENABLED`, a running pod's **Terminal** button (or `t` on its row)
+opens a shell in it, like `kubectl exec -it <pod> -- sh`: a real terminal in the page (colors, cursor keys, tab
+completion, Ctrl-C, vi), sized to the window. It runs `bash` when the image has it and `sh` otherwise, with
+`TERM=xterm-256color`; pick the container for pods with more than one (the `kubectl.kubernetes.io/default-container`
+annotation, else the first, is the default). An image without a shell (distroless) gets a hint to use
+`kubectl debug` with an ephemeral container instead.
+
+It's off by default even with actions on: a shell can read whatever the pod mounts, Secrets included, and reach
+whatever the pod can. The same people who may make changes can open one, production clusters need the pod's name
+typed, and opening and closing (with how long it lasted) go to the [audit log](#sign-in-and-audit). What's typed
+isn't logged, since it can hold passwords and tokens. Only the person who opened a terminal can type into it; it
+ends when the shell exits or the tab closes. In a cluster, also apply
+[`deploy/rbac-terminal.yaml`](deploy/rbac-terminal.yaml) (`pods/exec`); with the Helm chart,
+`--set actions.enabled=true,actions.terminal=true` does both.
 
 ### Resizing
 

@@ -99,6 +99,17 @@ tests:
       actions.enabled: true
     asserts:
       - contains: {path: "spec.template.spec.containers[0].env", content: {name: ACTIONS_ENABLED, value: "true"}}
+  - it: sets TERMINAL_ENABLED only with actions.enabled and actions.terminal
+    set:
+      actions.enabled: true
+      actions.terminal: true
+    asserts:
+      - contains: {path: "spec.template.spec.containers[0].env", content: {name: TERMINAL_ENABLED, value: "true"}}
+  - it: ignores actions.terminal without actions.enabled
+    set:
+      actions.terminal: true
+    asserts:
+      - notContains: {path: "spec.template.spec.containers[0].env", content: {name: TERMINAL_ENABLED, value: "true"}}
   - it: leaves actions off by default
     asserts:
       - notContains: {path: "spec.template.spec.containers[0].env", content: {name: ACTIONS_ENABLED, value: "true"}}

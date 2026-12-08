@@ -5,6 +5,7 @@ Scenarios baked in: checkout is crash-looping (OOMKilled) in prod-us-east-1, not
 ImagePullBackOff in prod-eu-west-1 after a failed CI run was deployed anyway, search is heavily over-provisioned."""
 import hashlib
 import random
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
@@ -342,6 +343,9 @@ def get(cluster, path, **query):
         return {"items": w[path.rsplit("/", 1)[1]]}
     if path == "/api/v1/pods":
         return {"items": w["pods"]}
+    if path.startswith("/api/v1/namespaces/") and "/pods/" in path:
+        _, ns, _, name = path.rsplit("/", 3)
+        return next((p for p in w["pods"] if p["metadata"]["name"] == name and p["metadata"]["namespace"] == ns), {})
     if path == "/apis/metrics.k8s.io/v1beta1/pods":
         return {"items": w["metrics"]}
     if path.endswith("/configauditreports"):
@@ -554,6 +558,60 @@ def log_lines(cluster, namespace, pod, container=None, tail=500, follow=False, s
     while follow:
         time.sleep(r.uniform(0.3, 1.5))
         yield line(r.choice(templates) if r.random() > 0.03 else "{ts} ERROR timeout after {ms}ms calling payments", datetime.now(timezone.utc))
+
+
+class FakeShell:
+    """kube.exec_ws in the demo: a prompt that echoes what's typed and runs nothing."""
+
+    def __init__(self, pod, container):
+        self.prompt = f"{container}@{pod}:/$ ".encode()
+        self.out, self.line, self.open, self.status = b"demo: a pretend shell; nothing runs.\r\n" + self.prompt, b"", True, b""
+        self.lock = threading.Condition()
+
+    def is_open(self):
+        return self.open
+
+    def update(self, timeout=0):
+        with self.lock:
+            if not self.out and self.open:
+                self.lock.wait(timeout)
+
+    def read_channel(self, channel):
+        with self.lock:
+            if channel == 3:
+                return self.status
+            out, self.out = (self.out, b"") if channel == 1 else (b"", self.out)
+            return out
+
+    def write_channel(self, channel, data):
+        if channel != 0:
+            return
+        with self.lock:
+            for ch in data:
+                ch = bytes([ch])
+                if ch == b"\r":
+                    cmd, self.line = self.line.decode(errors="replace").strip(), b""
+                    if cmd == "exit":
+                        self.open, self.status = False, b'{"status":"Success"}'
+                    else:
+                        self.out += b"\r\n" + (f"{cmd.split()[0]}: not run (demo)\r\n".encode() if cmd else b"") + self.prompt
+                elif ch == b"\x7f":
+                    if self.line:
+                        self.line, self.out = self.line[:-1], self.out + b"\b \b"
+                elif ch == b"\x03":
+                    self.line, self.out = b"", self.out + b"^C\r\n" + self.prompt
+                elif ch >= b" ":
+                    self.line, self.out = self.line + ch, self.out + ch
+            self.lock.notify_all()
+
+    def close(self):
+        with self.lock:
+            self.open = False
+            self.lock.notify_all()
+
+
+def exec_ws(cluster, namespace, pod, container, command):
+    return FakeShell(pod, container)
 
 
 def opencost(cluster, window):
