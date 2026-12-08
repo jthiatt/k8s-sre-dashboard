@@ -19,6 +19,23 @@ like k9s, in a browser.
 | **Runbooks** | Searchable Markdown runbooks, linked from status services and from pod failure states | `runbooks/*.md` |
 | **Logs** | Live-tailing pod logs, one pod or every pod of a workload merged by timestamp; regex filter, errors-only, previous container, download | Kubernetes API |
 
+## Screenshots
+
+From a local Cilium cluster running the labs in `examples/`.
+
+**Traffic:** live Hubble flows for a namespace. `web → api` is amber (about 10% 5xx) and `web → payments` is red
+and dashed (dropped by a NetworkPolicy).
+
+![Traffic: service map and live flows](docs/img/traffic.png)
+
+**Cost:** monthly cost per cluster, namespace and workload from Prometheus, with idle spend and rightsizing.
+
+![Cost: totals, by namespace and per workload](docs/img/cost.png)
+
+**Security:** Trivy Operator findings for an end-of-life nginx image, ranked by risk, with the fix that clears the most.
+
+![Security: CVEs by workload and the most widespread CVEs](docs/img/security.png)
+
 ## Try it
 
 ```bash
@@ -318,6 +335,8 @@ namespace or one workload:
 - **A live flow table** (pause, show only drops, HTTP errors or DNS failures, filter by text), and **Connections**,
   the map as a table, with 5-minute request rate, error rate, p95 latency and drops/s per edge from Hubble's
   Prometheus metrics when they exist.
+
+![Traffic: the Connections tab with 5-minute Prometheus numbers](docs/img/traffic-connections.png)
 
 The chat has a `traffic` tool too, so it can tell a NetworkPolicy drop (`POLICY_DENIED`) from a failing service.
 
