@@ -418,7 +418,7 @@ the free GPUs of each model, and warnings (more GPUs than are free, more than on
 
 For GitHub repos the dashboard checks these as you type and refuses a repo that fails them. For other Git hosts the
 build checks them. The build is a Job in the same namespace (`build-<name>-<id>`, with its logs on the Workloads
-page). It clones the branch, builds the `test` stage with [Kaniko](https://github.com/GoogleContainerTools/kaniko)
+page). It clones the branch, builds the `test` stage with rootless [BuildKit](https://github.com/moby/buildkit)
 so the tests run, and stops there if any fail. Only then does it build the image and push it to
 `BUILD_REGISTRY/<namespace>/<name>:<id>`. When the build succeeds, the dashboard creates your Deployment or Job with
 that image (it checks every 15 seconds; a build that finished more than 10 minutes ago is left alone, so deleting
@@ -431,10 +431,11 @@ the workload sticks). [sre-dashboard-demo-app](https://github.com/jthiatt/sre-da
 | `BUILD_PULL_REGISTRY` | where nodes pull the same images from, if that differs |
 | `BUILD_PUSH_SECRET` | a `kubernetes.io/dockerconfigjson` Secret, in each namespace builds run in, for pushing |
 | `BUILD_INSECURE_REGISTRY` | `true` for a plain-HTTP registry |
-| `BUILD_IMAGE`, `BUILD_GIT_IMAGE` | Kaniko (a `-debug` image: the build script needs its shell) and git |
+| `BUILD_IMAGE`, `BUILD_GIT_IMAGE` | BuildKit (a `-rootless` image, `moby/buildkit:v0.35.2-rootless`) and git |
 | `BUILD_TIMEOUT_MINUTES` | `60` |
 
-Kaniko runs as root, without privileges. A namespace at Pod Security `restricted` rejects the build pod. Private
+BuildKit runs as user 1000, not privileged, but rootless BuildKit needs seccomp and AppArmor `Unconfined` to create
+its own user namespace, so namespaces at Pod Security `baseline` or `restricted` reject the build pod. Private
 repos aren't supported yet: the clone has no credentials. Creating needs `create` on deployments and jobs: the chart
 adds it with `actions.createWorkloads`; without the chart apply [`deploy/rbac-create.yaml`](deploy/rbac-create.yaml).
 What you create isn't in Git: move it to your app's repo to keep it.
