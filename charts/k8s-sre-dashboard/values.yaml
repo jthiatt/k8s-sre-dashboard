@@ -64,8 +64,49 @@ service:
   type: ClusterIP
   port: 80
 
-# -- The dashboard has no login and can read every pod's logs: only expose it behind SSO.
-# Example with ingress-nginx and oauth2-proxy (installed separately at auth.example.com):
+# -- Sign-in in front of the dashboard: an oauth2-proxy sidecar, so the proxy is the only way in (the dashboard
+# listens on localhost in the pod) and the Service points at it. Basic auth (htpasswd), OAuth (GitHub, Google,
+# GitLab...) or any OIDC provider (Okta, Entra ID, Keycloak, Dex, Google Workspace...).
+auth:
+  enabled: false
+  # -- oauth2-proxy's --provider: oidc, github, google, gitlab, azure, keycloak-oidc, ... or htpasswd for basic auth
+  # only (the users in the secret's htpasswd key, no identity provider).
+  provider: oidc
+  # -- For oidc: the issuer, e.g. https://acme.okta.com or https://login.microsoftonline.com/<tenant>/v2.0
+  oidcIssuerUrl: ""
+  # -- The OAuth client id (not for htpasswd).
+  clientId: ""
+  # -- Secret with cookie-secret (16, 24 or 32 random bytes, e.g. `openssl rand -hex 16`), client-secret (not for
+  # htpasswd) and, for basic auth, htpasswd (bcrypt lines: `htpasswd -nB ana`). Required.
+  existingSecret: ""
+  # -- Where the provider sends people back, https://<host>/oauth2/callback. Empty: from the request.
+  redirectUrl: ""
+  # -- Groups of every htpasswd user, for access bindings by group (users are their names).
+  htpasswdGroups: []
+  # -- More oauth2-proxy flags, e.g. --github-org=acme, --oidc-groups-claim=roles, --scope=openid email groups
+  extraArgs: []
+  image: quay.io/oauth2-proxy/oauth2-proxy:v7.15.6
+  resources:
+    requests: {cpu: 10m, memory: 32Mi}
+    limits: {memory: 128Mi}
+
+# -- Who may do what once signed in (ACCESS_POLICY). Roles are sets of permissions: view (workloads, logs, cost,
+# security, pipelines, traffic), actions (restart, scale, ...; needs actions.enabled), terminal (needs
+# actions.terminal), status and runbooks. Built in: admin (everything) and developer (view, actions, status,
+# runbooks). Bindings give a role to users (as the proxy names them: email, or the htpasswd name) and groups;
+# namespaces and/or clusters limit it to those (status and runbooks are cluster-wide and stay whole). Signed-in
+# people without a role see "No access". Empty bindings: everyone signed in may view, WRITE_ALLOW may act.
+access:
+  roles: {}
+    # viewer: [view, status, runbooks]
+    # developer: [view, actions, terminal, status, runbooks]   # redefine the built-in one
+  bindings: []
+    # - {role: admin, users: [ana@acme.io], groups: [sre-admins]}
+    # - {role: developer, groups: [team-shop], namespaces: [shop]}
+    # - {role: viewer, groups: [engineering], clusters: [staging]}
+
+# -- Without auth.enabled the dashboard has no login and can read every pod's logs: only expose it behind SSO.
+# Example with ingress-nginx and an oauth2-proxy installed separately at auth.example.com:
 #   ingress:
 #     enabled: true
 #     className: nginx

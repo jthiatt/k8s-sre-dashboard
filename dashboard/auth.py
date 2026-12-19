@@ -1,13 +1,24 @@
-"""Who's using the dashboard, who may change things, and the audit log of what they changed.
+"""Who's using the dashboard, what they may do, and the audit log of what they changed.
 
-With AUTH_PROXY=true the user comes from a header set by an auth proxy (oauth2-proxy, an ingress's auth-url, IAP...)
-and requests without it get 401. Only enable it when the proxy is the only way in: anyone who can reach the pod
-directly can set the header themselves (restrict that with a NetworkPolicy).
+With AUTH_PROXY=true the user comes from a header set by an auth proxy (oauth2-proxy, as the Helm chart's auth.enabled
+runs it, an ingress's auth-url, IAP...) and requests without it get 401. Only enable it when the proxy is the only way
+in: anyone who can reach the app directly can set the header themselves.
 
-Writes (the actions in #6) are allowed for:
-  - AUTH_PROXY on: signed-in users, or only those in WRITE_ALLOW (emails and/or groups) when it's set;
-  - AUTH_PROXY off, on a laptop: you, with your kubeconfig's permissions (audited as local:<os user>);
-  - AUTH_PROXY off, in a pod: nobody, since every request would act with the ServiceAccount anonymously.
+What people may do comes from permissions. view (workloads, logs, cost, security, pipelines, traffic), actions (the
+changes in actions.py) and terminal are about namespaced objects; status and runbooks are cluster-wide pages.
+  - ACCESS_POLICY (a JSON file of roles and bindings, below) gives each signed-in user the permissions of every role
+    bound to them or to one of their groups; nothing when none is. Built in: admin (everything) and developer (view,
+    actions, status, runbooks). A binding with namespaces (and/or clusters) limits its role's namespaced
+    permissions to those; without either it applies everywhere.
+  - Without it: signed-in users may view, and act (and open terminals) when WRITE_ALLOW is unset or lists them or
+    one of their groups.
+  - AUTH_PROXY off, on a laptop: you, with your kubeconfig's permissions (audited as local:<os user>), are admin.
+  - AUTH_PROXY off, in a pod: everyone may view and nobody may act, since every request would act anonymously.
+
+  {"roles": {"viewer": ["view", "status", "runbooks"]},
+   "bindings": [{"role": "admin", "users": ["ana@acme.io"], "groups": ["sre-admins"]},
+                {"role": "developer", "groups": ["team-shop"], "namespaces": ["shop"]},
+                {"role": "viewer", "groups": ["engineering"], "clusters": ["staging"]}]}
 """
 import getpass
 import json
@@ -18,11 +29,49 @@ from datetime import datetime, timezone
 env_list = lambda name, default="": [x.strip() for x in os.environ.get(name, default).split(",") if x.strip()]
 
 AUTH_PROXY = os.environ.get("AUTH_PROXY", "").lower() in ("1", "true", "yes")
-USER_HEADERS = env_list("AUTH_USER_HEADERS", "X-Forwarded-Email,X-Auth-Request-Email")
+USER_HEADERS = env_list("AUTH_USER_HEADERS", "X-Forwarded-Email,X-Auth-Request-Email,X-Forwarded-User,X-Auth-Request-User")  # email, else the name (htpasswd users have no email)
 GROUP_HEADERS = env_list("AUTH_GROUPS_HEADERS", "X-Forwarded-Groups,X-Auth-Request-Groups")
 SIGN_IN_URL = os.environ.get("AUTH_SIGN_IN_URL", "/oauth2/start")
+SIGN_OUT_URL = os.environ.get("AUTH_SIGN_OUT_URL", "/oauth2/sign_out")
 WRITE_ALLOW = {x.lower() for x in env_list("WRITE_ALLOW")}
 IN_CLUSTER = bool(os.environ.get("KUBERNETES_SERVICE_HOST"))
+PERMISSIONS = ("view", "status", "runbooks", "actions", "terminal")
+CLUSTER_WIDE = {"status", "runbooks"}  # pages about the cluster, not its objects: a binding's namespaces don't limit them
+BUILTIN_ROLES = {"admin": {"*"}, "developer": {"view", "actions", "status", "runbooks"}}
+
+
+def load_policy(path):
+    """The ACCESS_POLICY file -> {"roles": {name: set of permissions}, "bindings": [...]}. Raises on mistakes, so a
+    typo stops the app at start instead of quietly locking people out (or in)."""
+    with open(path) as f:
+        p = json.load(f)
+    if "admin" in (p.get("roles") or {}):
+        raise ValueError(f"{path}: admin is built in (everything) and can't be redefined")
+    roles = {**BUILTIN_ROLES, **{name: set(perms) for name, perms in (p.get("roles") or {}).items()}}
+    for name, perms in roles.items():
+        if bad := perms - {*PERMISSIONS, "*"}:
+            raise ValueError(f"{path}: role {name} has unknown permissions {sorted(bad)} (known: {', '.join(PERMISSIONS)}, *)")
+    bindings = p.get("bindings") or []
+    for b in bindings:
+        if b.get("role") not in roles:
+            raise ValueError(f"{path}: binding to unknown role {b.get('role')!r} (roles: {', '.join(roles)})")
+        if not (b.get("users") or b.get("groups")):
+            raise ValueError(f"{path}: the binding to {b['role']} names no users or groups")
+        if any(not isinstance(b.get(k, []), list) for k in ("users", "groups", "namespaces", "clusters")):
+            raise ValueError(f"{path}: users, groups, namespaces and clusters are lists")
+    return {"roles": roles, "bindings": [{"role": b["role"], "users": {u.lower() for u in b.get("users") or []},
+                                          "groups": {g.lower() for g in b.get("groups") or []},
+                                          "scope": _scope(b.get("clusters"), b.get("namespaces"))} for b in bindings]}
+
+
+def _scope(clusters, namespaces):
+    """-> None (everywhere) or a frozenset of (cluster, namespace) pairs, "*" for any."""
+    if not clusters and not namespaces:
+        return None
+    return frozenset((c, n) for c in clusters or ["*"] for n in namespaces or ["*"])
+
+
+POLICY = load_policy(os.environ["ACCESS_POLICY"]) if os.environ.get("ACCESS_POLICY") else None
 
 
 def identity(headers):
@@ -36,12 +85,60 @@ def identity(headers):
     return {"user": user, "groups": groups, "local": False}
 
 
-def can_write(ident):
-    if not ident or not ident["user"]:
-        return False
+def _bound(ident):
+    """The policy's bindings that name this user or one of their groups."""
+    if not POLICY or not ident or not ident["user"] or ident["local"]:
+        return []
+    me, groups = ident["user"].lower(), {g.lower() for g in ident["groups"]}
+    return [b for b in POLICY["bindings"] if me in b["users"] or groups & b["groups"]]
+
+
+def roles(ident):
+    return sorted({b["role"] for b in _bound(ident)})
+
+
+def grants(ident):
+    """-> {permission: None (everywhere) or frozenset of (cluster, namespace) pairs it's limited to}."""
+    everything = dict.fromkeys(PERMISSIONS)
+    if not ident:
+        return {}
     if ident["local"]:
-        return not IN_CLUSTER
-    return not WRITE_ALLOW or bool(WRITE_ALLOW & {ident["user"].lower(), *(g.lower() for g in ident["groups"])})
+        return {p: None for p in ("view", *CLUSTER_WIDE)} if IN_CLUSTER else everything
+    if not POLICY:
+        allowed = not WRITE_ALLOW or bool(WRITE_ALLOW & {ident["user"].lower(), *(g.lower() for g in ident["groups"])})
+        return everything if allowed else {p: None for p in ("view", *CLUSTER_WIDE)}
+    out = {}
+    for b in _bound(ident):
+        perms = POLICY["roles"][b["role"]]
+        for p in PERMISSIONS if "*" in perms else perms:
+            scope = None if p in CLUSTER_WIDE else b["scope"]
+            out[p] = None if scope is None or (p in out and out[p] is None) else (out.get(p) or frozenset()) | scope
+    return out
+
+
+def permissions(ident):
+    """The permissions this user has somewhere."""
+    return set(grants(ident))
+
+
+def scope(ident, permission="view"):
+    """None if the permission holds everywhere, else the (cluster, namespace) pairs it's limited to (empty: nowhere)."""
+    g = grants(ident)
+    return g[permission] if permission in g else frozenset()
+
+
+def allows(sc, cluster, namespace):
+    return sc is None or any(c in ("*", cluster) and n in ("*", namespace) for c, n in sc)
+
+
+def can(ident, permission, cluster=None, namespace=None):
+    """The permission somewhere or, given a cluster and namespace, there."""
+    g = grants(ident)
+    return permission in g and (cluster is None and namespace is None or allows(g[permission], cluster, namespace))
+
+
+def can_write(ident):
+    return can(ident, "actions")
 
 
 def audit(ident, action, cluster, namespace, kind, name, result="ok", **detail):

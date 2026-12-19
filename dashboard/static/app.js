@@ -300,7 +300,7 @@ views.workload = async ([cluster, ns, kind, name], q) => {
       { id: "logs", label: "", cell: (p) => html`<a class="btn" href="${logHref(cluster, ns, p.name)}">Logs</a>
         ${p.restarts ? html`<a class="btn" href="${logHref(cluster, ns, p.name)}${"?previous=1"}">Previous</a>` : ""}
         ${me?.explain && !["Running", "Completed"].includes(p.status) ? explainBtn({ cluster, namespace: ns, kind, name, pod: p.name }, "Explain") : ""}
-        ${me?.terminal && canAct() && p.status === "Running" ? html`<a class="btn" href="${termHref(cluster, ns, p.name)}" title="Open a shell in this pod (t)">Terminal</a>` : ""}
+        ${me?.terminal && p.status === "Running" ? html`<a class="btn" href="${termHref(cluster, ns, p.name)}" title="Open a shell in this pod (t)">Terminal</a>` : ""}
         ${canAct() ? actBtn("delete-pod", { cluster, namespace: ns, name: p.name }, "Delete", "d") : ""}` },
     ], { empty: "No pods." }).set(w.pods.map((p) => ({ ...p, href: logHref(cluster, ns, p.name), logs: logHref(cluster, ns, p.name) }))),
     events: () => makeTable(el, [
@@ -1045,7 +1045,7 @@ views.term = async ([cluster, ns, pod], q) => {
       <a class="btn" href="${logHref(cluster, ns, pod)}">Logs</a></div>
     <div class="term" id="term"></div>`);
   const stat = (t, cls = "") => { const s = $("#tm-stat"); s.textContent = t; s.className = `logstat ${cls}`; };
-  if (!me?.terminal || !me?.can_write) { stat(me?.terminal ? "You don't have permission to open a terminal." : "The terminal is turned off (TERMINAL_ENABLED).", "err-text"); $("#tm-go").hidden = true; return; }
+  if (!me?.terminal) { stat(me?.permissions?.includes("terminal") ? "The terminal is turned off (TERMINAL_ENABLED)." : "You don't have permission to open a terminal.", "err-text"); $("#tm-go").hidden = true; return; }
   stat("Loading…");
   await loadXterm();
   const term = new Terminal({ cursorBlink: true, fontFamily: "'IBM Plex Mono', ui-monospace, monospace", fontSize: 13, scrollback: 5000, theme: { background: "#08131c" } });
@@ -1105,10 +1105,14 @@ async function render() {
   navCtrl = new AbortController();
   current = {};
   await meReady;
+  if (me && !me.permissions?.length) { draw(view, noAccessView()); return; }
   const [path, qs] = location.hash.slice(1).split("?");
   const q = new URLSearchParams(qs || "");
   const hit = routes.map(([re, name, nav]) => [path.match(re), name, nav]).find(([m]) => m);
   const [m, name, nav] = hit || [null, "overview", "overview"];
+  if (me && !me.permissions.includes("view") && !["status", "runbooks", "runbook"].includes(name)) {
+    location.replace(me.permissions.includes("status") ? "#/status" : "#/runbooks"); return;
+  }
   $$(".rail a").forEach((a) => a.dataset.nav === nav ? a.setAttribute("aria-current", "page") : a.removeAttribute("aria-current"));
   const my = ++seq;
   if (!view.firstElementChild || view.dataset.route !== name) draw(view, html`<p class="loading">Loading…</p>`);
@@ -1249,7 +1253,7 @@ document.addEventListener("keydown", (e) => {
   else if (e.key === "l" && sel?.dataset.logs) location.hash = sel.dataset.logs;
   else if ((e.key === "r" || e.key === "s") && canAct() && (rowWorkload(sel) || current.target)) act(e.key === "r" ? "restart" : "scale", rowWorkload(sel) || current.target);
   else if (e.key === "d" && canAct() && rowPod(sel)) act("delete-pod", rowPod(sel));
-  else if (e.key === "t" && me?.terminal && canAct() && rowPod(sel)) { const p = rowPod(sel); location.hash = termHref(p.cluster, p.namespace, p.name); }
+  else if (e.key === "t" && me?.terminal && rowPod(sel)) { const p = rowPod(sel); location.hash = termHref(p.cluster, p.namespace, p.name); }
   else if (e.key === "Escape" && location.hash.split("/").length > 2) history.back();
 });
 
@@ -1476,12 +1480,21 @@ async function watchRollout(t, back) {
 const signInView = (url) => html`<div class="empty-state"><h1>Sign in to continue</h1>
   <p class="muted">This dashboard is behind your single sign-on, and your session has expired or hasn't started.</p>
   <a class="btn primary" href="${url}${url.includes("?") ? "&" : "?"}rd=${enc(location.pathname + location.hash)}">Sign in</a></div>`;
+const noAccessView = () => html`<div class="empty-state"><h1>No access</h1>
+  <p class="muted">You're signed in as <strong>${me.user}</strong>${me.groups.length ? html` (groups: ${me.groups.join(", ")})` : ""}, but no role here
+    is bound to you or your groups. Ask an admin to add you to the dashboard's access policy.</p>
+  ${me.sign_out ? html`<a class="btn" href="${me.sign_out}">Sign out</a>` : ""}</div>`;
 meReady.then((me) => {
   if (!me?.user) return;
   const el = $("#user");
   el.textContent = me.user.replace(/^local:/, "");
-  el.title = `${me.local ? "Local session (your kubeconfig)" : `Signed in as ${me.user}`}${me.groups.length ? `\nGroups: ${me.groups.join(", ")}` : ""}\n${me.can_write ? "Can make changes" : "Read-only"}`;
+  el.title = `${me.local ? "Local session (your kubeconfig)" : `Signed in as ${me.user}`}${me.groups.length ? `\nGroups: ${me.groups.join(", ")}` : ""}`
+    + `${me.roles.length ? `\nRoles: ${me.roles.join(", ")}` : ""}\nMay: ${me.permissions.join(", ") || "nothing"}`
+    + `${me.scope ? `\nIn: ${me.scope.map((s) => s.replace(/^\*\//, "").replace(/\/\*$/, " (all namespaces)")).join(", ")}` : ""}`;
   el.hidden = false;
+  if (me.sign_out) { const out = $("#sign-out"); out.href = me.sign_out; out.hidden = false; }
+  // pages this person can't open: status and runbooks have their own permissions, the rest need view
+  $$(".rail a").forEach((a) => { a.hidden = !me.permissions.includes(["status", "runbooks"].includes(a.dataset.nav) ? a.dataset.nav : "view"); });
 }).catch(() => {});
 
 // ---------- theme ----------

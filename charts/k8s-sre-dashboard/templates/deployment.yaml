@@ -1,5 +1,8 @@
 {{- $secret := include "sre.secretName" . }}
 {{- $rb := .Values.runbooks }}
+{{- $auth := .Values.auth }}
+{{- if and $auth.enabled (not $auth.existingSecret) }}{{ fail "auth.existingSecret (cookie-secret, client-secret, htpasswd) is required when auth.enabled is true" }}{{ end }}
+{{- if and $auth.enabled (eq $auth.provider "oidc") (not $auth.oidcIssuerUrl) }}{{ fail "auth.oidcIssuerUrl is required with auth.provider oidc" }}{{ end }}
 {{- if and $rb.gitSync.enabled (not $rb.gitSync.repo) }}{{ fail "runbooks.gitSync.repo is required when runbooks.gitSync.enabled is true" }}{{ end }}
 apiVersion: apps/v1
 kind: Deployment
@@ -20,6 +23,9 @@ spec:
         {{- if $rb.files }}
         checksum/runbooks: {{ toJson $rb.files | sha256sum }}
         {{- end }}
+        {{- if .Values.access.bindings }}
+        checksum/access: {{ toJson .Values.access | sha256sum }}
+        {{- end }}
         {{- with .Values.podAnnotations }}{{ toYaml . | nindent 8 }}{{ end }}
     spec:
       serviceAccountName: {{ include "sre.serviceAccountName" . }}
@@ -37,9 +43,22 @@ spec:
         - name: dashboard
           image: {{ printf "%s:%s" .Values.image.repository (.Values.image.tag | default .Chart.AppVersion) }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- if not $auth.enabled }}
           ports:
             - {name: http, containerPort: 8080}
+          {{- end }}
           env:
+            {{- if $auth.enabled }}
+            # only the oauth2-proxy sidecar can reach it, so the user headers it sets can be trusted
+            - {name: GUNICORN_CMD_ARGS, value: "--bind 127.0.0.1:8080"}
+            - {name: AUTH_PROXY, value: "true"}
+            # exactly the headers oauth2-proxy sets (and strips from the browser's request): any other would be forgeable
+            - {name: AUTH_USER_HEADERS, value: "X-Forwarded-Email,X-Forwarded-User"}
+            - {name: AUTH_GROUPS_HEADERS, value: X-Forwarded-Groups}
+            {{- end }}
+            {{- if .Values.access.bindings }}
+            - {name: ACCESS_POLICY, value: /etc/sre-dashboard/access.json}
+            {{- end }}
             - {name: CLUSTER_NAME, value: {{ required "clusterName is required" .Values.clusterName | quote }}}
             - {name: COST_CPU_CORE_HOURLY, value: {{ .Values.cost.cpuCoreHourly | quote }}}
             - {name: COST_MEM_GB_HOURLY, value: {{ .Values.cost.memGbHourly | quote }}}
@@ -62,9 +81,15 @@ spec:
             {{- end }}
             {{- with .Values.extraEnv }}{{ toYaml . | nindent 12 }}{{ end }}
           # gunicorn can take a while to boot on a busy node; don't let liveness kill it mid-start
+          {{- if $auth.enabled }}
+          {{- $probe := dict "exec" (dict "command" (list "python" "-c" "import urllib.request as u; u.urlopen('http://127.0.0.1:8080/healthz', timeout=5)")) }}
+          startupProbe: {{ toJson (merge (dict "periodSeconds" 2 "failureThreshold" 60) $probe) }}
+          livenessProbe: {{ toJson (merge (dict "timeoutSeconds" 10) $probe) }}
+          {{- else }}
           startupProbe: {httpGet: {path: /healthz, port: http}, periodSeconds: 2, failureThreshold: 60}
           readinessProbe: {httpGet: {path: /healthz, port: http}}
           livenessProbe: {httpGet: {path: /healthz, port: http}}
+          {{- end }}
           securityContext: {readOnlyRootFilesystem: true, allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
           resources: {{- toYaml .Values.resources | nindent 12 }}
           volumeMounts:
@@ -75,6 +100,60 @@ spec:
             {{- if $rb.gitSync.enabled }}
             - {name: runbooks-git, mountPath: /runbooks/git, readOnly: true}
             {{- end }}
+            {{- if .Values.access.bindings }}
+            - {name: access, mountPath: /etc/sre-dashboard, readOnly: true}
+            {{- end }}
+        {{- if $auth.enabled }}
+        - name: oauth2-proxy
+          image: {{ $auth.image }}
+          args:
+            - --http-address=0.0.0.0:4180
+            - --upstream=http://127.0.0.1:8080
+            - --reverse-proxy=true  # behind the ingress: use its X-Forwarded-* for the callback URL
+            - --email-domain=*      # who may do what is the access policy's job
+            - --skip-auth-route=GET=^/healthz$
+            {{- if eq $auth.provider "htpasswd" }}
+            - --htpasswd-file=/etc/oauth2-proxy/htpasswd
+            - --display-htpasswd-form=true
+            - --custom-templates-dir=/etc/oauth2-proxy/templates  # just the password form: no provider button
+            - --client-id=unused  # oauth2-proxy wants a provider; with no button, it's never used
+            - --client-secret=unused
+            {{- range $auth.htpasswdGroups }}
+            - --htpasswd-user-group={{ . }}
+            {{- end }}
+            {{- else }}
+            - --provider={{ $auth.provider }}
+            - --client-id={{ required "auth.clientId is required" $auth.clientId }}
+            - --skip-provider-button=true
+            {{- with $auth.oidcIssuerUrl }}
+            - --oidc-issuer-url={{ . }}
+            {{- end }}
+            {{- end }}
+            {{- with $auth.redirectUrl }}
+            - --redirect-url={{ . }}
+            {{- end }}
+            {{- range $auth.extraArgs }}
+            - {{ . }}
+            {{- end }}
+          env:
+            - name: OAUTH2_PROXY_COOKIE_SECRET
+              valueFrom: {secretKeyRef: {name: {{ $auth.existingSecret }}, key: cookie-secret}}
+            {{- if ne $auth.provider "htpasswd" }}
+            - name: OAUTH2_PROXY_CLIENT_SECRET
+              valueFrom: {secretKeyRef: {name: {{ $auth.existingSecret }}, key: client-secret}}
+            {{- end }}
+          ports:
+            - {name: http, containerPort: 4180}
+          readinessProbe: {httpGet: {path: /healthz, port: http}}  # through to the dashboard
+          livenessProbe: {httpGet: {path: /ping, port: http}}
+          securityContext: {readOnlyRootFilesystem: true, allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
+          resources: {{- toYaml $auth.resources | nindent 12 }}
+          {{- if eq $auth.provider "htpasswd" }}
+          volumeMounts:
+            - {name: auth, mountPath: /etc/oauth2-proxy, readOnly: true}
+            - {name: auth-templates, mountPath: /etc/oauth2-proxy/templates, readOnly: true}
+          {{- end }}
+        {{- end }}
         {{- if $rb.gitSync.enabled }}
         - name: git-sync
           image: {{ $rb.gitSync.image }}
@@ -106,4 +185,14 @@ spec:
         {{- end }}
         {{- if $rb.gitSync.enabled }}
         - {name: runbooks-git, emptyDir: {}}
+        {{- end }}
+        {{- if .Values.access.bindings }}
+        - name: access
+          configMap: {name: {{ include "sre.fullname" . }}-access}
+        {{- end }}
+        {{- if and $auth.enabled (eq $auth.provider "htpasswd") }}
+        - name: auth
+          secret: {secretName: {{ $auth.existingSecret }}, items: [{key: htpasswd, path: htpasswd}]}
+        - name: auth-templates
+          configMap: {name: {{ include "sre.fullname" . }}-sign-in}
         {{- end }}

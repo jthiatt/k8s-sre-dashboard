@@ -304,17 +304,19 @@ PARAMS = ("replicas", "history_id", "image", "container", "run_as_non_root", "ru
           "min_replicas", "max_replicas", "cpu_percent", "memory_percent")
 
 
-def check(ident, b):
+def check(ident, b, permission="actions"):
     """Why this user can't act on b's cluster/namespace/name -> (result, HTTP status, message), or None if they can."""
     cluster, namespace, name = b.get("cluster"), b.get("namespace"), b.get("name")
     if not ENABLED:
         return "denied", 403, "Actions are turned off (ACTIONS_ENABLED)."
-    if not auth.can_write(ident):
-        return "denied", 403, "You don't have permission to make changes."
+    if not auth.can(ident, permission):
+        return "denied", 403, "You don't have permission to make changes." if permission == "actions" else f"You don't have the {permission} permission."
     if not all(isinstance(v, str) and v for v in (cluster, namespace, name)) or cluster not in kube.clusters():
         return "refused", 400, "cluster, namespace and name are required"
     if not (kube.NAME.match(namespace) and kube.NAME.match(name)):  # they go into API paths: no "/", "..", "?"
         return "refused", 400, "namespace and name must be Kubernetes names"
+    if not auth.can(ident, permission, cluster, namespace):
+        return "denied", 403, f"You may not do that in {cluster}/{namespace}."
     if needs_typed_name(cluster) and b.get("confirm") != name:
         return "refused", 400, f"{cluster} looks like production: type the name ({name}) to confirm."
     return None

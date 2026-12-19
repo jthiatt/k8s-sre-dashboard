@@ -605,3 +605,40 @@ def test_terminal_on_prod_asks_for_the_pod_name(page, base_url, actions_on, monk
     page.locator("#tm-confirm").fill(pod["name"])
     page.locator("#tm-confirm").press("Enter")
     expect(page.locator("#tm-stat")).to_contain_text("Connected")
+
+
+def test_signed_in_without_a_role_sees_no_access_and_can_sign_out(page, base_url, monkeypatch):
+    from dashboard import auth
+    monkeypatch.setattr(auth, "AUTH_PROXY", True)
+    monkeypatch.setattr(auth, "POLICY", {"roles": {"admin": {"*"}}, "bindings": [
+        {"role": "admin", "users": {"ana@acme.io"}, "groups": set(), "scope": None}]})
+    page.set_extra_http_headers({"X-Forwarded-Email": "eve@acme.io"})
+    page.goto(base_url + "/#/workloads")
+    expect(page.get_by_role("heading", name="No access")).to_be_visible()
+    expect(page.locator("#view")).to_contain_text("signed in as eve@acme.io")
+    expect(page.locator("#sign-out")).to_have_attribute("href", "/oauth2/sign_out")
+    page.set_extra_http_headers({"X-Forwarded-Email": "ana@acme.io"})
+    page.reload()
+    expect(page.get_by_role("heading", name="No access")).to_have_count(0)
+    expect(page.locator("#user")).to_have_text("ana@acme.io")
+
+
+def test_a_developer_sees_only_their_namespace_and_cluster_pages(page, base_url, monkeypatch):
+    from dashboard import auth
+    monkeypatch.setattr(auth, "AUTH_PROXY", True)
+    monkeypatch.setattr(auth, "POLICY", {"roles": {**auth.BUILTIN_ROLES, "lite": {"status", "runbooks"}}, "bindings": [
+        {"role": "developer", "users": {"dee@acme.io"}, "groups": set(), "scope": frozenset({("*", "shop")})},
+        {"role": "lite", "users": {"lu@acme.io"}, "groups": set(), "scope": None}]})
+    page.set_extra_http_headers({"X-Forwarded-Email": "dee@acme.io"})
+    page.goto(base_url + "/#/workloads")
+    expect(page.locator("tbody tr").first).to_be_visible()
+    names = page.locator("tbody tr td:nth-child(2)").all_inner_texts()  # "name\nnamespace · cluster"
+    assert names and {n.split("\n")[1].split(" · ")[0] for n in names} == {"shop"}, names
+    expect(page.locator(".rail a[data-nav=status]")).to_be_visible()
+    expect(page.locator(".rail a[data-nav=runbooks]")).to_be_visible()
+    expect(page.locator("#user")).to_have_attribute("title", re.compile(r"In: shop"))
+    page.set_extra_http_headers({"X-Forwarded-Email": "lu@acme.io"})
+    page.reload()  # same hash: goto wouldn't reload /api/me
+    expect(page).to_have_url(re.compile(r"#/status$"))
+    expect(page.locator(".rail a[data-nav=workloads]")).to_be_hidden()
+    expect(page.locator(".rail a[data-nav=runbooks]")).to_be_visible()

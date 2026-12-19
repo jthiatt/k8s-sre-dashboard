@@ -1,0 +1,19 @@
+{{- if .Values.access.bindings }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "sre.fullname" . }}-access
+  labels: {{- include "sre.labels" . | nindent 4 }}
+data:
+  access.json: {{ toJson .Values.access | quote }}
+{{- end }}
+{{- if and .Values.auth.enabled (eq .Values.auth.provider "htpasswd") }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "sre.fullname" . }}-sign-in
+  labels: {{- include "sre.labels" . | nindent 4 }}
+data:
+  sign_in.html: {{ .Files.Get "files/sign_in.html" | quote }}
+{{- end }}

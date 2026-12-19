@@ -33,7 +33,7 @@ def open_session(ident, b):
 
     if not ENABLED:
         return refuse("denied", 403, "The terminal is turned off (TERMINAL_ENABLED).")
-    if no := actions.check(ident, b):
+    if no := actions.check(ident, b, "terminal"):
         return refuse(*no)
     p = kube.get(cluster, f"/api/v1/namespaces/{namespace}/pods/{pod}")
     if not p:
