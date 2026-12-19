@@ -341,3 +341,20 @@ def test_a_viewer_bound_to_an_org_reads_its_namespaces_only(proxy, tmp_path, mon
     body = {"cluster": "staging", "namespace": "shop", "kind": "Deployment", "name": "checkout"}
     assert c.post("/api/actions/restart", json=body, headers=who).status_code == 403
     assert c.post("/api/terminal", json={**body, "name": "checkout-1"}, headers=who).status_code == 403
+
+
+def test_default_headers_never_mix_two_families(proxy):
+    """A proxy sets one family and may not strip the other: a client mustn't add groups or a user through it (#107)."""
+    me = lambda h: auth.identity(h)
+    assert me({"X-Forwarded-Email": "dev@acme.io", "X-Forwarded-Groups": "devs"})["groups"] == ["devs"]
+    assert me({"X-Auth-Request-Email": "dev@acme.io", "X-Auth-Request-Groups": "devs"})["groups"] == ["devs"]
+    assert me({"X-Forwarded-Email": "dev@acme.io", "X-Forwarded-Groups": "devs", "X-Auth-Request-Groups": "sre-admins"}) is None
+    assert me({"X-Auth-Request-Email": "dev@acme.io", "X-Forwarded-Email": "admin@acme.io"}) is None
+    assert me({"X-Forwarded-User": "dev"})["user"] == "dev"  # htpasswd users: the name, same family
+
+
+def test_configured_group_headers_are_not_merged(proxy):
+    proxy.setattr(auth, "USER_HEADERS", ["X-Goog-Authenticated-User-Email"])
+    proxy.setattr(auth, "GROUP_HEADERS", ["X-Goog-Groups", "X-Other-Groups"])
+    who = auth.identity({"X-Goog-Authenticated-User-Email": "dev@acme.io", "X-Goog-Groups": "devs", "X-Other-Groups": "sre-admins"})
+    assert who["groups"] == ["devs"]
