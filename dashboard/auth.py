@@ -13,8 +13,8 @@ changes in actions.py) and terminal are about namespaced objects; status and run
     applies everywhere. Per environment, e.g. developer on staging-* and viewer on prod-*. teams name sets of
     namespaces and orgs name sets of teams, so a binding can say teams: [shop] or, for a lead (staff engineer,
     architect), orgs: [commerce]: every namespace of every team in the org.
-  - Without it: signed-in users may view, and act (and open terminals) when WRITE_ALLOW is unset or lists them or
-    one of their groups.
+  - Without it: signed-in users may view; those WRITE_ALLOW lists (or one of whose groups it lists) may also act and
+    open terminals. WRITE_ALLOW unset: nobody may (it used to mean everybody, #104).
   - AUTH_PROXY off, on a laptop: you, with your kubeconfig's permissions (audited as local:<os user>), are admin.
   - AUTH_PROXY off, in a pod: everyone may view and nobody may act, since every request would act anonymously.
 
@@ -159,8 +159,8 @@ def grants(ident, policy=None):
         return {}
     if ident["local"]:
         return {p: None for p in ("view", "status", "runbooks")} if IN_CLUSTER else dict.fromkeys(PERMISSIONS)
-    if not policy:  # nothing to administer without a policy, so never access
-        allowed = not WRITE_ALLOW or bool(WRITE_ALLOW & {ident["user"].lower(), *(g.lower() for g in ident["groups"])})
+    if not policy:  # nothing to administer without a policy, so never access; changes only for WRITE_ALLOW
+        allowed = bool(WRITE_ALLOW & {ident["user"].lower(), *(g.lower() for g in ident["groups"])})
         return dict.fromkeys(set(PERMISSIONS) - {"access"} if allowed else ("view", "status", "runbooks"))
     out = {}
     for b in _bound(ident, policy):

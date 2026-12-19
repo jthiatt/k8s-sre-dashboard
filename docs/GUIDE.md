@@ -87,7 +87,7 @@ on localhost.
 | `ACCESS_POLICY` | – | JSON file of roles and bindings (see [Sign-in and roles](#sign-in-and-roles)); editable on the Access page if the app can write it |
 | `LDAP_URL` (and `LDAP_*`) | – | look up groups in LDAP; see [Sign-in and roles](#sign-in-and-roles) and `dashboard/ldap.py` |
 | `ACCESS_POLICY_CONFIGMAP` | – | `namespace/name` of a ConfigMap (key `access.json`) holding the policy instead, editable on the Access page; until it loads, nobody signed in has a role |
-| `WRITE_ALLOW` | everyone signed in | without `ACCESS_POLICY`: emails and groups allowed to make changes, comma-separated |
+| `WRITE_ALLOW` | nobody | without `ACCESS_POLICY`: emails and groups allowed to make changes and open terminals, comma-separated (the chart's `actions.writeAllow`) |
 | `ACTIONS_ENABLED` | off | `true`: restart, scale, delete pod, Argo CD sync and rollback (see [Actions](#actions)) |
 | `TERMINAL_ENABLED` | off | `true` (with `ACTIONS_ENABLED`): shells in running pods (see [Terminal](#terminal)) |
 | `TERMINAL_MAX_SESSIONS` | `10` | terminals open at once (each holds a server thread) |
@@ -229,8 +229,10 @@ access:
 - Without `editable`, the page shows the policy from the values read-only. Outside the chart, point
   `ACCESS_POLICY` at a file the app can write, or `ACCESS_POLICY_CONFIGMAP` at a ConfigMap.
 
-Without `access.bindings`, everyone signed in may view and, if `WRITE_ALLOW` is unset or lists them or one of
-their groups, act. Without sign-in on a laptop, you are admin with your kubeconfig's permissions (audited as
+Without `access.bindings`, everyone signed in may view, and only the people and groups in `WRITE_ALLOW` (the
+chart's `actions.writeAllow`) may act or open terminals. The chart refuses `actions.enabled` with sign-in and no
+bindings, `access.editable` or `actions.writeAllow`, and refuses a `github`, `google` or `gitlab` provider that admits
+any account (`auth.emailDomains: ["*"]` with no `--github-org`-style restriction in `auth.extraArgs`). Without sign-in on a laptop, you are admin with your kubeconfig's permissions (audited as
 `local:<user>`). Without sign-in in a pod, everyone may view and nobody may act. Outside the chart, set
 `ACCESS_POLICY` to a JSON file shaped like `access`; a mistake in it (an unknown role or permission) stops the app
 at start.

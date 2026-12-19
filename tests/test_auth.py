@@ -31,7 +31,14 @@ def test_proxy_requires_the_header(proxy):
     assert c.get("/").status_code == 200 and c.get("/healthz").status_code == 200  # the page and probes still load
     me = c.get("/api/me", headers={"X-Auth-Request-Email": "ana@acme.io", "X-Auth-Request-Groups": "sre, devs"}).json
     assert me.items() >= {"user": "ana@acme.io", "groups": ["sre", "devs"], "local": False, "auth_proxy": True,
-                          "can_write": True}.items()
+                          "can_write": False, "permissions": ["runbooks", "status", "view"]}.items()
+
+
+def test_without_a_policy_or_write_allow_nobody_may_change_anything(proxy):
+    """Signing in mustn't be enough to restart prod or open a shell: with a GitHub or Google provider that's anyone (#104)."""
+    who = auth.identity({"X-Forwarded-Email": "random-person@gmail.com"})
+    assert sorted(auth.permissions(who)) == ["runbooks", "status", "view"]
+    assert not auth.can(who, "terminal") and not auth.can_write(who)
 
 
 def test_custom_header(proxy):
