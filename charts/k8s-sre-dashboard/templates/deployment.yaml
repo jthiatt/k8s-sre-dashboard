@@ -118,6 +118,12 @@ spec:
             {{- if $build.insecure }}
             - {name: BUILD_INSECURE_REGISTRY, value: "true"}
             {{- end }}
+            {{- with $build.namespace }}
+            - {name: BUILD_NAMESPACE, value: {{ . | quote }}}
+            {{- end }}
+            {{- with $build.runtimeClass }}
+            - {name: BUILD_RUNTIME_CLASS, value: {{ . | quote }}}
+            {{- end }}
             {{- end }}
             {{- end }}
             {{- if .Values.splunk.realm }}

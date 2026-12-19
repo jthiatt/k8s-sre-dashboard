@@ -17,7 +17,11 @@ Pod Security `baseline` and `restricted` reject the build pod: run builds where 
 
 BUILD_REGISTRY           where builds push (`ghcr.io/acme/builds`, `registry.internal:5000`); unset: Git builds are off
 BUILD_PULL_REGISTRY      where nodes pull the same images from, if that differs (minikube: localhost:5000)
-BUILD_PUSH_SECRET        a kubernetes.io/dockerconfigjson Secret, in the workload's namespace, for pushing
+BUILD_PUSH_SECRET        a kubernetes.io/dockerconfigjson Secret, in the namespace builds run in, for pushing
+BUILD_NAMESPACE          run every build there instead of in the workload's namespace: the repo's code (its tests run
+                         in the build) stays away from the team's Secrets, service accounts and network; the chart
+                         puts a NetworkPolicy there that keeps builds off the cluster's own addresses
+BUILD_RUNTIME_CLASS      a RuntimeClass (gVisor, Kata) for build pods, so unconfined builds run in a sandbox
 BUILD_INSECURE_REGISTRY  true for a plain-HTTP registry
 BUILD_IMAGE, BUILD_GIT_IMAGE  the Podman (runs as its `podman` user, 1000) and git images
 BUILD_SIGNING_KEY        signs the workload a build Job carries (the chart generates one). Unset: a key per process, so
@@ -47,6 +51,8 @@ GIT = os.environ.get("BUILD_GIT_IMAGE") or "alpine/git:v2.47.2"
 TIMEOUT_MINUTES = int(os.environ.get("BUILD_TIMEOUT_MINUTES") or 60)
 DEPLOY_WITHIN = 600  # seconds after a build finishes that its workload is still created
 SIGNING_KEY = (os.environ.get("BUILD_SIGNING_KEY") or "").strip().encode() or secrets.token_bytes(32)
+NAMESPACE = os.environ.get("BUILD_NAMESPACE") or ""
+RUNTIME_CLASS = os.environ.get("BUILD_RUNTIME_CLASS") or ""
 WORKLOAD, BY, SIGNATURE = "sre-dashboard/workload", "sre-dashboard/created-by", "sre-dashboard/signature"
 
 REPO = re.compile(r"^https://[a-z0-9.-]+(:\d+)?(/[\w.-]+)+?(\.git)?/?$", re.I)
@@ -154,18 +160,22 @@ def job(namespace, name, build_id, repo, ref, dockerfile, workload, user):
     """The build Job, carrying the workload to create once it succeeds, signed."""
     dest = f"{REGISTRY or 'registry.demo'}/{namespace}/{name}:{build_id}"
     job_name, wl, by = f"build-{name[:40]}-{build_id}", json.dumps(workload, separators=(",", ":")), user or "unknown"
+    labels = {"sre-dashboard/build": "true", "sre-dashboard/for": name, "app.kubernetes.io/managed-by": "sre-dashboard"}
+    if NAMESPACE:  # builds for every namespace share one: keep job names apart
+        job_name, labels = f"build-{namespace[:15]}-{name[:27]}-{build_id}", {**labels, "sre-dashboard/for-namespace": namespace}
+        namespace = NAMESPACE
     env = {"REPO": repo, "REF": ref, "DOCKERFILE": dockerfile or "", "DEST": dest, "TEST_STAGE": TEST_STAGE, "TEST_FILES": TEST_FILES,
            "TLS_VERIFY": "false" if INSECURE else "true", **({"REGISTRY_AUTH_FILE": "/run/push/config.json"} if PUSH_SECRET else {})}
     env = [{"name": k, "value": v} for k, v in env.items()]
     secure = {"allowPrivilegeEscalation": False, "privileged": False}
-    labels = {"sre-dashboard/build": "true", "sre-dashboard/for": name, "app.kubernetes.io/managed-by": "sre-dashboard"}
     return {"apiVersion": "batch/v1", "kind": "Job",
             "metadata": {"name": job_name, "namespace": namespace, "labels": labels,
                          "annotations": {BY: by, "sre-dashboard/repo": f"{repo}@{ref}", WORKLOAD: wl,
                                          SIGNATURE: sign(namespace, job_name, wl, by)}},
             "spec": {"backoffLimit": 0, "activeDeadlineSeconds": TIMEOUT_MINUTES * 60, "ttlSecondsAfterFinished": 86400,
                      "template": {"metadata": {"labels": labels}, "spec": {
-                         "restartPolicy": "Never", "automountServiceAccountToken": False,
+                         "restartPolicy": "Never", "automountServiceAccountToken": False, "enableServiceLinks": False,
+                         **({"runtimeClassName": RUNTIME_CLASS} if RUNTIME_CLASS else {}),
                          "initContainers": [{"name": "clone", "image": GIT, "env": env, "securityContext": secure,
                                              "command": ["sh", "-c", 'git clone --depth 1 --branch "$REF" -- "$REPO" /workspace && git -C /workspace log -1 --format="cloned %H %s"'],
                                              "volumeMounts": [{"name": "workspace", "mountPath": "/workspace"}]}],
@@ -209,16 +219,18 @@ def reconcile(cluster, now=None):
             w = json.loads(raw)
         except ValueError:
             w = None
-        if why := unsafe(w, md["namespace"]):
+        # a build in BUILD_NAMESPACE deploys to the namespace its signed workload names; any other only to its own
+        target = ((w or {}).get("metadata") or {}).get("namespace") if NAMESPACE and md["namespace"] == NAMESPACE else md["namespace"]
+        if why := unsafe(w, target):
             auth.audit({"user": by}, "create-workload", cluster, md["namespace"], "Job", md["name"], result="refused", via="build", message=why)
             continue
         who = {"user": by}
         try:
-            kube.write(cluster, "POST", PATHS[w["kind"]].format(md["namespace"]), w)
+            kube.write(cluster, "POST", PATHS[w["kind"]].format(target), w)
             result = "ok"
         except kube.ApiError as e:
             result = "ok" if e.status == 409 else f"error: {e}"[:300]
-        auth.audit(who, "create-workload", cluster, md["namespace"], w["kind"], w["metadata"]["name"], result=result, build=md["name"], via="build")
+        auth.audit(who, "create-workload", cluster, target, w["kind"], w["metadata"]["name"], result=result, build=f'{md["namespace"]}/{md["name"]}', via="build")
 
 
 _started = threading.Lock()
