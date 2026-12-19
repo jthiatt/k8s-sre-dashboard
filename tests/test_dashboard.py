@@ -258,3 +258,26 @@ def test_log_endpoints_take_only_kubernetes_names_and_a_bounded_tail(monkeypatch
     assert seen == [("web-1", None, appmod.MAX_TAIL)]
     from dashboard import chat
     assert "error" in chat.pod_logs("prod-us-east-1", "shop", "..")
+
+
+def test_every_response_has_security_headers():
+    """No framing (clickjacking a Restart), script only from the app, images only from here (#105)."""
+    from dashboard.app import app
+    c = app.test_client()
+    for path in ("/", "/api/me", "/healthz", "/static/app.js", "/api/nope"):
+        h = c.get(path).headers
+        assert h["X-Frame-Options"] == "DENY" and h["X-Content-Type-Options"] == "nosniff", path
+        assert h["Referrer-Policy"] == "same-origin", path
+        csp = dict(d.strip().split(" ", 1) for d in h["Content-Security-Policy"].split(";"))
+        assert csp["frame-ancestors"] == "'none'" and csp["script-src"] == "'self'" and csp["img-src"] == "'self' data:", path
+
+
+def test_a_runbook_cannot_run_script_in_the_dashboard(tmp_path, monkeypatch):
+    """Runbooks come from repos, ConfigMaps and Helm values: their HTML must show as text, never run (#103)."""
+    from dashboard import runbooks
+    (tmp_path / "evil.md").write_text('# Evil\n\n<img src=x onerror="alert(1)">\n\n<script>alert(2)</script>\n\n'
+                                      '[click](javascript:alert(3)) and `kubectl -n <ns> get pods` | a | b |\n')
+    monkeypatch.setattr(runbooks, "RUNBOOKS_DIRS", [tmp_path])
+    html = runbooks.get("evil")["html"]
+    assert "<img" not in html and "<script" not in html and "href=\"javascript" not in html
+    assert "&lt;img src=x" in html and "&lt;script&gt;" in html and "&lt;ns&gt;" in html

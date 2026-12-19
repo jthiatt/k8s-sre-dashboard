@@ -13,7 +13,8 @@ from pathlib import Path
 
 from markdown_it import MarkdownIt
 
-md = MarkdownIt("commonmark").enable("table")
+# no raw HTML: runbooks come from repos and ConfigMaps, and their HTML would run as whoever reads them (#103)
+md = MarkdownIt("commonmark", {"html": False}).enable("table")
 RUNBOOKS_DIRS = [Path(d) for d in os.environ.get("RUNBOOKS_DIR", str(Path(__file__).resolve().parent.parent / "runbooks")).split(os.pathsep) if d]
 
 
