@@ -93,6 +93,7 @@ on localhost.
 | `TERMINAL_MAX_SESSIONS` | `10` | terminals open at once (each holds a server thread) |
 | `PROD_CONTEXT_PATTERN` | `prod` | regex; on matching clusters an action needs the object's name typed |
 | `MAX_REPLICAS` | `100` | the most a scale action may set |
+| `MAX_STREAMS`, `MAX_STREAMS_PER_USER` | `40`, `8` | live views open at once (log follows, traffic, terminals, chat, Explain), in all and per user; each holds one of the 64 server threads, so the rest stay free for everything else. Past either: 429 |
 | `ANTHROPIC_API_KEY` | – | turns on **Explain this** (see [Explain with Claude](#explain-with-claude)) |
 | `EXPLAIN_MODEL` / `EXPLAIN_LOG_LINES` | `claude-opus-5-5` / `120` | model, and log lines per container sent |
 | `CHAT_MAX_TOOL_CALLS` / `CHAT_MAX_TOKENS` | `40` / `600000` | per-conversation limits for the troubleshooting chat |
