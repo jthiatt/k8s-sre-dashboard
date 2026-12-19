@@ -452,3 +452,11 @@ ul.plain { list-style: none; padding: 0; margin: 0; display: grid; gap: .35rem; 
 .t-row-drop td:first-child { box-shadow: inset 3px 0 var(--down); } .t-row-err td:first-child { box-shadow: inset 3px 0 var(--warn); }
 .down-text, .err-text { color: var(--down); }
 .rail a[hidden] { display: none; }
+table.access td { padding: .3rem .35rem; vertical-align: top; }
+table.access .filter { width: 100%; min-width: 6rem; }
+table.access .filter.wide { min-width: 12rem; }
+table.access + .btn { margin-top: .6rem; }
+dl.kv { display: grid; grid-template-columns: max-content 1fr; gap: .3rem 1rem; margin: .75rem 0 0; }
+dl.kv dt { color: var(--muted); }
+dl.kv dd { margin: 0; }
+.btn:disabled { opacity: .45; cursor: default; pointer-events: none; }

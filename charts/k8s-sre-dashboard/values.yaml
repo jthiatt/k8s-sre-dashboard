@@ -99,6 +99,10 @@ auth:
 # are cluster-wide and stay whole). Signed-in
 # people without a role see "No access". Empty bindings: everyone signed in may view, WRITE_ALLOW may act.
 access:
+  # -- Keep the policy in a ConfigMap that admins edit on the dashboard's Access page (with a Role to update just
+  # that ConfigMap). The values below seed it on install; after that the page is the source of truth and upgrades
+  # keep its edits. Off: the values are the policy, and the page shows it read-only.
+  editable: false
   teams: {}
     # shop: [shop, shop-*]
     # payments: [payments]

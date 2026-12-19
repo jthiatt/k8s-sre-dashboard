@@ -25,3 +25,21 @@ tests:
     documentIndex: 0
     asserts:
       - equal: {path: "data[\"access.json\"]", value: '{"bindings":[{"groups":["arch"],"orgs":["commerce"],"role":"lead"}],"orgs":{"commerce":["shop"]},"roles":{},"teams":{"shop":["shop"]}}'}
+  - it: seeds an editable policy, without the editable flag, and lets the app update just that ConfigMap
+    set:
+      access: {editable: true, bindings: [{role: admin, groups: [sre-admins]}]}
+    asserts:
+      - hasDocuments: {count: 3}
+      - equal: {path: "data[\"access.json\"]", value: '{"bindings":[{"groups":["sre-admins"],"role":"admin"}],"orgs":{},"roles":{},"teams":{}}'}
+        documentIndex: 0
+      - equal: {path: "metadata.annotations[\"helm.sh/resource-policy\"]", value: keep}
+        documentIndex: 0
+      - equal: {path: "rules[0]", value: {apiGroups: [""], resources: [configmaps], resourceNames: [RELEASE-NAME-k8s-sre-dashboard-access], verbs: [get, update]}}
+        documentIndex: 1
+      - equal: {path: "subjects[0].kind", value: ServiceAccount}
+        documentIndex: 2
+  - it: needs a seed for an editable policy
+    set:
+      access.editable: true
+    asserts:
+      - failedTemplate: {errorPattern: "access.editable needs access.bindings"}

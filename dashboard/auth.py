@@ -42,43 +42,63 @@ SIGN_IN_URL = os.environ.get("AUTH_SIGN_IN_URL", "/oauth2/start")
 SIGN_OUT_URL = os.environ.get("AUTH_SIGN_OUT_URL", "/oauth2/sign_out")
 WRITE_ALLOW = {x.lower() for x in env_list("WRITE_ALLOW")}
 IN_CLUSTER = bool(os.environ.get("KUBERNETES_SERVICE_HOST"))
-PERMISSIONS = ("view", "status", "runbooks", "actions", "terminal")
-CLUSTER_WIDE = {"status", "runbooks"}  # pages about the cluster, not its objects: a binding's namespaces don't limit them
+PERMISSIONS = ("view", "status", "runbooks", "actions", "terminal", "access")
+# about the cluster or the dashboard, not its objects: a binding's namespaces don't limit them
+CLUSTER_WIDE = {"status", "runbooks", "access"}
 BUILTIN_ROLES = {"admin": {"*"}, "developer": {"view", "actions", "terminal", "status", "runbooks"},
                  # a staff engineer or architect: a developer's permissions, bound to a whole org (every team in it)
                  "lead": {"view", "actions", "terminal", "status", "runbooks"},
                  "viewer": {"view", "status", "runbooks"}}
+BINDING_KEYS = ("role", "users", "groups", "namespaces", "teams", "orgs", "clusters")
 
 
 def load_policy(path):
-    """The ACCESS_POLICY file -> {"roles": {name: set of permissions}, "bindings": [...]}. Raises on mistakes, so a
-    typo stops the app at start instead of quietly locking people out (or in)."""
+    """The ACCESS_POLICY file -> parse()d. Raises on mistakes, so a typo stops the app at start instead of quietly
+    locking people out (or in)."""
     with open(path) as f:
-        p = json.load(f)
+        return parse(json.load(f), path)
+
+
+def parse(p, where="policy"):
+    """A policy as JSON ({roles, teams, orgs, bindings}) -> {"roles": {name: permissions}, "bindings": [...]} with
+    each binding's teams and orgs expanded into its scope. ValueError says what's wrong."""
+    def bad(msg):
+        raise ValueError(f"{where}: {msg}")
+    strs = lambda v: isinstance(v, list) and all(isinstance(x, str) and x.strip() for x in v)
+    if not isinstance(p, dict) or set(p) - {"roles", "teams", "orgs", "bindings"}:
+        bad("expected an object with roles, teams, orgs and bindings")
     if "admin" in (p.get("roles") or {}):
-        raise ValueError(f"{path}: admin is built in (everything) and can't be redefined")
+        bad("admin is built in (everything) and can't be redefined")
+    if not isinstance(p.get("roles") or {}, dict) or not all(strs(v) for v in (p.get("roles") or {}).values()):
+        bad("roles maps each role name to a list of permissions")
     roles = {**BUILTIN_ROLES, **{name: set(perms) for name, perms in (p.get("roles") or {}).items()}}
     for name, perms in roles.items():
-        if bad := perms - {*PERMISSIONS, "*"}:
-            raise ValueError(f"{path}: role {name} has unknown permissions {sorted(bad)} (known: {', '.join(PERMISSIONS)}, *)")
+        if extra := perms - {*PERMISSIONS, "*"}:
+            bad(f"role {name} has unknown permissions {sorted(extra)} (known: {', '.join(PERMISSIONS)}, *)")
     teams, orgs = p.get("teams") or {}, p.get("orgs") or {}  # team -> its namespaces; org -> its teams
+    if not isinstance(teams, dict) or not isinstance(orgs, dict):
+        bad("teams and orgs are objects")
     for name, nss in teams.items():
-        if not isinstance(nss, list) or not nss:
-            raise ValueError(f"{path}: team {name} needs a list of namespaces")
+        if not strs(nss) or not nss:
+            bad(f"team {name} needs a list of namespaces")
     for name, ts in orgs.items():
-        if not isinstance(ts, list) or not ts or (bad := set(ts) - set(teams)):
-            raise ValueError(f"{path}: org {name} needs a list of teams" + (f"; unknown: {sorted(bad)}" if isinstance(ts, list) and ts else ""))
+        if not strs(ts) or not ts or (unknown := set(ts) - set(teams)):
+            bad(f"org {name} needs a list of teams" + (f"; unknown: {sorted(unknown)}" if strs(ts) and ts else ""))
     bindings = p.get("bindings") or []
+    if not isinstance(bindings, list) or not all(isinstance(b, dict) for b in bindings):
+        bad("bindings is a list of objects")
     out = []
     for b in bindings:
+        if extra := set(b) - set(BINDING_KEYS):
+            bad(f"a binding has unknown keys {sorted(extra)} (known: {', '.join(BINDING_KEYS)})")
         if b.get("role") not in roles:
-            raise ValueError(f"{path}: binding to unknown role {b.get('role')!r} (roles: {', '.join(roles)})")
+            bad(f"binding to unknown role {b.get('role')!r} (roles: {', '.join(roles)})")
+        if any(not strs(b.get(k, [])) for k in BINDING_KEYS[1:]):
+            bad("users, groups, namespaces, teams, orgs and clusters are lists of names")
         if not (b.get("users") or b.get("groups")):
-            raise ValueError(f"{path}: the binding to {b['role']} names no users or groups")
-        if any(not isinstance(b.get(k, []), list) for k in ("users", "groups", "namespaces", "clusters", "teams", "orgs")):
-            raise ValueError(f"{path}: users, groups, namespaces, teams, orgs and clusters are lists")
-        if bad := set(b.get("teams") or []) - set(teams) | set(b.get("orgs") or []) - set(orgs):
-            raise ValueError(f"{path}: the binding to {b['role']} names unknown teams or orgs {sorted(bad)}")
+            bad(f"the binding to {b['role']} names no users or groups")
+        if unknown := set(b.get("teams") or []) - set(teams) | set(b.get("orgs") or []) - set(orgs):
+            bad(f"the binding to {b['role']} names unknown teams or orgs {sorted(unknown)}")
         team_names = {*(b.get("teams") or []), *(t for o in b.get("orgs") or [] for t in orgs[o])}
         namespaces = [*(b.get("namespaces") or []), *(n for t in sorted(team_names) for n in teams[t])]
         out.append({"role": b["role"], "users": {u.lower() for u in b.get("users") or []},
@@ -108,51 +128,52 @@ def identity(headers):
     return {"user": user, "groups": groups, "local": False}
 
 
-def _bound(ident):
-    """The policy's bindings that name this user or one of their groups."""
-    if not POLICY or not ident or not ident["user"] or ident["local"]:
+def _bound(ident, policy=None):
+    """The policy's bindings that name this user or one of their groups. policy: a draft (default: the live one)."""
+    policy = policy or POLICY
+    if not policy or not ident or not ident["user"] or ident["local"]:
         return []
     me, groups = ident["user"].lower(), {g.lower() for g in ident["groups"]}
-    return [b for b in POLICY["bindings"] if me in b["users"] or groups & b["groups"]]
+    return [b for b in policy["bindings"] if me in b["users"] or groups & b["groups"]]
 
 
-def roles(ident):
-    return sorted({b["role"] for b in _bound(ident)})
+def roles(ident, policy=None):
+    return sorted({b["role"] for b in _bound(ident, policy)})
 
 
-def teams_and_orgs(ident):
+def teams_and_orgs(ident, policy=None):
     """-> (teams, orgs) this user's bindings name, for showing who they are."""
-    bs = _bound(ident)
+    bs = _bound(ident, policy)
     return sorted(set().union(*(b.get("teams", ()) for b in bs))), sorted(set().union(*(b.get("orgs", ()) for b in bs)))
 
 
-def grants(ident):
+def grants(ident, policy=None):
     """-> {permission: None (everywhere) or frozenset of (cluster, namespace) pairs it's limited to}."""
-    everything = dict.fromkeys(PERMISSIONS)
+    policy = policy or POLICY
     if not ident:
         return {}
     if ident["local"]:
-        return {p: None for p in ("view", *CLUSTER_WIDE)} if IN_CLUSTER else everything
-    if not POLICY:
+        return {p: None for p in ("view", "status", "runbooks")} if IN_CLUSTER else dict.fromkeys(PERMISSIONS)
+    if not policy:  # nothing to administer without a policy, so never access
         allowed = not WRITE_ALLOW or bool(WRITE_ALLOW & {ident["user"].lower(), *(g.lower() for g in ident["groups"])})
-        return everything if allowed else {p: None for p in ("view", *CLUSTER_WIDE)}
+        return dict.fromkeys(set(PERMISSIONS) - {"access"} if allowed else ("view", "status", "runbooks"))
     out = {}
-    for b in _bound(ident):
-        perms = POLICY["roles"][b["role"]]
+    for b in _bound(ident, policy):
+        perms = policy["roles"][b["role"]]
         for p in PERMISSIONS if "*" in perms else perms:
             scope = None if p in CLUSTER_WIDE else b["scope"]
             out[p] = None if scope is None or (p in out and out[p] is None) else (out.get(p) or frozenset()) | scope
     return out
 
 
-def permissions(ident):
+def permissions(ident, policy=None):
     """The permissions this user has somewhere."""
-    return set(grants(ident))
+    return set(grants(ident, policy))
 
 
-def scope(ident, permission="view"):
+def scope(ident, permission="view", policy=None):
     """None if the permission holds everywhere, else the (cluster, namespace) pairs it's limited to (empty: nowhere)."""
-    g = grants(ident)
+    g = grants(ident, policy)
     return g[permission] if permission in g else frozenset()
 
 

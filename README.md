@@ -78,6 +78,11 @@ and dashed (dropped by a NetworkPolicy).
 
 ![Traffic: service map and live flows](docs/img/traffic.png)
 
+**Access** (admins): who may do what. Bindings, teams, orgs and roles are edited in place, a draft is checked
+against any user before saving, and the people who have signed in are listed with what they get.
+
+![Access: bindings, teams, orgs, roles, a check and the people seen](docs/img/access.png)
+
 Explain and the troubleshooting chat aren't shown: they need a Claude API key.
 
 ## Try it
@@ -170,7 +175,8 @@ on localhost.
 | `AUTH_PROXY` | off | `true`: trust the auth proxy's user header; requests without it get 401 |
 | `AUTH_USER_HEADERS` / `AUTH_GROUPS_HEADERS` | `X-Forwarded-Email,X-Auth-Request-Email,X-Forwarded-User,X-Auth-Request-User` / `X-Forwarded-Groups,X-Auth-Request-Groups` | first header present wins |
 | `AUTH_SIGN_IN_URL` / `AUTH_SIGN_OUT_URL` | `/oauth2/start` / `/oauth2/sign_out` | where the UI sends you to sign in (`?rd=` is added) and out |
-| `ACCESS_POLICY` | – | JSON file of roles and bindings (see [Sign-in and roles](#sign-in-and-roles)) |
+| `ACCESS_POLICY` | – | JSON file of roles and bindings (see [Sign-in and roles](#sign-in-and-roles)); editable on the Access page if the app can write it |
+| `ACCESS_POLICY_CONFIGMAP` | – | `namespace/name` of a ConfigMap (key `access.json`) holding the policy instead, editable on the Access page; until it loads, nobody signed in has a role |
 | `WRITE_ALLOW` | everyone signed in | without `ACCESS_POLICY`: emails and groups allowed to make changes, comma-separated |
 | `ACTIONS_ENABLED` | off | `true`: restart, scale, delete pod, Argo CD sync and rollback (see [Actions](#actions)) |
 | `TERMINAL_ENABLED` | off | `true` (with `ACTIONS_ENABLED`): shells in running pods (see [Terminal](#terminal)) |
@@ -265,6 +271,28 @@ Bindings add up, and one without namespaces or clusters applies everywhere.
 
 Someone signed in with no role sees **No access**, and the denial is audited. Hover over the name in the top bar to
 see your groups, roles, permissions and namespaces.
+
+**The Access page** (`8`, for admins: the `access` permission, which only `admin` has unless a role of yours adds
+it) shows the policy and, with `access.editable: true` in the chart, edits it:
+
+```yaml
+access:
+  editable: true                   # a ConfigMap the dashboard updates (a Role lets it update just that one)
+  bindings:                        # the seed, on install; afterwards the Access page is the source of truth
+    - {role: admin, groups: [sre-admins]}
+```
+
+- Edit bindings, teams, orgs and your own roles in tables; **Check access** shows what a user and their groups
+  would get, with your unsaved changes; **People seen** lists who has signed in since the app started, with their
+  roles and namespaces (including people who see "No access", so you can add them).
+- Saving validates the whole policy, refuses a change that would take away your own access to the page, and
+  refuses a stale edit (someone saved since you loaded it). It applies at once and is audited (`access-update`,
+  with the bindings added and removed).
+- Helm upgrades keep the page's edits (the values only seed the ConfigMap); delete the ConfigMap to reseed from the
+  values. Edits made with `kubectl edit` are picked up within 15 seconds, and one that doesn't parse is ignored,
+  keeping the last good policy (the page shows why).
+- Without `editable`, the page shows the policy from the values read-only. Outside the chart, point
+  `ACCESS_POLICY` at a file the app can write, or `ACCESS_POLICY_CONFIGMAP` at a ConfigMap.
 
 Without `access.bindings`, everyone signed in may view and, if `WRITE_ALLOW` is unset or lists them or one of
 their groups, act. Without sign-in on a laptop, you are admin with your kubeconfig's permissions (audited as
