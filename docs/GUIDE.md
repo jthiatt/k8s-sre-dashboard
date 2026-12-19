@@ -181,7 +181,8 @@ ldap:
   url: ldaps://ldap.acme.io
   bindDN: cn=sre-dashboard,ou=services,dc=acme,dc=io   # read-only service account
   existingSecret: sre-ldap                            # key bind-password
-  userBase: ou=people,dc=acme,dc=io                   # found by mail, uid or sAMAccountName
+  userBase: ou=people,dc=acme,dc=io                   # found by mail, userPrincipalName or uid
+  # AD logon names: userFilter: "(|(mail={user})(sAMAccountName={local}))" with domains: [acme.io]
   # groupBase: ou=groups,dc=acme,dc=io                # without memberOf: search groups that list the user
 access:
   teams: {engineering: [eng-api, eng-web]}
@@ -189,6 +190,9 @@ access:
     - {role: developer, groups: [ENG_DEVS], teams: [engineering]}
     - {role: observer, groups: [FINANCE, SUPPORT]}
 ```
+
+`{local}` (the part before `@`) ignores the domain, so it's used only for sign-ins from `ldap.domains`
+(`LDAP_DOMAINS`) and names without one: otherwise `ana@gmail.com` would get the directory's `ana`'s groups.
 
 A group is known by its `cn`. Answers are cached for 5 minutes (`ldap.cacheSeconds`). If LDAP stops answering, a
 user's last answer is used for up to an hour and then none, so access only ever narrows; the Access page shows the

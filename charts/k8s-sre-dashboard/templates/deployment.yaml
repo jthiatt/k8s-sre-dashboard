@@ -62,7 +62,10 @@ spec:
             {{- if $ldap.enabled }}
             - {name: LDAP_URL, value: {{ $ldap.url | quote }}}
             - {name: LDAP_USER_BASE, value: {{ required "ldap.userBase is required" $ldap.userBase | quote }}}
-            - {name: LDAP_USER_FILTER, value: {{ $ldap.userFilter | default "(|(mail={user})(uid={user})(sAMAccountName={local}))" | quote }}}
+            - {name: LDAP_USER_FILTER, value: {{ $ldap.userFilter | default "(|(mail={user})(userPrincipalName={user})(uid={user}))" | quote }}}
+            {{- with $ldap.domains }}
+            - {name: LDAP_DOMAINS, value: {{ join "," . | quote }}}
+            {{- end }}
             - {name: LDAP_CACHE_SECONDS, value: {{ $ldap.cacheSeconds | default 300 | quote }}}
             {{- with $ldap.bindDN }}
             - {name: LDAP_BIND_DN, value: {{ . | quote }}}

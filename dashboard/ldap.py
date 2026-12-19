@@ -3,8 +3,10 @@ that doesn't carry LDAP groups (basic auth, GitHub, Google), so a binding can na
 
   LDAP_URL=ldaps://ldap.acme.io          LDAP_BIND_DN, LDAP_BIND_PASSWORD: a read-only service account
   LDAP_USER_BASE=ou=people,dc=acme,dc=io
-  LDAP_USER_FILTER=(|(mail={user})(uid={user})(sAMAccountName={local}))
-      {user}: who signed in (an email, or a name); {local}: the part before @
+  LDAP_USER_FILTER=(|(mail={user})(userPrincipalName={user})(uid={user}))
+      {user}: who signed in (an email, or a name); {local}: the part before @, which ignores the domain, so it's
+      used only for sign-ins from LDAP_DOMAINS (comma-separated, e.g. acme.io) and names without one (basic auth):
+      anyone else gets no LDAP groups from a filter with {local} (#108). (sAMAccountName={local}) for AD logons.
 
 The user's groups are their memberOf (Active Directory; OpenLDAP with the memberof overlay) or, with LDAP_GROUP_BASE,
 the groups whose LDAP_GROUP_FILTER names them ({dn}: the user's DN, {uid}: their uid). A group is known by its cn.
@@ -21,7 +23,8 @@ ENABLED = bool(URL)
 BIND_DN = os.environ.get("LDAP_BIND_DN", "")
 BIND_PASSWORD = os.environ.get("LDAP_BIND_PASSWORD", "")
 USER_BASE = os.environ.get("LDAP_USER_BASE", "")
-USER_FILTER = os.environ.get("LDAP_USER_FILTER") or "(|(mail={user})(uid={user})(sAMAccountName={local}))"
+USER_FILTER = os.environ.get("LDAP_USER_FILTER") or "(|(mail={user})(userPrincipalName={user})(uid={user}))"
+DOMAINS = {d.strip().lower() for d in os.environ.get("LDAP_DOMAINS", "").split(",") if d.strip()}
 GROUP_ATTR = os.environ.get("LDAP_GROUP_ATTR") or "memberOf"
 GROUP_BASE = os.environ.get("LDAP_GROUP_BASE", "")
 GROUP_FILTER = os.environ.get("LDAP_GROUP_FILTER") or "(|(member={dn})(uniqueMember={dn})(memberUid={uid}))"
@@ -64,6 +67,9 @@ def _entries(conn):
 def lookup(user):
     """The user's group names, straight from LDAP. Raises when LDAP can't be reached or refuses the bind."""
     from ldap3.utils.conv import escape_filter_chars as esc
+    _, at, domain = user.partition("@")
+    if "{local}" in USER_FILTER and at and domain.lower() not in DOMAINS:
+        return []  # ana@anywhere would be the directory's ana
     with _connect() as conn:
         conn.search(USER_BASE, USER_FILTER.format(user=esc(user), local=esc(user.split("@")[0])),
                     attributes=[GROUP_ATTR, "uid"], size_limit=2)

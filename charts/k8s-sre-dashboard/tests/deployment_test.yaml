@@ -213,3 +213,9 @@ tests:
       existingSecret: s
     asserts:
       - contains: {path: "spec.template.spec.containers[0].env", content: {name: ARGOCD_TOKEN, valueFrom: {secretKeyRef: {name: s, key: argocd-token, optional: true}}}}
+  - it: passes the LDAP domains {local} is trusted for
+    set:
+      ldap: {enabled: true, url: ldaps://ldap.acme.io, userBase: "ou=people,dc=acme,dc=io", domains: [acme.io, acme.dev]}
+    asserts:
+      - contains: {path: "spec.template.spec.containers[0].env", content: {name: LDAP_DOMAINS, value: "acme.io,acme.dev"}}
+      - contains: {path: "spec.template.spec.containers[0].env", content: {name: LDAP_USER_FILTER, value: "(|(mail={user})(userPrincipalName={user})(uid={user}))"}}
