@@ -263,6 +263,30 @@ def test_argo_rollback_on_a_manual_app(page, base_url, actions_on):
     assert actions_on[-1][3]["operation"]["sync"]["revision"] == old["revision"]
 
 
+def test_argo_app_page_replaces_argo_cds_ui(page, base_url, actions_on):
+    """Resources, the diff, the failed sync, events; refresh and a sync with prune."""
+    go(page, base_url, "/pipelines/prod-us-east-1/postgres")
+    expect(page.locator(".banner.err").first).to_contain_text("SyncError")
+    expect(page.get_by_role("heading", name=re.compile("^Resources"))).to_contain_text("2 OutOfSync")
+    expect(page.get_by_text("not in Git: deleted by a sync with prune").first).to_be_visible()
+    expect(page.locator("pre.diff .add").first).to_contain_text("value: 1GB")
+    expect(page.get_by_text("5 objects, 1 failed")).to_be_visible()
+    expect(page.get_by_text("OperationCompleted")).to_be_visible()
+    page.get_by_role("link", name="postgres", exact=True).first.wait_for()
+    page.get_by_role("button", name="Hard refresh").click()
+    page.locator("dialog.confirm").get_by_role("button", name="Hard refresh").click()
+    expect(page.locator("#toast")).to_contain_text("Hard refreshing postgres")
+    assert actions_on[-1][3] == {"metadata": {"annotations": {"argocd.argoproj.io/refresh": "hard"}}}
+    page.get_by_role("button", name="Sync…").click()
+    dialog = page.locator("dialog.confirm")
+    expect(dialog).to_contain_text("(1 object)")
+    dialog.locator("#cf-prune").check()
+    dialog.locator("#cf-name").fill("postgres")
+    dialog.get_by_role("button", name="Sync").click()
+    expect(page.locator("#toast")).to_contain_text("deleting what's no longer in Git")
+    assert actions_on[-1][3]["operation"]["sync"]["prune"] is True
+
+
 def test_cost_window_and_trends(page, base_url, errors):
     go(page, base_url, "/cost")
     expect(page.locator("#view .head p")).to_contain_text("OpenCost over the last 7d")

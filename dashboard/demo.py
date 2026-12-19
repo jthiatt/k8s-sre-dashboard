@@ -3,6 +3,7 @@ runs exactly as it does live. Seeded, so it's the same on every run (timestamps 
 
 Scenarios baked in: checkout is crash-looping (OOMKilled) in prod-us-east-1, notifications is stuck in
 ImagePullBackOff in prod-eu-west-1 after a failed CI run was deployed anyway, search is heavily over-provisioned."""
+import json
 import hashlib
 import random
 import threading
@@ -188,7 +189,7 @@ def _world(cluster):
         w["audits"].append(_audit_report(ns, name, kind, pod_hash))
         w["secrets"].append(_secret_report(cluster, ns, name, kind, pod_hash, image))
         if ns in APP_NAMESPACES:
-            w["apps"].append(_argo_app(cluster, ns, name, image, broken))
+            w["apps"].append(_argo_app(cluster, ns, name, image, broken, kind))
     _batch(cluster, w)
     return w
 
@@ -301,7 +302,7 @@ def _vuln_report(cluster, ns, name, kind, pod_hash, image, stack):
                                            for i, s, p, iv, fv, c, t, sc in picked]}}
 
 
-def _argo_app(cluster, ns, name, image, broken):
+def _argo_app(cluster, ns, name, image, broken, kind="Deployment"):
     r = _rng("argo", cluster, name)
     gitops_rev = _sha("gitops", cluster, name, _deployed_build(cluster, name))
     history = []
@@ -312,16 +313,44 @@ def _argo_app(cluster, ns, name, image, broken):
     health = {"crash": "Degraded", "pull": "Degraded", "unready": "Progressing"}.get(broken, "Healthy")
     if name == "kafka" and cluster == "staging":
         health = "Suspended"
+    drift = (cluster, name) == ("prod-us-east-1", "postgres")
+    msg = {"crash": "Deployment has not progressed: 0 of 3 replicas available (CrashLoopBackOff)",
+           "pull": "Deployment has not progressed: ImagePullBackOff", "unready": "Waiting for rollout to finish: 1 of 3 updated replicas are available..."}.get(broken)
+    group = "apps" if kind in ("Deployment", "StatefulSet", "DaemonSet") else "batch"
+    resources = [
+        {"group": group, "version": "v1", "kind": kind, "namespace": ns, "name": name, "status": "OutOfSync" if drift else "Synced",
+         "health": {"status": health, **({"message": msg} if msg else {})}},
+        {"version": "v1", "kind": "Service", "namespace": ns, "name": name, "status": "Synced", "health": {"status": "Healthy"}},
+        {"version": "v1", "kind": "ConfigMap", "namespace": ns, "name": f"{name}-config", "status": "Synced"},
+        {"version": "v1", "kind": "ServiceAccount", "namespace": ns, "name": name, "status": "Synced"},
+        {"group": "networking.k8s.io", "version": "v1", "kind": "NetworkPolicy", "namespace": ns, "name": f"{name}-ingress", "status": "Synced"}]
+    if drift:
+        resources.append({"version": "v1", "kind": "ConfigMap", "namespace": ns, "name": "postgres-tuning-old", "status": "OutOfSync", "requiresPruning": True})
+    if r.random() < 0.4:
+        resources.append({"group": "autoscaling", "version": "v2", "kind": "HorizontalPodAutoscaler", "namespace": ns, "name": name,
+                          "status": "Synced", "health": {"status": "Healthy"}})
+    conditions = [{"type": "SyncError", "message": "one or more objects failed to apply, reason: StatefulSet.apps \"postgres\" is invalid: "
+                   "spec: Forbidden: updates to statefulset spec for fields other than 'replicas', 'ordinals', 'template', 'updateStrategy', "
+                   "'persistentVolumeClaimRetentionPolicy' and 'minReadySeconds' are forbidden", "lastTransitionTime": _ts(5400)}] if drift else []
+    sync_result = [{"group": x.get("group", ""), "kind": x["kind"], "namespace": ns, "name": x["name"],
+                    "status": "SyncFailed" if drift and x["kind"] == kind else "Synced",
+                    "message": "StatefulSet.apps \"postgres\" is invalid: spec: Forbidden: updates to statefulset spec for fields other than 'replicas'... are forbidden"
+                    if drift and x["kind"] == kind else f"{x['kind'].lower()}/{x['name']} {'configured' if x['kind'] == kind else 'unchanged'}"}
+                   for x in resources if not x.get("requiresPruning")]
     return {"metadata": {"name": name, "namespace": "argocd", "annotations": {"sre-dashboard/ci-repo": f"acme/{name}"}},
             "spec": {"project": "platform" if ns == "data" else "shop",
                      "source": {"repoURL": "https://github.com/acme/gitops.git", "path": f"apps/{name}/overlays/{cluster}", "targetRevision": "main"},
                      "destination": {"server": "https://kubernetes.default.svc", "namespace": ns},
                      "syncPolicy": {"automated": {"prune": True, "selfHeal": True}} if cluster == "staging" or ns == "shop" else {}},
-            "status": {"sync": {"status": "OutOfSync" if (cluster, name) == ("prod-us-east-1", "postgres") else "Synced", "revision": gitops_rev},
+            "status": {"sync": {"status": "OutOfSync" if drift else "Synced", "revision": gitops_rev},
                        "health": {"status": health},
                        "summary": {"images": [image]},
-                       "operationState": {"phase": "Succeeded", "message": "successfully synced (all tasks run)",
-                                          "startedAt": history[0]["deployedAt"], "finishedAt": history[0]["deployedAt"]},
+                       "resources": resources, "conditions": conditions, "reconciledAt": _ts(r.randint(20, 170)),
+                       "operationState": {"phase": "Failed" if drift else "Succeeded",
+                                          "message": "one or more objects failed to apply" if drift else "successfully synced (all tasks run)",
+                                          "operation": {"initiatedBy": {"automated": True} if cluster == "staging" or ns == "shop" else {"username": "dee@acme.io"}},
+                                          "syncResult": {"revision": gitops_rev, "resources": sync_result},
+                                          "startedAt": _ts(5460) if drift else history[0]["deployedAt"], "finishedAt": _ts(5400) if drift else history[0]["deployedAt"]},
                        "history": list(reversed(history))}}
 
 
@@ -404,6 +433,17 @@ def _vpas(cluster):
 
 def _events(cluster, ns):
     out = []
+    if ns == "argocd":  # what the application controller records on each Application
+        for a in _world(cluster)["apps"]:
+            st, name = a["status"], a["metadata"]["name"]
+            ev = lambda t, rsn, msg, ago: out.append({"type": t, "reason": rsn, "message": msg, "count": 1, "metadata": {},
+                                                       "involvedObject": {"kind": "Application", "name": name}, "lastTimestamp": _ts(ago)})
+            failed = st["operationState"]["phase"] == "Failed"
+            by = st["operationState"]["operation"]["initiatedBy"]
+            ev("Normal", "OperationStarted", f"Initiated {'automated sync' if by.get('automated') else 'sync by ' + by.get('username', '?')} to '{st['sync']['revision'][:7]}'", 5460 if failed else 7200)
+            ev("Warning" if failed else "Normal", "OperationCompleted", f"Sync operation to {st['sync']['revision'][:7]} {'failed: one or more objects failed to apply' if failed else 'succeeded'}", 5400 if failed else 7180)
+            if st["health"]["status"] != "Healthy":
+                ev("Normal", "ResourceUpdated", f"Updated health status: Healthy -> {st['health']['status']}", 3000)
     for p in _world(cluster)["pods"]:
         if p["metadata"]["namespace"] != ns:
             continue
@@ -781,3 +821,21 @@ def throttling(cluster):
             c = {"now": now, "peak": peak, "secs": secs}
             out[(ns, kind, name)] = {**c, "containers": {name: dict(c)}}
     return out
+
+
+def argo_managed(cluster, app):
+    """Argo CD's managed-resources answer for the drifted app: live and desired states as JSON strings."""
+    if (cluster, app["name"]) != ("prod-us-east-1", "postgres"):
+        return []
+    ns = app["destination"]
+    sts = lambda mem, tuning: {"apiVersion": "apps/v1", "kind": "StatefulSet", "metadata": {"name": "postgres", "namespace": ns, "labels": {"app": "postgres"}},
+                               "spec": {"replicas": 1, "serviceName": "postgres", "template": {"spec": {"containers": [{
+                                   "name": "postgres", "image": "postgres:16.2", "resources": {"requests": {"memory": mem}, "limits": {"memory": mem}},
+                                   "env": [{"name": "POSTGRES_SHARED_BUFFERS", "value": tuning}]}]}},
+                                   "volumeClaimTemplates": [{"metadata": {"name": "data"}, "spec": {"resources": {"requests": {"storage": "50Gi" if mem == "2Gi" else "100Gi"}}}}]}}
+    old = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "postgres-tuning-old", "namespace": ns}, "data": {"shared_buffers": "512MB"}}
+    j = json.dumps
+    return [{"kind": "StatefulSet", "namespace": ns, "name": "postgres", "modified": True,
+             "normalizedLiveState": j(sts("2Gi", "512MB")), "predictedLiveState": j(sts("4Gi", "1GB"))},
+            {"kind": "ConfigMap", "namespace": ns, "name": "postgres-tuning-old", "modified": True, "normalizedLiveState": j(old), "predictedLiveState": "null"},
+            {"kind": "Service", "namespace": ns, "name": "postgres", "modified": False, "liveState": j({"kind": "Service"}), "targetState": j({"kind": "Service"})}]

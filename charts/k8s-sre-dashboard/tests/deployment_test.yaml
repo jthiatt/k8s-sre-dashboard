@@ -181,3 +181,17 @@ tests:
   - it: leaves LDAP off by default
     asserts:
       - notContains: {path: "spec.template.spec.containers[0].env", content: {name: LDAP_URL, value: ""}}
+  - it: reads Argo CD's API for diffs with a token from the Secret
+    set:
+      argocd: {url: "http://argocd-server.argocd", token: "t"}
+    asserts:
+      - contains: {path: "spec.template.spec.containers[0].env", content: {name: ARGOCD_URL, value: "http://argocd-server.argocd"}}
+      - contains: {path: "spec.template.spec.containers[0].env", content: {name: ARGOCD_TOKEN, valueFrom: {secretKeyRef: {name: RELEASE-NAME-k8s-sre-dashboard, key: argocd-token, optional: true}}}}
+  - it: renders with values from an older release (helm upgrade --reuse-values)
+    set:
+      ldap: null
+      argocd: null
+      secretKeys: {githubToken: github-token, splunkApiToken: splunk-api-token}
+      existingSecret: s
+    asserts:
+      - contains: {path: "spec.template.spec.containers[0].env", content: {name: ARGOCD_TOKEN, valueFrom: {secretKeyRef: {name: s, key: argocd-token, optional: true}}}}

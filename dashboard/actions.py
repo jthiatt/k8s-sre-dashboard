@@ -63,17 +63,32 @@ def _app(cluster, namespace, name):
     return app
 
 
-def _operate(cluster, app, user, revision):
+def _operate(cluster, app, user, revision, prune=False):
     """Start a sync by setting the Application's operation field, as the Argo CD API does."""
     kube.write(cluster, "PATCH", f"/apis/argoproj.io/v1alpha1/namespaces/{app['namespace']}/applications/{app['name']}",
                {"operation": {"initiatedBy": {"username": user or "sre-dashboard"},
-                              "sync": {"revision": revision}}})
+                              "sync": {"revision": revision, **({"prune": True} if prune else {})}}})
 
 
-def argo_sync(cluster, namespace, name, user, **_):
+def argo_sync(cluster, namespace, name, user, prune=False, **_):
     app = _app(cluster, namespace, name)
-    _operate(cluster, app, user, app["target_revision"])
-    return f"Syncing {name} to {app['target_revision']}"
+    _operate(cluster, app, user, app["target_revision"], prune is True)
+    return f"Syncing {name} to {app['target_revision']}" + (", deleting what's no longer in Git" if prune is True else "")
+
+
+def argo_refresh(cluster, namespace, name, user, hard=False, **_):
+    """Compare with Git now instead of at the next poll; hard also regenerates the manifests (Argo CD's Hard refresh)."""
+    if not any((a["namespace"], a["name"]) == (namespace, name) for a in pipelines.apps(cluster)):
+        raise Refused(f"No Argo CD application {namespace}/{name}")
+    kube.write(cluster, "PATCH", f"/apis/argoproj.io/v1alpha1/namespaces/{namespace}/applications/{name}",
+               {"metadata": {"annotations": {"argocd.argoproj.io/refresh": "hard" if hard is True else "normal"}}})
+    return f"{'Hard r' if hard is True else 'R'}efreshing {name}: Argo CD compares it with Git now"
+
+
+def destination(cluster, namespace, name):
+    """The namespace an Argo CD app deploys to: who may sync it is decided there, not in argocd's namespace."""
+    app = next((a for a in pipelines.apps(cluster) if (a["namespace"], a["name"]) == (namespace, name)), None)
+    return app and app["destination"]
 
 
 def argo_rollback(cluster, namespace, name, user, history_id=None, **_):
@@ -298,13 +313,17 @@ def set_image(cluster, namespace, name, user, kind=None, image=None, container=N
 # action -> (kind of object it acts on, function)
 ACTIONS = {"restart": (None, restart), "scale": (None, scale), "delete-pod": ("Pod", delete_pod),
            "argo-sync": ("Application", argo_sync), "argo-rollback": ("Application", argo_rollback),
+           "argo-refresh": ("Application", argo_refresh),
            "set-image": (None, set_image), "gitops-pr": (None, gitops_pr), "set-resources": (None, set_resources), "vpa": (None, vpa),
            "autoscale": (None, autoscale), "autoscale-off": (None, autoscale_off)}
-PARAMS = ("replicas", "history_id", "image", "container", "run_as_non_root", "run_as_user", *FIELDS, "mode", "min_allowed", "max_allowed",
+PARAMS = ("replicas", "history_id", "prune", "hard", "image", "container", "run_as_non_root", "run_as_user", *FIELDS, "mode", "min_allowed", "max_allowed",
           "min_replicas", "max_replicas", "cpu_percent", "memory_percent")
 
 
-def check(ident, b, permission="actions"):
+HARMLESS = {"argo-refresh"}  # changes nothing in the cluster: no typed name in prod
+
+
+def check(ident, b, permission="actions", kind=None, typed=True):
     """Why this user can't act on b's cluster/namespace/name -> (result, HTTP status, message), or None if they can."""
     cluster, namespace, name = b.get("cluster"), b.get("namespace"), b.get("name")
     if not ENABLED:
@@ -315,9 +334,12 @@ def check(ident, b, permission="actions"):
         return "refused", 400, "cluster, namespace and name are required"
     if not (kube.NAME.match(namespace) and kube.NAME.match(name)):  # they go into API paths: no "/", "..", "?"
         return "refused", 400, "namespace and name must be Kubernetes names"
-    if not auth.can(ident, permission, cluster, namespace):
-        return "denied", 403, f"You may not do that in {cluster}/{namespace}."
-    if needs_typed_name(cluster) and b.get("confirm") != name:
+    where = namespace
+    if kind == "Application" and not auth.can(ident, permission, cluster, namespace):
+        where = destination(cluster, namespace, name) or namespace
+    if not auth.can(ident, permission, cluster, where):
+        return "denied", 403, f"You may not do that in {cluster}/{where}."
+    if typed and needs_typed_name(cluster) and b.get("confirm") != name:
         return "refused", 400, f"{cluster} looks like production: type the name ({name}) to confirm."
     return None
 
@@ -333,7 +355,7 @@ def perform(ident, action, b, **audit):
         auth.audit(ident, action, cluster, namespace, kind, name, result=result, message=message, **extra, **audit)
         return {"ok": result == "ok", "message": message}, status
 
-    if no := check(ident, b):
+    if no := check(ident, b, kind=kind, typed=action not in HARMLESS):
         return done(*no)
     try:
         message = ACTIONS[action][1](cluster, namespace, name, ident["user"], kind=kind, **extra)
