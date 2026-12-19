@@ -23,7 +23,7 @@ spec:
         {{- if $rb.files }}
         checksum/runbooks: {{ toJson $rb.files | sha256sum }}
         {{- end }}
-        {{- if .Values.access.bindings }}
+        {{- if and .Values.access.bindings (not .Values.access.editable) }}
         checksum/access: {{ toJson .Values.access | sha256sum }}
         {{- end }}
         {{- with .Values.podAnnotations }}{{ toYaml . | nindent 8 }}{{ end }}
@@ -56,7 +56,9 @@ spec:
             - {name: AUTH_USER_HEADERS, value: "X-Forwarded-Email,X-Forwarded-User"}
             - {name: AUTH_GROUPS_HEADERS, value: X-Forwarded-Groups}
             {{- end }}
-            {{- if .Values.access.bindings }}
+            {{- if .Values.access.editable }}
+            - {name: ACCESS_POLICY_CONFIGMAP, value: {{ printf "%s/%s-access" .Release.Namespace (include "sre.fullname" .) | quote }}}
+            {{- else if .Values.access.bindings }}
             - {name: ACCESS_POLICY, value: /etc/sre-dashboard/access.json}
             {{- end }}
             - {name: CLUSTER_NAME, value: {{ required "clusterName is required" .Values.clusterName | quote }}}
@@ -100,7 +102,7 @@ spec:
             {{- if $rb.gitSync.enabled }}
             - {name: runbooks-git, mountPath: /runbooks/git, readOnly: true}
             {{- end }}
-            {{- if .Values.access.bindings }}
+            {{- if and .Values.access.bindings (not .Values.access.editable) }}
             - {name: access, mountPath: /etc/sre-dashboard, readOnly: true}
             {{- end }}
         {{- if $auth.enabled }}
@@ -186,7 +188,7 @@ spec:
         {{- if $rb.gitSync.enabled }}
         - {name: runbooks-git, emptyDir: {}}
         {{- end }}
-        {{- if .Values.access.bindings }}
+        {{- if and .Values.access.bindings (not .Values.access.editable) }}
         - name: access
           configMap: {name: {{ include "sre.fullname" . }}-access}
         {{- end }}

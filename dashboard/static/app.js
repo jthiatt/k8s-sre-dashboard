@@ -639,6 +639,135 @@ views.runbooks = async (_, q) => {
   return {};
 };
 
+// ---------- access (admins: roles, teams, orgs and who is bound to them) ----------
+const csv = (a) => (a || []).join(", ");
+const uncsv = (s) => s.split(",").map((x) => x.trim()).filter(Boolean);
+const B_LISTS = ["users", "groups", "teams", "orgs", "namespaces", "clusters"];
+
+// the draft as the API wants it: empty lists and sections left out
+function cleanPolicy(d) {
+  const p = {};
+  const roles = Object.fromEntries(d.roles.filter((r) => r.name.trim()).map((r) => [r.name.trim(), r.perms]));
+  const teams = Object.fromEntries(d.teams.filter((t) => t.name.trim()).map((t) => [t.name.trim(), uncsv(t.namespaces)]));
+  const orgs = Object.fromEntries(d.orgs.filter((o) => o.name.trim()).map((o) => [o.name.trim(), uncsv(o.teams)]));
+  if (Object.keys(roles).length) p.roles = roles;
+  if (Object.keys(teams).length) p.teams = teams;
+  if (Object.keys(orgs).length) p.orgs = orgs;
+  p.bindings = d.bindings.map((b) => Object.fromEntries([["role", b.role], ...B_LISTS.map((k) => [k, uncsv(b[k])]).filter(([, v]) => v.length)]));
+  return p;
+}
+const draftOf = (p) => ({
+  roles: Object.entries(p.roles || {}).map(([name, perms]) => ({ name, perms: [...perms] })),
+  teams: Object.entries(p.teams || {}).map(([name, ns]) => ({ name, namespaces: csv(ns) })),
+  orgs: Object.entries(p.orgs || {}).map(([name, ts]) => ({ name, teams: csv(ts) })),
+  bindings: (p.bindings || []).map((b) => ({ role: b.role, ...Object.fromEntries(B_LISTS.map((k) => [k, csv(b[k])])) })),
+});
+const whereText = (w) => w === null ? "everywhere" : !w?.length ? "nowhere" : w.map((s) => s.replace(/^\*\//, "").replace(/\/\*$/, " (all namespaces)")).join(", ");
+
+views.access = async () => {
+  let page = await api("/api/access"), d = draftOf(page.policy), dirty = false;
+  const ro = !page.editable;
+  const roleNames = () => [...Object.keys(page.builtin_roles), ...d.roles.map((r) => r.name.trim()).filter(Boolean)];
+  const inp = (path, value, ph, cls = "") => html`<input class="filter ${cls}" data-path="${path}" value="${value}" placeholder="${ph}"${ro ? raw(" disabled") : ""}>`;
+  const del = (path) => ro ? "" : html`<button class="btn" type="button" data-del="${path}" title="Remove" aria-label="Remove">×</button>`;
+  const add = (what, label) => ro ? "" : html`<button class="btn" type="button" data-add="${what}">${label}</button>`;
+  const draw_ = () => {
+    draw(view, html`
+    <div class="head"><div><h1>Access</h1>
+      <p class="muted">Who may do what. Stored in ${page.source || "nowhere (no ACCESS_POLICY)"}${ro ? " · read-only here" : ""}.</p></div>
+      <div class="filters">${ro ? "" : html`<span class="muted" id="ac-dirty">${dirty ? "Unsaved changes" : ""}</span>
+        <button class="btn" type="button" id="ac-reset"${dirty ? "" : raw(" disabled")}>Discard</button>
+        <button class="btn primary" type="button" id="ac-save"${dirty ? "" : raw(" disabled")}>Save</button>`}</div></div>
+    ${page.error ? html`<div class="banner err"><strong>The stored policy has a problem; the last good one is in use.</strong> <span class="mono">${page.error}</span></div>` : ""}
+    ${ro ? html`<div class="banner">This policy can't be changed from here${page.source ? html` (<span class="mono">${page.source}</span> isn't writable)` : ""}. With the Helm chart, set <span class="mono">access.editable: true</span> to keep it in a ConfigMap admins edit here.</div>` : ""}
+    <div id="ac-err"></div>
+
+    <section class="panel"><h2>Bindings</h2>
+      <p class="sub">Give a role to users and groups, optionally limited to teams, orgs, namespaces and clusters (comma-separated; patterns like <span class="mono">prod-*</span> work). No limit means everywhere.</p>
+      <table class="access"><thead><tr><th>Role</th><th>Users</th><th>Groups</th><th>Teams</th><th>Orgs</th><th>Namespaces</th><th>Clusters</th><th></th></tr></thead><tbody>
+      ${d.bindings.map((b, i) => html`<tr>
+        <td><select class="filter" data-path="bindings.${i}.role"${ro ? raw(" disabled") : ""}>${roleNames().map((r) => html`<option${r === b.role ? raw(" selected") : ""}>${r}</option>`)}</select></td>
+        ${B_LISTS.map((k) => html`<td>${inp(`bindings.${i}.${k}`, b[k], k === "clusters" ? "all" : k === "users" || k === "groups" ? "" : "–")}</td>`)}
+        <td>${del(`bindings.${i}`)}</td></tr>`)}
+      </tbody></table>${add("bindings", "Add binding")}</section>
+
+    <div class="cols" style="margin-top:1.5rem">
+      <section class="panel"><h2>Teams</h2><p class="sub">A team's namespaces.${page.namespaces.length ? html` Known: <span class="mono">${page.namespaces.join(", ")}</span>` : ""}</p>
+        <table class="access"><tbody>${d.teams.map((t, i) => html`<tr><td>${inp(`teams.${i}.name`, t.name, "team")}</td><td>${inp(`teams.${i}.namespaces`, t.namespaces, "namespaces", "wide")}</td><td>${del(`teams.${i}`)}</td></tr>`)}</tbody></table>
+        ${add("teams", "Add team")}</section>
+      <section class="panel"><h2>Orgs</h2><p class="sub">An org's teams. Bind a <span class="mono">lead</span> to an org for all of them.</p>
+        <table class="access"><tbody>${d.orgs.map((o, i) => html`<tr><td>${inp(`orgs.${i}.name`, o.name, "org")}</td><td>${inp(`orgs.${i}.teams`, o.teams, "teams", "wide")}</td><td>${del(`orgs.${i}`)}</td></tr>`)}</tbody></table>
+        ${add("orgs", "Add org")}</section>
+    </div>
+
+    <section class="panel" style="margin-top:1.5rem"><h2>Roles</h2>
+      <p class="sub">A role is a set of permissions. <span class="mono">${page.cluster_wide.join(", ")}</span> are cluster-wide: a binding's limits don't apply to them.</p>
+      <table class="access"><thead><tr><th>Role</th>${page.permissions.map((p) => html`<th>${p}</th>`)}<th></th></tr></thead><tbody>
+      ${Object.entries(page.builtin_roles).filter(([n]) => !d.roles.some((r) => r.name.trim() === n)).map(([n, perms]) => html`<tr><td><strong>${n}</strong> <span class="sub">built in</span></td>
+        ${page.permissions.map((p) => html`<td>${perms.includes("*") || perms.includes(p) ? "✓" : ""}</td>`)}<td></td></tr>`)}
+      ${d.roles.map((r, i) => html`<tr><td>${inp(`roles.${i}.name`, r.name, "role")}${page.builtin_roles[r.name.trim()] ? html`<div class="sub">replaces the built-in</div>` : ""}</td>
+        ${page.permissions.map((p) => html`<td><input type="checkbox" data-perm="${i}" value="${p}"${r.perms.includes(p) ? raw(" checked") : ""}${ro ? raw(" disabled") : ""} aria-label="${r.name} ${p}"></td>`)}<td>${del(`roles.${i}`)}</td></tr>`)}
+      </tbody></table>${add("roles", "Add role")}</section>
+
+    <div class="cols" style="margin-top:1.5rem">
+      <section class="panel"><h2>Check access</h2><p class="sub">What someone would get${dirty ? " with your unsaved changes" : ""}.</p>
+        <form id="ac-check" class="filters"><input class="filter" name="user" placeholder="user (email or name)" required aria-label="User">
+          <input class="filter" name="groups" placeholder="groups, comma-separated" aria-label="Groups"><button class="btn">Check</button></form>
+        <div id="ac-result"></div></section>
+      <section class="panel"><h2>People seen</h2><p class="sub">Signed in since the dashboard started, with what they get now.</p>
+        ${page.users.length ? html`<table class="access"><thead><tr><th>User</th><th>Roles</th><th>Sees</th><th>Last</th><th></th></tr></thead><tbody>
+          ${page.users.map((u) => html`<tr><td>${u.user}<div class="sub">${csv(u.groups) || "no groups"}</div></td>
+            <td>${u.roles.length ? csv(u.roles) : html`<span class="badge HIGH">no access</span>`}</td><td class="sub">${u.permissions.length ? whereText(u.where.view) : "–"}</td>
+            <td class="sub">${since(u.last)}</td><td><button class="btn" type="button" data-try="${JSON.stringify({ user: u.user, groups: csv(u.groups) })}">Check</button></td></tr>`)}
+          </tbody></table>` : html`<p class="muted">Nobody yet.</p>`}</section>
+    </div>`);
+  };
+  const touch = () => { if (!dirty) { dirty = true; for (const id of ["ac-save", "ac-reset"]) $(`#${id}`)?.removeAttribute("disabled"); const t = $("#ac-dirty"); if (t) t.textContent = "Unsaved changes"; } };
+  const at = (path) => path.split(".").reduce((o, k) => o[k], d);
+  const set = (path, v) => { const ks = path.split("."), last = ks.pop(); ks.reduce((o, k) => o[k], d)[last] = v; };
+  const check = async (user, groups) => {
+    const r = await fetch("/api/access/check", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ user, groups: uncsv(groups), ...(dirty ? { policy: cleanPolicy(d) } : {}) }) });
+    const x = await r.json();
+    draw($("#ac-result"), r.ok ? html`<dl class="kv">
+      <dt>Roles</dt><dd>${x.roles.length ? csv(x.roles) : html`<span class="badge HIGH">none: sees "No access"</span>`}</dd>
+      ${x.orgs.length ? html`<dt>Orgs</dt><dd>${csv(x.orgs)}</dd>` : ""}${x.teams.length ? html`<dt>Teams</dt><dd>${csv(x.teams)}</dd>` : ""}
+      ${Object.entries(x.where).map(([p, w]) => html`<dt>${p}</dt><dd>${whereText(w)}</dd>`)}</dl>` : html`<div class="banner err">${x.error}</div>`);
+  };
+  draw_();
+  const on = new AbortController(), opt = { signal: on.signal };  // #view outlives this page: drop these on the way out
+  view.addEventListener("input", (e) => {
+    const path = e.target.dataset.path;
+    if (path) { set(path, e.target.value); touch(); }
+    if (e.target.dataset.perm !== undefined) {
+      const r = d.roles[+e.target.dataset.perm];
+      r.perms = e.target.checked ? [...new Set([...r.perms, e.target.value])] : r.perms.filter((p) => p !== e.target.value);
+      touch();
+    }
+  }, opt);
+  view.addEventListener("change", (e) => { if (e.target.dataset.path?.endsWith(".name")) draw_(); }, opt);  // role names feed the role pickers
+  view.addEventListener("click", async (e) => {
+    const t = e.target.closest("button");
+    if (!t) return;
+    if (t.dataset.del) { const ks = t.dataset.del.split("."); at(ks[0]).splice(+ks[1], 1); dirty = true; draw_(); }
+    else if (t.dataset.add) {
+      d[t.dataset.add].push({ bindings: { role: "viewer", ...Object.fromEntries(B_LISTS.map((k) => [k, ""])) }, teams: { name: "", namespaces: "" },
+        orgs: { name: "", teams: "" }, roles: { name: "", perms: ["view"] } }[t.dataset.add]);
+      dirty = true; draw_();
+      $$(`[data-path^="${t.dataset.add}.${d[t.dataset.add].length - 1}."]`)[t.dataset.add === "bindings" ? 1 : 0]?.focus();
+    } else if (t.id === "ac-reset") { d = draftOf(page.policy); dirty = false; draw_(); }
+    else if (t.id === "ac-save") {
+      t.disabled = true;
+      const r = await fetch("/api/access", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ policy: cleanPolicy(d), version: page.version }) });
+      const x = await r.json().catch(() => ({ error: `${r.status}` }));
+      if (!r.ok) { t.disabled = false; draw($("#ac-err"), html`<div class="banner err"><strong>Not saved.</strong> ${x.error}</div>`); $("#ac-err").scrollIntoView({ block: "nearest" }); return; }
+      page = x; d = draftOf(page.policy); dirty = false; draw_(); toast("Access saved: it applies now.");
+    } else if (t.dataset.try) { const v = JSON.parse(t.dataset.try); const f = $("#ac-check"); f.user.value = v.user; f.groups.value = v.groups; check(v.user, v.groups); }
+  }, opt);
+  view.addEventListener("submit", (e) => { if (e.target.id === "ac-check") { e.preventDefault(); check(e.target.user.value, e.target.groups.value); } }, opt);
+  return { cleanup: () => on.abort() };
+};
+
 views.runbook = async ([slug]) => {
   const rb = await api(`/api/runbooks/${enc(slug)}`);
   draw(view, html`<div class="crumbs"><a href="#/runbooks">runbooks</a> / ${slug}</div><article class="doc">${raw(rb.html)}</article>`);
@@ -1095,6 +1224,7 @@ const routes = [
   [/^\/cost$/, "cost", "cost"], [/^\/security$/, "security", "security"],
   [/^\/pipelines$/, "pipelines", "pipelines"], [/^\/pipelines\/([^/]+)\/([^/]+)$/, "pipeline", "pipelines"],
   [/^\/traffic$/, "traffic", "traffic"], [/^\/status$/, "status", "status"], [/^\/runbooks$/, "runbooks", "runbooks"], [/^\/runbooks\/([^/]+)$/, "runbook", "runbooks"],
+  [/^\/access$/, "access", "access"],
 ];
 let current = {}, timer = null, seq = 0;
 
@@ -1110,7 +1240,7 @@ async function render() {
   const q = new URLSearchParams(qs || "");
   const hit = routes.map(([re, name, nav]) => [path.match(re), name, nav]).find(([m]) => m);
   const [m, name, nav] = hit || [null, "overview", "overview"];
-  if (me && !me.permissions.includes("view") && !["status", "runbooks", "runbook"].includes(name)) {
+  if (me && !me.permissions.includes("view") && !["status", "runbooks", "runbook", "access"].includes(name)) {
     location.replace(me.permissions.includes("status") ? "#/status" : "#/runbooks"); return;
   }
   $$(".rail a").forEach((a) => a.dataset.nav === nav ? a.setAttribute("aria-current", "page") : a.removeAttribute("aria-current"));
@@ -1241,7 +1371,7 @@ document.addEventListener("keydown", (e) => {
     state.sel = rows[i].dataset.href;
   };
   const sel = rows.find((r) => r.classList.contains("sel"));
-  const nav = { 0: "#/", 1: "#/workloads", 2: "#/cost", 3: "#/security", 4: "#/pipelines", 5: "#/status", 6: "#/runbooks", 7: "#/traffic" };
+  const nav = { 0: "#/", 1: "#/workloads", 2: "#/cost", 3: "#/security", 4: "#/pipelines", 5: "#/status", 6: "#/runbooks", 7: "#/traffic", ...(me?.permissions?.includes("access") ? { 8: "#/access" } : {}) };
   if (e.key === ":") { e.preventDefault(); input.focus(); }
   else if (e.key === "/") { const f = $(current.filterEl || ".filter", view); if (f) { e.preventDefault(); f.focus(); f.select(); } }
   else if (e.key === "?") $("#help").showModal();
@@ -1496,7 +1626,7 @@ meReady.then((me) => {
   el.hidden = false;
   if (me.sign_out) { const out = $("#sign-out"); out.href = me.sign_out; out.hidden = false; }
   // pages this person can't open: status and runbooks have their own permissions, the rest need view
-  $$(".rail a").forEach((a) => { a.hidden = !me.permissions.includes(["status", "runbooks"].includes(a.dataset.nav) ? a.dataset.nav : "view"); });
+  $$(".rail a").forEach((a) => { a.hidden = !me.permissions.includes(["status", "runbooks", "access"].includes(a.dataset.nav) ? a.dataset.nav : "view"); });
 }).catch(() => {});
 
 // ---------- theme ----------

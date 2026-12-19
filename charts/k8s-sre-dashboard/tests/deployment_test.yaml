@@ -157,3 +157,10 @@ tests:
     asserts:
       - lengthEqual: {path: spec.template.spec.containers, count: 1}
       - notContains: {path: "spec.template.spec.containers[0].env", content: {name: AUTH_PROXY, value: "true"}}
+  - it: points the app at the ConfigMap when the policy is editable, with no mount or restart on change
+    set:
+      access: {editable: true, bindings: [{role: admin, groups: [sre-admins]}]}
+    asserts:
+      - contains: {path: "spec.template.spec.containers[0].env", content: {name: ACCESS_POLICY_CONFIGMAP, value: "NAMESPACE/RELEASE-NAME-k8s-sre-dashboard-access"}}
+      - notContains: {path: "spec.template.spec.containers[0].env", content: {name: ACCESS_POLICY, value: /etc/sre-dashboard/access.json}}
+      - notExists: {path: "spec.template.metadata.annotations.checksum/access"}

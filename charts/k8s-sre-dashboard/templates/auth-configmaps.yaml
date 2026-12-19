@@ -1,11 +1,51 @@
-{{- if .Values.access.bindings }}
+{{- $policy := omit .Values.access "editable" }}
+{{- $name := printf "%s-access" (include "sre.fullname" .) }}
+{{- if .Values.access.editable }}
+{{- /* Edited from the dashboard's Access page: seed it on install, then keep what admins saved (an upgrade
+       doesn't put the values back; change it in the page, or delete the ConfigMap to reseed). */}}
+{{- $existing := lookup "v1" "ConfigMap" .Release.Namespace $name }}
+{{- if not (and $existing (eq (index ($existing.metadata.annotations | default dict) "sre-dashboard/editable" | default "") "true")) }}
+{{- $existing = dict }}  {{- /* made from values before access.editable: seed from the values now */}}
+{{- end }}
+{{- if and (not $existing) (not .Values.access.bindings) }}{{ fail "access.editable needs access.bindings to seed it, with an admin binding for you" }}{{ end }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: {{ include "sre.fullname" . }}-access
+  name: {{ $name }}
+  labels: {{- include "sre.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep  # admins' edits outlive an uninstall
+    sre-dashboard/editable: "true"
+data:
+  access.json: {{ if $existing }}{{ index $existing.data "access.json" | quote }}{{ else }}{{ toJson $policy | quote }}{{ end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}
+  labels: {{- include "sre.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [{{ $name }}]
+    verbs: [get, update]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}
+  labels: {{- include "sre.labels" . | nindent 4 }}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $name }}}
+subjects:
+  - {kind: ServiceAccount, name: {{ include "sre.serviceAccountName" . }}, namespace: {{ .Release.Namespace }}}
+{{- else if .Values.access.bindings }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}
   labels: {{- include "sre.labels" . | nindent 4 }}
 data:
-  access.json: {{ toJson .Values.access | quote }}
+  access.json: {{ toJson $policy | quote }}
 {{- end }}
 {{- if and .Values.auth.enabled (eq .Values.auth.provider "htpasswd") }}
 ---

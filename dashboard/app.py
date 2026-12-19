@@ -9,7 +9,7 @@ from urllib.parse import urlparse
 
 from flask import stream_with_context, Flask, Response, abort, g, jsonify, render_template, request
 
-from dashboard import actions, auth, chat, explain, gitops, hubble, resources, history, logs, misconfig, cost, kube, pipelines, runbooks, status, terminal, throttling, vulns, workloads
+from dashboard import access, actions, auth, chat, explain, gitops, hubble, resources, history, logs, misconfig, cost, kube, pipelines, runbooks, status, terminal, throttling, vulns, workloads
 
 app = Flask(__name__)
 pool = ThreadPoolExecutor(max_workers=16)
@@ -54,6 +54,7 @@ def enriched(cluster):
 
 @app.before_request
 def who():
+    access.refresh()
     g.identity = auth.identity(request.headers)
     if g.identity is None and request.path.startswith("/api/"):
         return jsonify({"error": "not signed in", "sign_in": auth.SIGN_IN_URL}), 401
@@ -79,6 +80,7 @@ def visible(rows, key=lambda r: (r["cluster"], r["namespace"])):
 def api_me():
     perms = auth.permissions(g.identity)
     sc = auth.scope(g.identity)
+    access.seen(g.identity)
     if not perms:  # once per page load: the UI shows "no access" and calls nothing else
         auth.audit(g.identity, "sign-in", None, None, None, None, result="denied", message="no role")
     return jsonify({**g.identity, "auth_proxy": auth.AUTH_PROXY, "sign_out": auth.SIGN_OUT_URL if auth.AUTH_PROXY else None,
@@ -243,6 +245,94 @@ def api_gitops_preview():
     except (actions.Refused, gitops.Problem) as e:  # 200: an answer to "what would change?", asked as the user types
         return jsonify({"error": str(e)})
     return jsonify({**out, "old_image": c["image"], "container": c["name"], "cves": actions.cve_summary(a["cluster"], w["namespace"], w["kind"], w["name"])})
+
+
+def effective(ident, policy=None):
+    """What a user gets: roles, teams, orgs, permissions, and where (None: everywhere)."""
+    teams, orgs = auth.teams_and_orgs(ident, policy)
+    gr = auth.grants(ident, policy)
+    return {"roles": auth.roles(ident, policy), "teams": teams, "orgs": orgs, "permissions": sorted(gr),
+            "where": {p: None if s is None else sorted(f"{c}/{n}" for c, n in s) for p, s in sorted(gr.items())}}
+
+
+def _access_page():
+    need("access")
+    access.refresh(force=True)
+    try:
+        policy = access.read()[0]
+    except Exception as e:
+        policy = {}
+        access._state["error"] = access._state["error"] or f"{type(e).__name__}: {e}"[:400]
+    namespaces = sorted({w["namespace"] for c in kube.clusters() for w in _safe(workloads.workloads, c)})
+    users = [{**u, "last": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(u["last"])),
+              **effective({"user": u["user"], "groups": u["groups"], "local": False})} for u in access.seen_users()]
+    return {**access.status(), "policy": policy, "builtin_roles": {k: sorted(v) for k, v in auth.BUILTIN_ROLES.items()},
+            "permissions": list(auth.PERMISSIONS), "cluster_wide": sorted(auth.CLUSTER_WIDE),
+            "clusters": kube.clusters(), "namespaces": namespaces, "users": users}
+
+
+def _safe(fn, *a):
+    try:
+        return fn(*a)
+    except Exception:  # an unreachable cluster just gives no namespace hints
+        return []
+
+
+@app.get("/api/access")
+def api_access():
+    """The access policy as JSON plus what the admin panel needs: where it's stored, whether it can be saved, the
+    built-in roles, known clusters and namespaces, and the users seen since the app started with what they get."""
+    return jsonify(_access_page())
+
+
+@app.put("/api/access")
+def api_access_save():
+    """JSON {policy, version}: validate, refuse an edit that would lock the editor out, save if nobody saved since
+    `version` (else 409), audit."""
+    need("access")
+    if cross_site():
+        abort(403)
+    b = request.get_json(silent=True)
+    if not isinstance(b, dict) or "policy" not in b:
+        return jsonify({"error": "send JSON with policy and version"}), 400
+    if not access.editable():
+        return jsonify({"error": f"The policy ({access.describe() or 'none'}) is read-only here: set access.editable in the Helm chart."}), 409
+    try:
+        draft = auth.parse(b["policy"])
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    if not g.identity["local"] and "access" not in auth.permissions(g.identity, draft):
+        return jsonify({"error": "This would take away your own access to this page. Keep an admin binding for you or one of your groups."}), 400
+    before = auth.POLICY
+    try:
+        access.save(b["policy"], b.get("version"))
+    except access.Conflict as e:
+        return jsonify({"error": f"{e} Reload to see the latest, then make your change again."}), 409
+    old = {(x["role"], tuple(sorted(x["users"])), tuple(sorted(x["groups"]))) for x in (before or {}).get("bindings", [])}
+    new = {(x["role"], tuple(sorted(x["users"])), tuple(sorted(x["groups"]))) for x in draft["bindings"]}
+    auth.audit(g.identity, "access-update", None, None, None, access.describe(), result="ok",
+               bindings=len(draft["bindings"]), added=[f"{r}: {', '.join([*u, *g_])}" for r, u, g_ in sorted(new - old)],
+               removed=[f"{r}: {', '.join([*u, *g_])}" for r, u, g_ in sorted(old - new)],
+               roles=sorted(set(b["policy"].get("roles") or {})), teams=sorted(set(b["policy"].get("teams") or {})),
+               orgs=sorted(set(b["policy"].get("orgs") or {})))
+    return jsonify(_access_page())
+
+
+@app.post("/api/access/check")
+def api_access_check():
+    """JSON {user, groups, policy?} -> what that user would get, under the draft policy if given (else the live one)."""
+    need("access")
+    b = request.get_json(silent=True)
+    if not isinstance(b, dict) or not isinstance(b.get("user"), str) or not b["user"].strip():
+        return jsonify({"error": "send JSON with user (and groups)"}), 400
+    groups = b.get("groups") or []
+    if isinstance(groups, str):
+        groups = [x.strip() for x in groups.split(",") if x.strip()]
+    try:
+        policy = auth.parse(b["policy"]) if b.get("policy") is not None else auth.POLICY
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    return jsonify(effective({"user": b["user"].strip(), "groups": groups, "local": False}, policy))
 
 
 @app.get("/healthz")

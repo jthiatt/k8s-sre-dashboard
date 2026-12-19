@@ -642,3 +642,38 @@ def test_a_developer_sees_only_their_namespace_and_cluster_pages(page, base_url,
     expect(page).to_have_url(re.compile(r"#/status$"))
     expect(page.locator(".rail a[data-nav=workloads]")).to_be_hidden()
     expect(page.locator(".rail a[data-nav=runbooks]")).to_be_visible()
+
+
+def test_admins_edit_access_and_check_a_user(page, base_url, monkeypatch, tmp_path):
+    import json as _json
+    from dashboard import access, auth
+    f = tmp_path / "access.json"
+    f.write_text(_json.dumps({"teams": {"shop": ["shop"]}, "bindings": [{"role": "admin", "groups": ["sre-admins"]}]}))
+    monkeypatch.setattr(auth, "AUTH_PROXY", True)
+    monkeypatch.setattr(access, "FILE", str(f))
+    monkeypatch.setattr(access, "_state", {"version": None, "checked": 0.0, "error": None})
+    access.refresh(force=True)
+    page.set_extra_http_headers({"X-Forwarded-Email": "ana@acme.io", "X-Forwarded-Groups": "sre-admins"})
+    page.goto(base_url + "/#/access")
+    expect(page.locator(".rail a[data-nav=access]")).to_be_visible()
+    expect(page.locator("#ac-save")).to_be_disabled()
+    page.get_by_role("button", name="Add binding").click()
+    page.locator("[data-path='bindings.1.role']").select_option("developer")
+    page.fill("[data-path='bindings.1.groups']", "team-shop")
+    page.fill("[data-path='bindings.1.teams']", "shop")
+    page.fill("#ac-check input[name=user]", "dee@acme.io")
+    page.fill("#ac-check input[name=groups]", "team-shop")
+    page.locator("#ac-check button").click()
+    expect(page.locator("#ac-result")).to_contain_text("developer")  # the unsaved draft
+    page.locator("#ac-save").click()
+    expect(page.locator("#toast")).to_contain_text("Access saved")
+    assert _json.loads(f.read_text())["bindings"][1] == {"role": "developer", "groups": ["team-shop"], "teams": ["shop"]}
+    page.get_by_role("button", name="Add binding").click()
+    page.fill("[data-path='bindings.2.groups']", "x")
+    page.fill("[data-path='bindings.2.orgs']", "nope")
+    page.locator("#ac-save").click()
+    expect(page.locator("#ac-err")).to_contain_text("unknown teams or orgs")
+    page.set_extra_http_headers({"X-Forwarded-Email": "dee@acme.io", "X-Forwarded-Groups": "team-shop"})
+    page.goto(base_url + "/#/workloads")
+    page.reload()
+    expect(page.locator(".rail a[data-nav=access]")).to_be_hidden()

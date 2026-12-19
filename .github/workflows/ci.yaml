@@ -101,7 +101,7 @@ jobs:
           --set ingress.enabled=true --set 'ingress.hosts[0]=sre.example.com'
           --set actions.enabled=true --set actions.terminal=true
           --set auth.enabled=true --set auth.provider=htpasswd --set auth.existingSecret=s --set 'auth.htpasswdGroups[0]=sre'
-          --set 'access.bindings[0].role=admin' --set 'access.bindings[0].groups[0]=sre' > /dev/null
+          --set 'access.bindings[0].role=admin' --set 'access.bindings[0].groups[0]=sre' --set access.editable=true > /dev/null
 
   # On a v* tag, publish the chart with the same version as the image: oci://ghcr.io/<owner>/charts/k8s-sre-dashboard
   chart-release:

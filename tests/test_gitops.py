@@ -227,7 +227,7 @@ def test_preview_endpoint(demo_repo):
 
 
 def test_preview_needs_write_access(demo_repo, monkeypatch):
-    monkeypatch.setattr(auth, "grants", lambda ident: {"view": None})
+    monkeypatch.setattr(auth, "grants", lambda ident, policy=None: {"view": None})
     assert flask_app.test_client().get("/api/gitops/preview?cluster=prod-us-east-1&namespace=shop&kind=Deployment&name=checkout&image=a:1").status_code == 403
 
 

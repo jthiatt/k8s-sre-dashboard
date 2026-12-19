@@ -64,7 +64,8 @@ def policy(tmp_path, p):
     return auth.load_policy(str(f))
 
 
-ALL = ["actions", "runbooks", "status", "terminal", "view"]
+ALL = ["access", "actions", "runbooks", "status", "terminal", "view"]
+WORK = ["actions", "runbooks", "status", "terminal", "view"]  # developer, lead
 ANA = {"X-Forwarded-Email": "Ana@acme.io", "X-Forwarded-Groups": "devs"}
 BEN = {"X-Forwarded-Email": "ben@acme.io", "X-Forwarded-Groups": "SRE-Admins,devs"}
 CY = {"X-Forwarded-Email": "cy@acme.io", "X-Forwarded-Groups": "devs"}
@@ -169,7 +170,7 @@ def dev(proxy, tmp_path):
 
 def test_a_developer_sees_only_their_namespace(dev):
     me = dev("get", "/api/me").json
-    assert me["roles"] == ["developer"] and me["permissions"] == ALL and me["scope"] == ["*/shop"]
+    assert me["roles"] == ["developer"] and me["permissions"] == WORK and me["scope"] == ["*/shop"]
     ws = dev("get", "/api/workloads").json["workloads"]
     assert ws and {w["namespace"] for w in ws} == {"shop"}
     cost = dev("get", "/api/cost").json
@@ -273,7 +274,7 @@ def org(proxy, tmp_path):
 def test_a_lead_sees_every_team_in_their_org(org):
     me = org.get("/api/me", headers=LEAD).json
     assert me["roles"] == ["lead"] and me["orgs"] == ["commerce"] and me["teams"] == ["data", "shop"]
-    assert me["permissions"] == ALL and me["scope"] == ["*/data", "*/shop"]
+    assert me["permissions"] == WORK and me["scope"] == ["*/data", "*/shop"]
     ws = org.get("/api/workloads", headers=LEAD).json["workloads"]
     assert {w["namespace"] for w in ws} == {"shop", "data"}
     assert org.get("/api/workloads/staging/data/StatefulSet/postgres", headers=LEAD).status_code == 200
