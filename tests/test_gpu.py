@@ -77,3 +77,10 @@ def test_developers_see_their_gpu_workloads_but_not_the_nodes(monkeypatch):
     ml = get("ml")
     assert {(r["cluster"], r["namespace"]) for r in ml["workloads"]} == {("staging", "ml")} and ml["nodes"] is None
     assert get("shop")["workloads"] == []
+    clusters = app.test_client().get("/api/clusters", headers={"X-Forwarded-Email": "dee@acme.io", "X-Forwarded-Groups": "ml"}).json
+    assert [c["gpu_nodes"] for c in clusters] == [None]
+
+
+def test_overview_clusters_carry_their_gpu_nodes():
+    c = {c["name"]: c for c in app.test_client().get("/api/clusters").json}
+    assert [(n["allocated"], n["gpus"]) for n in c["prod-us-east-1"]["gpu_nodes"] if n["name"].startswith("gpu-a100")] == [(4, 4), (0, 4)]

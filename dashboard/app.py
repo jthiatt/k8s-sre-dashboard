@@ -367,7 +367,10 @@ def api_clusters():
                     "memory": sum(w["memory"] for w in ws), "mem_request": sum(w["mem_request"] for w in ws),
                     "monthly": sum(w["cost"]["monthly"] for w in ws),
                     "critical": sum(w["vulns"]["counts"]["CRITICAL"] for w in ws),
-                    "high": sum(w["vulns"]["counts"]["HIGH"] for w in ws)})
+                    "high": sum(w["vulns"]["counts"]["HIGH"] for w in ws),
+                    # GPUs on nodes that no pod holds: whole-cluster information, so only for whole-cluster viewers
+                    "gpu_nodes": None if sc is not None or errors.get(c) else
+                    [{k: n[k] for k in ("name", "model", "gpus", "allocated", "free_monthly")} for n in gpu.for_cluster(c, workloads.workloads(c))["nodes"]]})
     return jsonify(out)
 
 

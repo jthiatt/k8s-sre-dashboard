@@ -24,7 +24,7 @@ like k9s, in a browser.
 From a local Cilium cluster running the labs in `examples/`, except Pipelines and Status, which come from the
 `DEMO=1` data (they need Argo CD, GitHub and Splunk).
 
-**Overview:** what needs attention now across clusters: degraded workloads, critical CVEs, CPU throttling, and
+**Overview:** what needs attention now across clusters: degraded workloads, critical CVEs, CPU throttling, idle GPUs, and
 per-cluster health, usage and cost.
 
 ![Overview: health, critical vulnerabilities, CPU throttling and clusters](docs/img/overview.png)
@@ -468,6 +468,9 @@ the weekend costs as much as a training run. The **GPUs** page (`8`) shows every
   **Underused**. The workload's page shows the same warning, and the Cost page puts it first among the suggestions.
 - **GPU nodes** (for people who can see whole clusters): GPUs no pod holds, and what they cost. An empty GPU node is
   usually the biggest waste of all.
+
+The **Overview** has an **Idle GPUs** panel: idle and underused GPU workloads by idle cost, then GPU nodes with
+unallocated GPUs. It shows whenever something in your scope has a GPU.
 
 GPU cost is part of every workload's cost, the Cost page totals and namespace totals. With OpenCost, its GPU cost is
 used when it has one.

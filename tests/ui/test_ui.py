@@ -302,6 +302,17 @@ def test_gpu_page_shows_cost_utilization_and_waste(page, base_url, errors):
     expect(page).to_have_url(re.compile("#/gpu$"))
 
 
+def test_overview_lists_idle_gpus_and_empty_gpu_nodes(page, base_url, errors):
+    go(page, base_url, "/")
+    panel = page.locator("#idle-gpus")
+    expect(panel.locator("li").first).to_contain_text("research-notebook")
+    expect(panel).to_contain_text("embeddings")
+    expect(panel).not_to_contain_text("llm-inference")
+    expect(panel).to_contain_text("gpu-a100-1.ec2.internal")
+    panel.get_by_role("link", name="All GPUs").click()
+    expect(page).to_have_url(re.compile("#/gpu$"))
+
+
 def test_cost_window_and_trends(page, base_url, errors):
     go(page, base_url, "/cost")
     expect(page.locator("#view .head p")).to_contain_text("OpenCost over the last 7d")
