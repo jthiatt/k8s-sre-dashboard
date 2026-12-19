@@ -85,7 +85,7 @@ def api_me():
                     "permissions": sorted(perms), "roles": auth.roles(g.identity), "can_write": "actions" in perms,
                     # where view is limited to, as "cluster/namespace" ("*" for any); None: everywhere
                     "scope": None if sc is None else sorted(f"{c}/{n}" for c, n in sc),
-                    "actions": actions.ENABLED, "terminal": actions.ENABLED and terminal.ENABLED and "terminal" in perms, "prod_pattern": actions.PROD.pattern, "explain": explain.ENABLED, "chat": explain.ENABLED and g.identity.get("user") is not None and sc is None and "view" in perms,
+                    "actions": actions.ENABLED, "terminal": actions.ENABLED and terminal.ENABLED and "terminal" in perms, "prod_pattern": actions.PROD.pattern, "explain": explain.ENABLED, "chat": explain.ENABLED and g.identity.get("user") is not None and "view" in perms,
                     "traffic": [c for c in kube.clusters() if hubble.enabled(c)]})
 
 
@@ -159,8 +159,7 @@ def _chat_guard():
         abort(403)
     if g.identity.get("user") is None:
         abort(401)
-    if auth.scope(g.identity) is not None:  # ponytail: chat's tools see every namespace; scope them to open it up
-        abort(Response(json.dumps({"error": "Chat is for people who may view every namespace."}), 403, mimetype="application/json"))
+    need("view")  # the tools only answer about the namespaces this user may view (chat.run_tool)
     b = request.get_json(silent=True)
     if not isinstance(b, dict):
         abort(400)
@@ -261,7 +260,7 @@ def api_clusters():
     rows, sc = visible(rows), auth.scope(g.identity)
     out = []
     for c in kube.clusters():
-        if sc is not None and not any(sc_cluster in ("*", c) for sc_cluster, _ in sc):
+        if not auth.in_cluster(sc, c):
             continue
         ws = [w for w in rows if w["cluster"] == c]
         out.append({"name": c, "error": errors.get(c), "workloads": len(ws),

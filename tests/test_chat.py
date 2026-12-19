@@ -177,7 +177,7 @@ def test_closing_the_tab_mid_tool_use_leaves_a_valid_history(model):
     investigate(model)
     conv = chat.conversation(None, "me", create=True)
     conv["messages"].append({"role": "user", "content": "why?"})
-    t = chat.turn(conv, {"user": "me", "groups": []}, True)
+    t = chat.turn(conv, {"user": "me", "groups": [], "local": False}, True)
     for kind, _ in t:
         if kind == "tool":
             break
@@ -369,3 +369,73 @@ def test_describe_workload_includes_cpu_throttling():
     r = chat.describe_workload("prod-us-east-1", "shop", "Deployment", "api-gateway")["resources"]
     assert r["containers"][0]["throttle"]["peak"] == 0.38 and r["cpu_throttling"].startswith("measured")
     assert "CPU throttling" in chat.SYSTEM
+
+
+# ---------- an engineer limited to some namespaces ----------
+
+DEV = {"X-Forwarded-Email": "dee@acme.io", "X-Forwarded-Groups": "team-shop"}
+
+
+@pytest.fixture
+def developer(monkeypatch, tmp_path):
+    """dee: developer in shop on staging, viewer in shop on prod-*."""
+    f = tmp_path / "access.json"
+    f.write_text(json.dumps({"bindings": [
+        {"role": "developer", "groups": ["team-shop"], "namespaces": ["shop"], "clusters": ["staging"]},
+        {"role": "viewer", "groups": ["team-shop"], "namespaces": ["shop"], "clusters": ["prod-*"]}]}))
+    monkeypatch.setattr(auth, "AUTH_PROXY", True)
+    monkeypatch.setattr(auth, "POLICY", auth.load_policy(str(f)))
+    return auth.identity(DEV)
+
+
+def test_a_developers_tools_see_only_their_namespaces(developer):
+    run = lambda tool, **a: chat.run_tool(tool, a, developer)
+    ws = run("list_workloads")["workloads"]
+    assert ws and {w["namespace"] for w in ws} == {"shop"}
+    assert run("list_workloads", namespace="data")["workloads"] == []
+    assert {c["cluster"] for c in run("cluster_overview")["clusters"]} == {"staging", "prod-us-east-1", "prod-eu-west-1"}
+    assert sum(c["workloads"] for c in run("cluster_overview")["clusters"]) == len(ws)
+    assert {s.get("destination") for s in run("recent_changes", hours=24 * 365)["syncs"]} - {None} == {"shop"}
+    for name, args in (("describe_workload", {"cluster": "staging", "namespace": "data", "kind": "StatefulSet", "name": "postgres"}),
+                       ("pod_logs", {"cluster": "staging", "namespace": "data", "pod": "postgres-0"}),
+                       ("traffic", {"cluster": "staging", "namespace": "kube-system"}),
+                       ("security_findings", {"cluster": C, "namespace": "argocd", "kind": "Deployment", "name": "argocd-server"})):
+        assert "outside the namespaces" in chat.run_tool(name, args, developer)["error"], name
+    assert run("describe_workload", cluster=C, namespace=NS, kind="Deployment", name="checkout")["health"] == "degraded"
+    assert "runbooks" in run("search_runbooks", query="OOMKilled") and "error" not in run("status_page")
+
+
+def test_a_developer_chats_within_their_namespaces(developer, model):
+    model.script += [([use("pod_logs", {"cluster": "staging", "namespace": "data", "pod": "postgres-0"}, 1)], "tool_use"),
+                     ([text("That's outside what you can see.")], "end_turn")]
+    evs = events(app.test_client().post("/api/chat", json={"message": "is postgres ok?"}, headers=DEV))
+    assert evs[-1][0] == "end"
+    result = model.requests[1]["messages"][-1]["content"][0]
+    assert result["is_error"] and "outside the namespaces" in result["content"]
+    note = model.requests[0]["system"][-1]["text"]
+    assert "namespace shop in cluster staging" in note and "namespace shop in cluster prod-*" in note
+    assert "propose_action" in {t["name"] for t in model.requests[0]["tools"]}  # may act (in staging)
+
+
+def test_a_developers_approval_outside_their_namespace_is_denied(developer, model):
+    model.script += [([use("propose_action", {"action": "restart", "cluster": C, "namespace": NS, "kind": "Deployment", "name": "checkout",
+                                              "root_cause": "x", "evidence": "y", "expected_effect": "z", "risk": "r"}, 1)], "tool_use"),
+                     ([text("ok")], "end_turn")]
+    c = app.test_client()
+    cid = events(c.post("/api/chat", json={"message": "fix checkout in prod"}, headers=DEV))[-1][1]["id"]
+    r = c.post(f"/api/chat/{cid}/proposals/p1", json={"decision": "approve"}, headers=DEV)
+    events(r)
+    assert json.loads(r.headers["X-Proposal"])["status"] == "failed" and demo.WRITES == []  # prod is read-only for dee
+
+
+def test_everyone_unscoped_gets_no_scope_note():
+    assert chat.scope_note(None) == [] and chat.scope_note({"user": "local:me", "groups": [], "local": True}) == []
+
+
+def test_tools_need_the_page_permission_too(developer, tmp_path, monkeypatch):
+    f = tmp_path / "p.json"
+    f.write_text(json.dumps({"roles": {"look": ["view"]}, "bindings": [{"role": "look", "groups": ["team-shop"]}]}))
+    monkeypatch.setattr(auth, "POLICY", auth.load_policy(str(f)))
+    assert "status permission" in chat.run_tool("status_page", {}, developer)["error"]
+    assert "runbooks permission" in chat.run_tool("read_runbook", {"slug": "oomkilled"}, developer)["error"]
+    assert "workloads" in chat.run_tool("list_workloads", {}, developer)
