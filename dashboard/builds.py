@@ -1,0 +1,193 @@
+"""Build from Git: a repo with a Dockerfile (or Containerfile) and unit tests becomes a running workload.
+
+A repo qualifies when its Dockerfile has a stage named `test` that runs the unit tests (`FROM base AS test` +
+`RUN pytest`, `go test ./...`, `npm test`, ...) and it contains test files. Both are checked twice: up front from
+GitHub (preflight), so you hear at once, and again in the build, so other Git hosts are held to the same rule.
+
+The build is a Job in the workload's namespace, visible on the Workloads page with its logs:
+  clone   git clone --depth 1 of the branch or tag
+  build   BuildKit (rootless, as user 1000) builds the `test` stage (the tests run; a failure stops here), then the
+          image, pushed to BUILD_REGISTRY/<namespace>/<name>:<build id>. The second build reuses the first's layers.
+When the Job succeeds, the dashboard creates the Deployment or Job you asked for with that image (checked every 15s;
+a build that finished more than 10 minutes ago is left alone, so deleting the workload sticks).
+
+Rootless BuildKit needs seccomp and AppArmor Unconfined (it creates its own user namespace, through newuidmap), so
+Pod Security `baseline` and `restricted` reject the build pod: run builds where `privileged` is allowed.
+
+BUILD_REGISTRY           where builds push (`ghcr.io/acme/builds`, `registry.internal:5000`); unset: Git builds are off
+BUILD_PULL_REGISTRY      where nodes pull the same images from, if that differs (minikube: localhost:5000)
+BUILD_PUSH_SECRET        a kubernetes.io/dockerconfigjson Secret, in the workload's namespace, for pushing
+BUILD_INSECURE_REGISTRY  true for a plain-HTTP registry
+BUILD_IMAGE, BUILD_GIT_IMAGE  the BuildKit (a -rootless image) and git images"""
+import base64
+import json
+import os
+import re
+import threading
+import time
+from datetime import datetime, timezone
+
+from dashboard import auth, kube, pipelines
+
+REGISTRY = (os.environ.get("BUILD_REGISTRY") or "").rstrip("/")
+PULL = (os.environ.get("BUILD_PULL_REGISTRY") or REGISTRY).rstrip("/")
+PUSH_SECRET = os.environ.get("BUILD_PUSH_SECRET") or ""
+INSECURE = os.environ.get("BUILD_INSECURE_REGISTRY", "").lower() in ("1", "true", "yes")
+BUILDKIT = os.environ.get("BUILD_IMAGE") or "moby/buildkit:v0.35.2-rootless"
+GIT = os.environ.get("BUILD_GIT_IMAGE") or "alpine/git:v2.47.2"
+TIMEOUT_MINUTES = int(os.environ.get("BUILD_TIMEOUT_MINUTES") or 60)
+DEPLOY_WITHIN = 600  # seconds after a build finishes that its workload is still created
+
+REPO = re.compile(r"^https://[a-z0-9.-]+(:\d+)?(/[\w.-]+)+?(\.git)?/?$", re.I)
+REF = re.compile(r"^[\w][\w./-]{0,199}$")
+FILE = re.compile(r"^[\w][\w./-]{0,199}$")
+# POSIX ERE, so the build's grep uses the very same rules
+TEST_STAGE = r"^[[:space:]]*FROM[[:space:]].*[[:space:]][Aa][Ss][[:space:]]+[Tt][Ee][Ss][Tt][[:space:]]*$"
+TEST_FILES = (r"(^|/)(test_[^/]*\.py|[^/]*_test\.(py|go)|[^/]*\.(test|spec)\.[cm]?[jt]sx?|[^/]*Tests?\.(java|kt|cs|swift)"
+              r"|[^/]*_spec\.rb|[^/]*_test\.(rs|exs|cpp|cc|c))$")
+STAGE_PY = re.compile(TEST_STAGE.replace("[[:space:]]", r"\s"), re.M)
+
+SCRIPT = r'''set -eu
+cd /workspace
+F="$DOCKERFILE"
+if [ -z "$F" ]; then for c in Dockerfile Containerfile; do if [ -f "$c" ]; then F="$c"; break; fi; done; fi
+if [ -z "$F" ] || [ ! -f "$F" ]; then echo "REFUSED: no Dockerfile or Containerfile${DOCKERFILE:+ at $DOCKERFILE}."; exit 2; fi
+if ! grep -qE "$TEST_STAGE" "$F"; then echo "REFUSED: $F has no stage named test. Add one that runs the unit tests: FROM base AS test, then RUN <your tests>."; exit 3; fi
+if ! find . -path ./.git -prune -o -type f -print | grep -qE "$TEST_FILES"; then echo "REFUSED: no unit test files in the repo (test_*.py, *_test.go, *.test.ts, *Test.java, ...)."; exit 3; fi
+export BUILDKITD_FLAGS=--oci-worker-no-process-sandbox
+build() { buildctl-daemonless.sh build --progress plain --frontend dockerfile.v0 --local context=/workspace \
+  --local dockerfile="$(dirname "$F")" --opt filename="$(basename "$F")" "$@"; }
+echo "== Unit tests: building stage test of $F =="
+build --opt target=test
+echo "== Tests passed. Building and pushing $DEST =="
+build --output "type=image,name=$DEST,push=true$PUSH_OPTS"
+echo "== Pushed $DEST =="
+'''
+
+
+class Problem(Exception):
+    pass
+
+
+def enabled():
+    return bool(REGISTRY) or kube.DEMO
+
+
+def validate(repo, ref, dockerfile):
+    if not isinstance(repo, str) or not REPO.match(repo) or ".." in repo:
+        raise Problem("Give the repo as an https URL, like https://github.com/acme/app")
+    if not isinstance(ref, str) or not REF.match(ref) or ".." in ref:
+        raise Problem("Give a branch or tag name, like main")
+    if dockerfile and (not isinstance(dockerfile, str) or not FILE.match(dockerfile) or ".." in dockerfile):
+        raise Problem("The Dockerfile path is relative to the repo, like Dockerfile or docker/Containerfile")
+
+
+def preflight(repo, ref, dockerfile=None):
+    """-> {"checked": bool, "ok": bool, "checks": [{"name", "ok", "detail"}]}. GitHub repos only; others are checked
+    in the build."""
+    validate(repo, ref, dockerfile)
+    gh = pipelines.github_repo(repo)
+    if not gh:
+        return {"checked": False, "ok": True, "checks": [], "note": "Not a GitHub repo: the build checks for the test stage and tests."}
+    tree = pipelines.github(f"/repos/{gh}/git/trees/{ref}?recursive=1")
+    if "tree" not in tree:
+        raise Problem(f"Can't read {gh} at {ref}: {tree.get('error') or tree.get('message') or 'not found'}")
+    paths = [t["path"] for t in tree["tree"] if t.get("type") == "blob"]
+    f = dockerfile or next((c for c in ("Dockerfile", "Containerfile") if c in paths), None)
+    checks = [{"name": "Dockerfile", "ok": bool(f and f in paths), "detail": f or "no Dockerfile or Containerfile at the root"}]
+    stage = False
+    if checks[0]["ok"]:
+        got = pipelines.github(f"/repos/{gh}/contents/{f}?ref={ref}")
+        stage = bool(STAGE_PY.search(base64.b64decode(got.get("content") or "").decode("utf-8", "replace")))
+    checks.append({"name": "test stage", "ok": stage, "detail": "FROM … AS test" if stage else "add a stage named test that runs the unit tests"})
+    tests = [p for p in paths if re.search(TEST_FILES, p)]
+    checks.append({"name": "unit tests", "ok": bool(tests), "detail": f"{len(tests)} test file{'s' if len(tests) != 1 else ''}, e.g. {tests[0]}" if tests else "no test files found"})
+    return {"checked": True, "ok": all(c["ok"] for c in checks), "checks": checks}
+
+
+def stamp():
+    return datetime.now(timezone.utc).strftime("%y%m%d%H%M%S")
+
+
+def image_for(namespace, name, build_id):
+    return f"{PULL or 'registry.demo'}/{namespace}/{name}:{build_id}"
+
+
+def job(namespace, name, build_id, repo, ref, dockerfile, workload, user):
+    """The build Job, carrying the workload to create once it succeeds."""
+    dest = f"{REGISTRY or 'registry.demo'}/{namespace}/{name}:{build_id}"
+    env = {"REPO": repo, "REF": ref, "DOCKERFILE": dockerfile or "", "DEST": dest, "TEST_STAGE": TEST_STAGE, "TEST_FILES": TEST_FILES,
+           "PUSH_OPTS": ",registry.insecure=true" if INSECURE else ""}
+    env = [{"name": k, "value": v} for k, v in env.items()]
+    secure = {"allowPrivilegeEscalation": False, "privileged": False}
+    labels = {"sre-dashboard/build": "true", "sre-dashboard/for": name, "app.kubernetes.io/managed-by": "sre-dashboard"}
+    return {"apiVersion": "batch/v1", "kind": "Job",
+            "metadata": {"name": f"build-{name[:40]}-{build_id}", "namespace": namespace, "labels": labels,
+                         "annotations": {"sre-dashboard/created-by": user or "unknown", "sre-dashboard/repo": f"{repo}@{ref}",
+                                         "sre-dashboard/workload": json.dumps(workload, separators=(",", ":"))}},
+            "spec": {"backoffLimit": 0, "activeDeadlineSeconds": TIMEOUT_MINUTES * 60, "ttlSecondsAfterFinished": 86400,
+                     "template": {"metadata": {"labels": labels}, "spec": {
+                         "restartPolicy": "Never", "automountServiceAccountToken": False,
+                         "initContainers": [{"name": "clone", "image": GIT, "env": env, "securityContext": secure,
+                                             "command": ["sh", "-c", 'git clone --depth 1 --branch "$REF" -- "$REPO" /workspace && git -C /workspace log -1 --format="cloned %H %s"'],
+                                             "volumeMounts": [{"name": "workspace", "mountPath": "/workspace"}]}],
+                         # rootless: user 1000, no privileged; newuidmap needs privilege escalation and Unconfined profiles
+                         "containers": [{"name": "build", "image": BUILDKIT, "env": env, "command": ["sh", "-c", SCRIPT],
+                                         "securityContext": {"runAsUser": 1000, "runAsGroup": 1000, "privileged": False,
+                                                             "seccompProfile": {"type": "Unconfined"}, "appArmorProfile": {"type": "Unconfined"}},
+                                         "resources": {"requests": {"cpu": "500m", "memory": "1Gi"}, "limits": {"memory": "4Gi"}},
+                                         "volumeMounts": [{"name": "workspace", "mountPath": "/workspace", "readOnly": True},
+                                                          {"name": "buildkit", "mountPath": "/home/user/.local/share/buildkit"},
+                                                          *([{"name": "push", "mountPath": "/home/user/.docker"}] if PUSH_SECRET else [])]}],
+                         "volumes": [{"name": "workspace", "emptyDir": {}}, {"name": "buildkit", "emptyDir": {}},
+                                     *([{"name": "push", "secret": {"secretName": PUSH_SECRET, "items": [{"key": ".dockerconfigjson", "path": "config.json"}]}}] if PUSH_SECRET else [])]}}}}
+
+
+PATHS = {"Deployment": "/apis/apps/v1/namespaces/{}/deployments", "Job": "/apis/batch/v1/namespaces/{}/jobs"}
+_done = set()
+
+
+def reconcile(cluster, now=None):
+    """Create the workload of every build that succeeded in the last DEPLOY_WITHIN seconds. Idempotent: an existing
+    workload (409) counts as done, so several dashboard processes can run this side by side."""
+    from dashboard.workloads import job_state
+    now = now or datetime.now(timezone.utc)
+    for j in kube.items(cluster, "/apis/batch/v1/jobs", labelSelector="sre-dashboard/build=true"):
+        md, st = j["metadata"], j.get("status") or {}
+        key = (cluster, md["namespace"], md["name"])
+        done_at = st.get("completionTime")
+        if key in _done or job_state(j)[0] != "Complete" or not done_at:
+            continue
+        if (now - datetime.fromisoformat(done_at.replace("Z", "+00:00"))).total_seconds() > DEPLOY_WITHIN:
+            continue
+        w = json.loads((md.get("annotations") or {}).get("sre-dashboard/workload") or "null")
+        if not w or w.get("kind") not in PATHS or w["metadata"].get("namespace") != md["namespace"]:
+            _done.add(key)
+            continue
+        who = {"user": (md.get("annotations") or {}).get("sre-dashboard/created-by")}
+        try:
+            kube.write(cluster, "POST", PATHS[w["kind"]].format(md["namespace"]), w)
+            result = "ok"
+        except kube.ApiError as e:
+            result = "ok" if e.status == 409 else f"error: {e}"[:300]
+        _done.add(key)
+        auth.audit(who, "create-workload", cluster, md["namespace"], w["kind"], w["metadata"]["name"], result=result, build=md["name"], via="build")
+
+
+_started = threading.Lock()
+
+
+def start():
+    """Run reconcile every 15 seconds in the background, once per process."""
+    if kube.DEMO or not REGISTRY or not _started.acquire(blocking=False):
+        return
+
+    def loop():
+        while True:
+            for c in kube.clusters():
+                try:
+                    reconcile(c)
+                except Exception as e:  # one unreachable cluster mustn't stop the others
+                    print(json.dumps({"builds": "reconcile failed", "cluster": c, "error": f"{type(e).__name__}: {e}"[:300]}), flush=True)
+            time.sleep(15)
+    threading.Thread(target=loop, daemon=True, name="builds").start()

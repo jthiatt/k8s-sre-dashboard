@@ -101,6 +101,22 @@ spec:
             {{- if .Values.actions.terminal }}
             - {name: TERMINAL_ENABLED, value: "true"}
             {{- end }}
+            {{- if .Values.actions.createWorkloads }}
+            - {name: CREATE_WORKLOADS_ENABLED, value: "true"}
+            {{- $build := .Values.actions.build | default dict }}
+            {{- with $build.registry }}
+            - {name: BUILD_REGISTRY, value: {{ . | quote }}}
+            {{- end }}
+            {{- with $build.pullRegistry }}
+            - {name: BUILD_PULL_REGISTRY, value: {{ . | quote }}}
+            {{- end }}
+            {{- with $build.pushSecret }}
+            - {name: BUILD_PUSH_SECRET, value: {{ . | quote }}}
+            {{- end }}
+            {{- if $build.insecure }}
+            - {name: BUILD_INSECURE_REGISTRY, value: "true"}
+            {{- end }}
+            {{- end }}
             {{- end }}
             {{- if .Values.splunk.realm }}
             - {name: SPLUNK_REALM, value: {{ .Values.splunk.realm | quote }}}

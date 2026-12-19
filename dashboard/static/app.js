@@ -228,8 +228,10 @@ views.workloads = async (_, q) => {
   const problemsOnly = q.get("problems") === "1", throttledOnly = q.get("throttled") === "1";
   draw(view, html`<div class="head"><div><h1>Workloads</h1><p class="muted" id="wl-sub">Loading…</p></div>
     <div class="filters">${filterBox("wl", "Filter by name, namespace, image")}
+      ${me?.create_workloads ? html`<button class="btn primary" type="button" id="wl-new">New workload…</button>` : ""}
       <span class="seg" role="group" aria-label="Show"><button type="button" data-show="all" aria-pressed="${!problemsOnly && !throttledOnly}">All</button><button type="button" data-show="problems" aria-pressed="${problemsOnly}">Problems</button><button type="button" data-show="throttled" aria-pressed="${throttledOnly}">CPU throttled</button></span></div></div>
     <div id="wl-err"></div><div id="wl"></div>`);
+  $("#wl-new")?.addEventListener("click", () => newWorkload(null, 0));
   $$("[data-show]").forEach((b) => b.addEventListener("click", () => { location.hash = { problems: "#/workloads?problems=1", throttled: "#/workloads?throttled=1" }[b.dataset.show] || "#/workloads"; }));
   const multi = !state.cluster;
   const table = makeTable($("#wl"), [
@@ -555,7 +557,7 @@ views.gpu = async () => {
   draw(view, html`<div class="head"><div><h1>GPUs</h1><p class="muted">A pod holds its GPUs whole, busy or not. Busy is the share of time a kernel ran,
       from NVIDIA's DCGM exporter; the 24-hour average decides waste (under ${pct(d.thresholds.idle)} idle, under ${pct(d.thresholds.low)} underused).
       Priced at ${prices ? `${prices}, else ` : ""}$${d.prices.default} per GPU-hour.</p></div>
-      <div class="filters">${filterBox("gpu", "Filter workloads")}</div></div>
+      <div class="filters">${me?.create_workloads ? html`<button class="btn primary" type="button" id="gpu-new">New workload…</button>` : ""}${filterBox("gpu", "Filter workloads")}</div></div>
     ${errBanner(d.errors)}
     ${Object.entries(d.sources || {}).filter(([, s]) => s.error).map(([c, s]) => html`<div class="banner err"><strong>${c}</strong>: <span class="mono">${s.error}</span></div>`)}
     ${unmeasured.length ? html`<div class="banner">Utilization isn't measured in ${unmeasured.map(([c]) => c).join(", ")}: it needs the DCGM exporter scraped by Prometheus (<code>PROMETHEUS_URL</code>). Cost still shows.</div>` : ""}
@@ -588,8 +590,111 @@ views.gpu = async () => {
     { id: "alloc", label: "Allocated", cls: "num", sort: (n) => n.allocated / n.gpus, cell: (n) => html`${n.allocated} / ${n.gpus}` },
     { id: "free", label: "Unallocated / month", cls: "num", sort: (n) => n.free_monthly, cell: (n) => n.free_monthly ? html`<span class="reason-bad">${money(n.free_monthly)}</span>` : "–" },
   ], { initialSort: { id: "free", dir: "desc" }, empty: "No nodes with GPUs." }).set(nodes);
+  $("#gpu-new")?.addEventListener("click", () => newWorkload(d, 1));
   return { refresh: views.gpu, cleanup: () => view.removeEventListener("refilter", t.render) };
 };
+
+// Create a Deployment or Job from an image or a Git repo (built only if it has unit tests and they pass), with or
+// without GPUs: the cost before you click, and a time limit on Jobs.
+async function newWorkload(g, defaultGpus = 0) {
+  g = g || await api("/api/gpu");
+  cache.clusters ||= await api("/api/clusters");
+  const cl = cache.clusters.filter((c) => !c.error && (!state.cluster || c.name === state.cluster)).map((c) => c.name);
+  const d = document.createElement("dialog");
+  d.className = "confirm";
+  draw(d, html`<form method="dialog">
+    <h2>New workload</h2>
+    <div class="grid2">
+      <label class="field">Cluster <select id="nw-cluster">${cl.map((c) => html`<option>${c}</option>`)}</select></label>
+      <label class="field">Namespace <input id="nw-ns" required autocomplete="off" spellcheck="false" value="${state.ns}" placeholder="ml"></label>
+      <label class="field">Kind <select id="nw-kind"><option value="Job">Job: runs to completion (training, batch)</option><option value="Deployment">Deployment: keeps running (serving, notebook)</option></select></label>
+      <label class="field">Name <input id="nw-name" required autocomplete="off" spellcheck="false" pattern="[a-z0-9]([\-a-z0-9]*[a-z0-9])?" maxlength="52" placeholder="train-recsys"></label></div>
+    ${me.build_from_git ? html`<div class="seg" role="group" aria-label="Source"><button type="button" data-src="git" aria-pressed="true">Git repo</button><button type="button" data-src="image" aria-pressed="false">Image</button></div>` : ""}
+    <div id="nw-git-f" ${me.build_from_git ? "" : raw("hidden")}>
+      <label class="field">Repo <span class="sub">needs a Dockerfile or Containerfile with a <code>test</code> stage that runs the unit tests</span>
+        <input id="nw-repo" autocomplete="off" spellcheck="false" placeholder="https://github.com/acme/app"></label>
+      <div class="grid2"><label class="field">Branch or tag <input id="nw-ref" autocomplete="off" spellcheck="false" value="main"></label>
+        <label class="field">Dockerfile <span class="sub">optional</span> <input id="nw-file" autocomplete="off" spellcheck="false" placeholder="Dockerfile or Containerfile"></label></div>
+      <div id="nw-pre" class="sub"></div></div>
+    <label class="field" id="nw-image-f" ${me.build_from_git ? raw("hidden") : ""}>Image <input id="nw-image" autocomplete="off" spellcheck="false" placeholder="nvcr.io/nvidia/pytorch:24.05-py3"></label>
+    <label class="field">Command <span class="sub">optional, one argument per line; empty runs the image's own</span><textarea id="nw-cmd" rows="2" spellcheck="false" placeholder="python&#10;train.py"></textarea></label>
+    <div class="grid2">
+      <label class="field">GPUs per pod <input id="nw-gpus" type="number" min="0" max="${g.limits.max_gpus}" step="1" value="${defaultGpus}"></label>
+      <label class="field">GPU model <select id="nw-model"></select></label>
+      <label class="field">CPU <input id="nw-cpu" required autocomplete="off" value="4"></label>
+      <label class="field">Memory <input id="nw-mem" required autocomplete="off" value="16Gi"></label>
+      <label class="field" id="nw-rep-f" hidden>Replicas <input id="nw-rep" type="number" min="1" step="1" value="1"></label>
+      <label class="field" id="nw-hours-f">Stop after (hours) <input id="nw-hours" type="number" min="1" max="${g.limits.max_job_hours}" step="1" value="24"></label></div>
+    <div id="nw-summary" class="sub"></div>
+    <label class="field" id="nw-typed-f" hidden><span id="nw-typed-l"></span> <input id="nw-typed" autocomplete="off" spellcheck="false"></label>
+    <div class="actions"><button value="" formnovalidate class="ghost">Cancel</button><button value="ok" id="nw-ok">Create</button></div>
+  </form>`);
+  document.body.appendChild(d);
+  const f = (id) => $(`#nw-${id}`, d), ok = f("ok");
+  let src = me.build_from_git ? "git" : "image", pre = null, preSeq = 0, preTimer;
+  const preflight = async () => {  // what the server will check before it builds: show it as they type
+    const n = ++preSeq, repo = f("repo").value.trim();
+    pre = null; update();
+    if (!repo) { draw(f("pre"), html``); return; }
+    draw(f("pre"), html`<p>Checking the repo…</p>`);
+    const q = new URLSearchParams({ repo, ref: f("ref").value.trim() || "main", dockerfile: f("file").value.trim() });
+    const r = await fetch(`/api/builds/preflight?${q}`), b = await r.json().catch(() => ({ error: `${r.status} ${r.statusText}` }));
+    if (n !== preSeq) return;
+    pre = r.ok ? b : { ok: false, error: b.error };
+    draw(f("pre"), pre.error ? html`<div class="banner err">${pre.error}</div>` : !pre.checked ? html`<p>${pre.note}</p>`
+      : html`<ul class="checks">${pre.checks.map((c) => html`<li class="${c.ok ? "ok" : "reason-bad"}">${c.ok ? "✓" : "✗"} <strong>${c.name}</strong> <span class="muted">${c.detail}</span></li>`)}</ul>
+        ${pre.ok ? html`<p>The build runs the <code>test</code> stage first; the workload is created only if the tests pass.</p>` : ""}`);
+    update();
+  };
+  $$("[data-src]", d).forEach((b) => b.addEventListener("click", () => {
+    src = b.dataset.src;
+    $$("[data-src]", d).forEach((x) => x.setAttribute("aria-pressed", x === b));
+    f("git-f").hidden = src !== "git"; f("image-f").hidden = src !== "image";
+    update();
+  }));
+  ["repo", "ref", "file"].forEach((id) => f(id)?.addEventListener("input", () => { clearTimeout(preTimer); preTimer = setTimeout(preflight, 500); }));
+  const models = () => g.models[f("cluster").value] || [];
+  const fillModels = () => draw(f("model"), html`<option value="">Any${models().length ? "" : " (no GPU nodes seen)"}</option>${models().map((m) => html`<option value="${m.model}">${m.model} · $${m.hourly}/h · ${m.free} free</option>`)}`);
+  const update = () => {
+    const job = f("kind").value === "Job", gpus = Number(f("gpus").value) || 0, reps = job ? 1 : Number(f("rep").value) || 1;
+    f("rep-f").hidden = job; f("hours-f").hidden = !job;
+    const m = models().find((x) => x.model === f("model").value), hourly = m ? m.hourly : g.prices.default, n = gpus * reps;
+    const free = m ? m.free : models().reduce((a, x) => a + x.free, 0), warns = [];
+    if (n > g.limits.max_gpus) warns.push(`${n} GPUs is more than the limit (${g.limits.max_gpus}).`);
+    if (gpus && models().length && n > free) warns.push(`Only ${free} ${m ? m.model + " " : ""}GPUs are free: pods wait in Pending until some are, or the cluster autoscaler adds a node.`);
+    if (gpus && m && gpus > m.max_per_node) warns.push(`No ${m.model} node has ${gpus} GPUs: a pod needs all of its GPUs on one node.`);
+    if (!job && gpus) warns.push("A Deployment holds its GPUs until you scale it to 0. Idle GPUs show on the GPUs page and the Overview.");
+    draw(f("summary"), html`<p>${gpus ? job ? html`Up to <strong>${money(n * hourly * (Number(f("hours").value) || 0))}</strong> in GPUs (${n} × $${hourly}/h for at most ${f("hours").value}h)`
+      : html`About <strong>${money(n * hourly * 730)}</strong> a month for ${plural(n, "GPU")} at $${hourly}/h` : "No GPUs"}, plus CPU and memory.
+      ${job ? "The Job is stopped at that limit and deleted an hour after it finishes." : ""}</p>${warns.map((x) => html`<p class="warn-text">${x}</p>`)}`);
+    const typed = new RegExp(me.prod_pattern, "i").test(f("cluster").value);
+    f("typed-f").hidden = !typed;
+    f("typed-l").textContent = `${f("cluster").value} looks like production. Type the name (${f("name").value || "…"}) to confirm`;
+    ok.textContent = src === "git" ? "Build and create" : "Create";
+    ok.disabled = n > g.limits.max_gpus || (typed && f("typed").value !== f("name").value) || (src === "git" ? !pre?.ok : !f("image").value.trim());
+  };
+  f("cluster").addEventListener("change", () => { fillModels(); update(); });
+  $$("input, select, textarea", d).forEach((i) => i.addEventListener("input", update));
+  fillModels(); update();
+  d.showModal();
+  (f("ns").value ? f("name") : f("ns")).focus();
+  d.addEventListener("close", async () => {
+    const cluster = f("cluster").value, namespace = f("ns").value.trim(), kind = f("kind").value, name = f("name").value.trim();
+    const cmd = f("cmd").value.split("\n").map((s) => s.trim()).filter(Boolean);
+    const source = src === "git" ? { repo: f("repo").value.trim(), ref: f("ref").value.trim() || "main", dockerfile: f("file").value.trim() || undefined } : { image: f("image").value.trim() };
+    const body = { cluster, namespace, kind, name, ...source, cpu: f("cpu").value.trim(), memory: f("mem").value.trim(),
+      gpus: Number(f("gpus").value) || 0, gpu_model: f("model").value || undefined, confirm: f("typed").value, command: cmd.length ? cmd : undefined,
+      ...(kind === "Job" ? { max_hours: Number(f("hours").value) } : { replicas: Number(f("rep").value) }) };
+    const answered = d.returnValue === "ok";
+    d.remove();
+    if (!answered) return;
+    const r = await fetch("/api/actions/create-workload", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    const b = await r.json().catch(() => ({ message: `${r.status} ${r.statusText}` }));
+    toast(b.message, r.ok ? "ok" : "err");
+    const build = b.message?.match(/as Job [^/]+\/(\S+?):/)?.[1];  // a Git build: follow the build first
+    if (r.ok) { cache.workloads = null; location.hash = wlHref({ cluster, namespace, kind: build ? "Job" : kind, name: build || name }); }
+  });
+}
 
 views.security = async () => {
   const d = await api(scoped("/api/vulns"));

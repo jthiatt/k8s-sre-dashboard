@@ -1,0 +1,28 @@
+# Opt-in: create Deployments and Jobs from the GPUs page (ACTIONS_ENABLED=true and CREATE_WORKLOADS_ENABLED=true).
+# Apply on top of rbac-actions.yaml. Anything created runs with its namespace's default ServiceAccount (token not
+# mounted) under the namespace's Pod Security level. To allow it in some namespaces only, bind the ClusterRole with
+# a RoleBinding in each of them instead.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: sre-dashboard-create
+rules:
+  - apiGroups: [apps]
+    resources: [deployments]
+    verbs: [create]
+  - apiGroups: [batch]
+    resources: [jobs]
+    verbs: [create]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: sre-dashboard-create
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: sre-dashboard-create
+subjects:
+  - kind: ServiceAccount
+    name: sre-dashboard
+    namespace: sre-dashboard

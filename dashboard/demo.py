@@ -519,8 +519,22 @@ def _events(cluster, ns):
     return out
 
 
+# Repos for New workload → Git repo: one that qualifies, one without a test stage or tests
+DEMO_REPOS = {"acme/hello-api": {"Dockerfile": "FROM python:3.13-slim AS base\nCOPY . /app\n\nFROM base AS test\nRUN python -m unittest\n\nFROM base\nCMD [\"python\", \"/app/app.py\"]\n",
+                                 "app.py": "", "test_app.py": "", "README.md": ""},
+              "acme/legacy-api": {"Dockerfile": "FROM python:3.13-slim\nCOPY . /app\nCMD [\"python\", \"/app/app.py\"]\n", "app.py": ""}}
+
+
 def github(path):
     repo = path.split("/")[2] + "/" + path.split("/")[3]
+    if "/git/trees/" in path or "/contents/" in path:
+        files = DEMO_REPOS.get(repo)
+        if files is None:
+            return {"error": "GitHub 404: Not Found"}
+        if "/git/trees/" in path:
+            return {"tree": [{"path": p, "type": "blob"} for p in files]}
+        f = path.split("/contents/", 1)[1].split("?")[0]
+        return {"content": __import__("base64").b64encode(files.get(f, "").encode()).decode()}
     name = repo.split("/")[1]
     r = _rng("gh", repo)
     runs, t = [], r.randint(600, 7200)

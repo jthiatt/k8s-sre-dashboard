@@ -34,6 +34,17 @@ tests:
       - contains: {path: "spec.template.spec.containers[0].env", content: {name: RUNBOOKS_DIR, value: /app/runbooks}}
       - contains: {path: "spec.template.spec.containers[0].env", content: {name: COST_GPU_HOURLY, value: "0.95"}}
       - notContains: {path: "spec.template.spec.containers[0].env", content: {name: COST_GPU_HOURLY_BY_MODEL}, any: true}
+  - it: creating workloads and building from Git are opt-in
+    set:
+      actions.enabled: true
+      actions.createWorkloads: true
+      actions.build.registry: registry.internal:5000
+      actions.build.insecure: true
+    asserts:
+      - contains: {path: "spec.template.spec.containers[0].env", content: {name: CREATE_WORKLOADS_ENABLED, value: "true"}}
+      - contains: {path: "spec.template.spec.containers[0].env", content: {name: BUILD_REGISTRY, value: registry.internal:5000}}
+      - contains: {path: "spec.template.spec.containers[0].env", content: {name: BUILD_INSECURE_REGISTRY, value: "true"}}
+      - notContains: {path: "spec.template.spec.containers[0].env", content: {name: BUILD_PUSH_SECRET}, any: true}
   - it: prices GPUs per model
     set:
       cost.gpuHourlyByModel: "A100=2.93,T4=0.53"

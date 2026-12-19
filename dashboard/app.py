@@ -9,7 +9,7 @@ from urllib.parse import urlparse
 
 from flask import stream_with_context, Flask, Response, abort, g, jsonify, render_template, request
 
-from dashboard import access, actions, argocd, auth, chat, ldap, explain, gitops, gpu, hubble, resources, history, logs, misconfig, cost, kube, pipelines, runbooks, status, terminal, throttling, vulns, workloads
+from dashboard import access, actions, argocd, auth, builds, chat, ldap, explain, gitops, gpu, hubble, resources, history, logs, misconfig, cost, kube, pipelines, runbooks, status, terminal, throttling, vulns, workloads
 
 app = Flask(__name__)
 pool = ThreadPoolExecutor(max_workers=16)
@@ -57,6 +57,8 @@ def enriched(cluster):
 @app.before_request
 def who():
     access.refresh()
+    if actions.ENABLED and actions.CREATE:
+        builds.start()
     g.identity = auth.identity(request.headers)
     if g.identity is None and request.path.startswith("/api/"):
         return jsonify({"error": "not signed in", "sign_in": auth.SIGN_IN_URL}), 401
@@ -90,7 +92,9 @@ def api_me():
                     # where view is limited to, as "cluster/namespace" ("*" for any); None: everywhere
                     "scope": None if sc is None else sorted(f"{c}/{n}" for c, n in sc),
                     **dict(zip(("teams", "orgs"), auth.teams_and_orgs(g.identity))),
-                    "actions": actions.ENABLED, "terminal": actions.ENABLED and terminal.ENABLED and "terminal" in perms, "prod_pattern": actions.PROD.pattern, "explain": explain.ENABLED, "chat": explain.ENABLED and g.identity.get("user") is not None and "view" in perms,
+                    "actions": actions.ENABLED, "terminal": actions.ENABLED and terminal.ENABLED and "terminal" in perms,
+                    "create_workloads": actions.ENABLED and actions.CREATE and "actions" in perms,
+                    "build_from_git": actions.ENABLED and actions.CREATE and builds.enabled() and "actions" in perms, "prod_pattern": actions.PROD.pattern, "explain": explain.ENABLED, "chat": explain.ENABLED and g.identity.get("user") is not None and "view" in perms,
                     "traffic": [c for c in kube.clusters() if hubble.enabled(c)]})
 
 
@@ -228,6 +232,18 @@ def api_action(action):
         return jsonify({"error": "send a JSON object with Content-Type: application/json"}), 415
     payload, status_code = actions.perform(g.identity, action, b)
     return jsonify(payload), status_code
+
+
+@app.get("/api/builds/preflight")
+def api_build_preflight():
+    """Whether a Git repo can be built and deployed: a Dockerfile with a test stage, and unit tests."""
+    a = request.args
+    if not (actions.ENABLED and actions.CREATE and builds.enabled() and auth.can(g.identity, "actions")):
+        abort(403)
+    try:
+        return jsonify(builds.preflight(a.get("repo", ""), a.get("ref") or "main", a.get("dockerfile") or None))
+    except builds.Problem as e:
+        return jsonify({"error": str(e)}), 400
 
 
 @app.get("/api/gitops/preview")
@@ -433,7 +449,14 @@ def api_gpu():
                     "pods": [{k: p[k] for k in ("name", "node", "gpu", "status")} for p in w["pods"] if p["gpu"]]})
     sc = auth.scope(g.identity)
     nodes = None if sc is not None else [{"cluster": c, **n} for c, v in sorted(gpus.items()) for n in v["nodes"]]
+    models = {}  # what a new GPU workload can ask for: models and free GPUs, without the node names
+    for c, v in gpus.items():
+        for n in v["nodes"]:
+            m = models.setdefault(c, {}).setdefault(n["model"] or "", {"model": n["model"], "hourly": gpu.price(n["model"]), "free": 0, "max_per_node": 0})
+            m["free"] += n["gpus"] - n["allocated"]
+            m["max_per_node"] = max(m["max_per_node"], n["gpus"])
     return jsonify({"workloads": out, "nodes": nodes, "errors": errors, "thresholds": {"idle": gpu.IDLE, "low": gpu.LOW},
+                    "models": {c: list(m.values()) for c, m in models.items()}, "limits": {"max_gpus": actions.MAX_GPUS, "max_job_hours": actions.MAX_JOB_HOURS},
                     "sources": {c: {"source": v["source"], "error": v["error"]} for c, v in gpus.items()},
                     "prices": {"default": gpu.HOURLY, "by_model": dict(gpu.BY_MODEL)}})
 
