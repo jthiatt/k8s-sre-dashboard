@@ -152,10 +152,13 @@ def test_reconcile_creates_the_workload_once_after_a_fresh_successful_build(monk
     from datetime import datetime, timedelta, timezone
     now = datetime(2026, 12, 19, 12, 0, tzinfo=timezone.utc)
     ts = lambda m: (now - timedelta(minutes=m)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    w = lambda ns="ml": {"kind": "Deployment", "metadata": {"name": "web", "namespace": ns}}
-    job = lambda name, done, ns="ml", ok=True, wl=None: {
-        "metadata": {"name": name, "namespace": "ml", "annotations": {"sre-dashboard/workload": json.dumps(wl or w(ns)), "sre-dashboard/created-by": "dee"}},
-        "status": {"completionTime": done, "conditions": [{"type": "Complete" if ok else "Failed", "status": "True"}]}}
+    w = lambda ns="ml": built_workload(ns)
+
+    def job(name, done, ns="ml", ok=True, wl=None):
+        raw = json.dumps(wl or w(ns))
+        return {"metadata": {"name": name, "namespace": "ml", "annotations": {
+                    "sre-dashboard/workload": raw, "sre-dashboard/created-by": "dee", "sre-dashboard/signature": builds.sign("ml", name, raw, "dee")}},
+                "status": {"completionTime": done, "conditions": [{"type": "Complete" if ok else "Failed", "status": "True"}]}}
     jobs = [job("fresh", ts(1)), job("old", ts(30)), job("failed", ts(1), ok=False), job("elsewhere", ts(1), ns="kube-system"), job("running", None)]
     monkeypatch.setattr(kube, "items", lambda c, path, **q: jobs if q.get("labelSelector") == "sre-dashboard/build=true" else [])
     writes = []
@@ -172,3 +175,89 @@ def test_reconcile_creates_the_workload_once_after_a_fresh_successful_build(monk
     builds._done.clear()
     builds.reconcile("staging", now)  # another process: AlreadyExists counts as done
     assert len(writes) == 2
+
+
+def built_workload(ns="ml"):
+    """The workload New workload puts on a build Job."""
+    return {"apiVersion": "apps/v1", "kind": "Deployment",
+            "metadata": {"name": "web", "namespace": ns, "labels": {"app.kubernetes.io/name": "web", "app.kubernetes.io/managed-by": "sre-dashboard"}},
+            "spec": {"replicas": 1, "selector": {"matchLabels": {"app.kubernetes.io/name": "web"}}, "template": {
+                "metadata": {"labels": {"app.kubernetes.io/name": "web"}},
+                "spec": {"automountServiceAccountToken": False, "containers": [{
+                    "name": "web", "image": "registry.internal:5000/ml/web:1", "resources": {"requests": {"cpu": "1", "memory": "1Gi"}},
+                    "securityContext": {"allowPrivilegeEscalation": False, "privileged": False}}]}}}}
+
+
+def _reconcile_one(monkeypatch, j):
+    """Run reconcile on one fresh Complete build Job -> (paths written, audit lines)."""
+    from datetime import datetime, timezone
+    now = datetime(2026, 12, 19, 12, 0, tzinfo=timezone.utc)
+    j = {**j, "status": {"completionTime": "2026-12-19T11:59:00Z", "conditions": [{"type": "Complete", "status": "True"}]}}
+    monkeypatch.setattr(kube, "items", lambda c, path, **q: [j])
+    writes, audits = [], []
+    monkeypatch.setattr(kube, "write", lambda c, m, path, body=None, patch="merge": writes.append(path))
+    monkeypatch.setattr(auth, "audit", lambda ident, *a, **kw: audits.append({"user": ident.get("user"), **kw}))
+    builds._done.clear()
+    builds.reconcile("staging", now)
+    return writes, audits
+
+
+def _job_for(wl, by="dee", name="build-web-1", sign_as=None):
+    raw = json.dumps(wl)
+    ann = {"sre-dashboard/workload": raw, "sre-dashboard/created-by": by}
+    if sign_as is not False:
+        ann["sre-dashboard/signature"] = builds.sign("ml", name, *(sign_as or (raw, by)))
+    return {"metadata": {"name": name, "namespace": "ml", "annotations": ann}}
+
+
+def test_a_build_job_made_elsewhere_is_not_deployed(monkeypatch):
+    """Anyone who can create a Job could otherwise label one and have the dashboard create any workload (#102)."""
+    privileged = built_workload()
+    privileged["spec"]["template"]["spec"]["containers"][0]["securityContext"] = {"privileged": True}
+    writes, audits = _reconcile_one(monkeypatch, _job_for(privileged, by="admin@acme.io", sign_as=False))
+    assert writes == []
+    assert audits[0]["result"] == "refused" and audits[0]["user"] is None and "not signed" in audits[0]["message"]
+
+
+def test_an_edited_build_job_is_not_deployed(monkeypatch):
+    wl = built_workload()
+    forged = json.loads(json.dumps(wl))
+    forged["spec"]["template"]["spec"]["hostNetwork"] = True
+    for j in (_job_for(forged, sign_as=(json.dumps(wl), "dee")),          # workload changed after signing
+              _job_for(wl, by="admin@acme.io", sign_as=(json.dumps(wl), "dee")),  # creator changed: the audit would lie
+              {"metadata": {**_job_for(wl)["metadata"], "name": "copied"}}):  # a signed Job's annotations copied to another Job
+        writes, audits = _reconcile_one(monkeypatch, j)
+        assert writes == [] and audits[0]["result"] == "refused"
+
+
+def test_a_signed_build_still_must_look_like_new_workload_made_it(monkeypatch):
+    for change in (lambda p: p.update(hostPID=True), lambda p: p.update(volumes=[{"name": "h", "hostPath": {"path": "/"}}]),
+                   lambda p: p.update(serviceAccountName="admin"), lambda p: p.update(automountServiceAccountToken=True),
+                   lambda p: p["containers"][0].update(securityContext={"privileged": True}),
+                   lambda p: p["containers"][0].update(volumeMounts=[{"name": "h", "mountPath": "/h"}])):
+        wl = built_workload()
+        change(wl["spec"]["template"]["spec"])
+        writes, audits = _reconcile_one(monkeypatch, _job_for(wl))
+        assert writes == [] and audits[0]["result"] == "refused", wl
+
+
+def test_the_build_job_new_workload_makes_is_deployed(monkeypatch):
+    monkeypatch.setattr(builds, "REGISTRY", "registry.internal:5000")
+    j = builds.job("ml", "web", "1", "https://github.com/acme/web", "main", None, built_workload(), "dee")
+    writes, audits = _reconcile_one(monkeypatch, j)
+    assert writes == ["/apis/apps/v1/namespaces/ml/deployments"] and audits[0]["result"] == "ok" and audits[0]["user"] == "dee"
+
+
+@pytest.mark.parametrize("kind", ["Deployment", "Job"])
+def test_what_new_workload_builds_passes_the_check(monkeypatch, kind):
+    """The shape check mustn't refuse a real New workload build: GPUs, a model, a command, a Job's fields."""
+    monkeypatch.setattr(actions, "CREATE", True)
+    monkeypatch.setattr(builds, "REGISTRY", "registry.internal:5000")
+    monkeypatch.setattr(builds, "preflight", lambda *a: {"checked": True, "ok": True, "checks": []})
+    monkeypatch.setattr(gpu, "for_cluster", lambda c, ws: {"nodes": [{"model": "A100", "gpus": 8, "allocated": 0}], "workloads": {}})
+    posted = []
+    monkeypatch.setattr(kube, "write", lambda c, m, path, body=None, patch="merge": posted.append(body))
+    actions.create_workload("staging", "ml", "train", "dee", kind=kind, cpu="4", memory="16Gi", gpus=2, gpu_model="A100",
+                            command=["python", "train.py"], max_hours=4, repo="https://github.com/acme/train")
+    writes, audits = _reconcile_one(monkeypatch, posted[0])
+    assert writes == [builds.PATHS[kind].format("ml")] and audits[0]["result"] == "ok", audits

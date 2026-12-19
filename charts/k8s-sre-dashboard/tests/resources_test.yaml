@@ -122,3 +122,16 @@ tests:
       - equal: {path: spec.ingressClassName, value: nginx}
       - equal: {path: "spec.rules[0].host", value: sre.example.com}
       - equal: {path: "metadata.annotations['nginx.ingress.kubernetes.io/auth-url']", value: https://auth.example.com/oauth2/auth}
+  - it: generates a build signing key only when creating workloads is on
+    template: templates/build-secret.yaml
+    asserts:
+      - hasDocuments: {count: 0}
+  - it: generates the build signing key
+    template: templates/build-secret.yaml
+    set:
+      actions.enabled: true
+      actions.createWorkloads: true
+    asserts:
+      - isKind: {of: Secret}
+      - equal: {path: metadata.name, value: RELEASE-NAME-k8s-sre-dashboard-build}
+      - matchRegex: {path: "data.signing-key", pattern: "^[A-Za-z0-9+/=]{64}$"}
