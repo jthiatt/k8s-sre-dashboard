@@ -7,18 +7,23 @@ in: anyone who can reach the app directly can set the header themselves.
 What people may do comes from permissions. view (workloads, logs, cost, security, pipelines, traffic), actions (the
 changes in actions.py) and terminal are about namespaced objects; status and runbooks are cluster-wide pages.
   - ACCESS_POLICY (a JSON file of roles and bindings, below) gives each signed-in user the permissions of every role
-    bound to them or to one of their groups; nothing when none is. Built in: admin (everything), developer (view,
-    actions, terminal, status, runbooks) and viewer (view, status, runbooks). A binding with namespaces and/or
+    bound to them or to one of their groups; nothing when none is. Built in: admin (everything), lead and developer
+    (view, actions, terminal, status, runbooks) and viewer (view, status, runbooks). A binding with namespaces and/or
     clusters (shell-style patterns: prod-*) limits its role's namespaced permissions to those; without either it
-    applies everywhere. Per environment, e.g. developer on staging-* and viewer on prod-*.
+    applies everywhere. Per environment, e.g. developer on staging-* and viewer on prod-*. teams name sets of
+    namespaces and orgs name sets of teams, so a binding can say teams: [shop] or, for a lead (staff engineer,
+    architect), orgs: [commerce]: every namespace of every team in the org.
   - Without it: signed-in users may view, and act (and open terminals) when WRITE_ALLOW is unset or lists them or
     one of their groups.
   - AUTH_PROXY off, on a laptop: you, with your kubeconfig's permissions (audited as local:<os user>), are admin.
   - AUTH_PROXY off, in a pod: everyone may view and nobody may act, since every request would act anonymously.
 
   {"roles": {"oncall": ["status", "runbooks"]},
+   "teams": {"shop": ["shop", "shop-*"], "payments": ["payments"], "search": ["search"]},
+   "orgs": {"commerce": ["shop", "payments"]},
    "bindings": [{"role": "admin", "users": ["ana@acme.io"], "groups": ["sre-admins"]},
-                {"role": "developer", "groups": ["team-shop"], "namespaces": ["shop"], "clusters": ["staging*"]},
+                {"role": "lead", "groups": ["commerce-architects"], "orgs": ["commerce"]},
+                {"role": "developer", "groups": ["team-shop"], "teams": ["shop"], "clusters": ["staging*"]},
                 {"role": "viewer", "groups": ["team-shop"], "namespaces": ["shop"], "clusters": ["prod-*"]}]}
 """
 import getpass
@@ -40,6 +45,8 @@ IN_CLUSTER = bool(os.environ.get("KUBERNETES_SERVICE_HOST"))
 PERMISSIONS = ("view", "status", "runbooks", "actions", "terminal")
 CLUSTER_WIDE = {"status", "runbooks"}  # pages about the cluster, not its objects: a binding's namespaces don't limit them
 BUILTIN_ROLES = {"admin": {"*"}, "developer": {"view", "actions", "terminal", "status", "runbooks"},
+                 # a staff engineer or architect: a developer's permissions, bound to a whole org (every team in it)
+                 "lead": {"view", "actions", "terminal", "status", "runbooks"},
                  "viewer": {"view", "status", "runbooks"}}
 
 
@@ -54,17 +61,30 @@ def load_policy(path):
     for name, perms in roles.items():
         if bad := perms - {*PERMISSIONS, "*"}:
             raise ValueError(f"{path}: role {name} has unknown permissions {sorted(bad)} (known: {', '.join(PERMISSIONS)}, *)")
+    teams, orgs = p.get("teams") or {}, p.get("orgs") or {}  # team -> its namespaces; org -> its teams
+    for name, nss in teams.items():
+        if not isinstance(nss, list) or not nss:
+            raise ValueError(f"{path}: team {name} needs a list of namespaces")
+    for name, ts in orgs.items():
+        if not isinstance(ts, list) or not ts or (bad := set(ts) - set(teams)):
+            raise ValueError(f"{path}: org {name} needs a list of teams" + (f"; unknown: {sorted(bad)}" if isinstance(ts, list) and ts else ""))
     bindings = p.get("bindings") or []
+    out = []
     for b in bindings:
         if b.get("role") not in roles:
             raise ValueError(f"{path}: binding to unknown role {b.get('role')!r} (roles: {', '.join(roles)})")
         if not (b.get("users") or b.get("groups")):
             raise ValueError(f"{path}: the binding to {b['role']} names no users or groups")
-        if any(not isinstance(b.get(k, []), list) for k in ("users", "groups", "namespaces", "clusters")):
-            raise ValueError(f"{path}: users, groups, namespaces and clusters are lists")
-    return {"roles": roles, "bindings": [{"role": b["role"], "users": {u.lower() for u in b.get("users") or []},
-                                          "groups": {g.lower() for g in b.get("groups") or []},
-                                          "scope": _scope(b.get("clusters"), b.get("namespaces"))} for b in bindings]}
+        if any(not isinstance(b.get(k, []), list) for k in ("users", "groups", "namespaces", "clusters", "teams", "orgs")):
+            raise ValueError(f"{path}: users, groups, namespaces, teams, orgs and clusters are lists")
+        if bad := set(b.get("teams") or []) - set(teams) | set(b.get("orgs") or []) - set(orgs):
+            raise ValueError(f"{path}: the binding to {b['role']} names unknown teams or orgs {sorted(bad)}")
+        team_names = {*(b.get("teams") or []), *(t for o in b.get("orgs") or [] for t in orgs[o])}
+        namespaces = [*(b.get("namespaces") or []), *(n for t in sorted(team_names) for n in teams[t])]
+        out.append({"role": b["role"], "users": {u.lower() for u in b.get("users") or []},
+                    "groups": {g.lower() for g in b.get("groups") or []}, "scope": _scope(b.get("clusters"), namespaces),
+                    "teams": team_names, "orgs": set(b.get("orgs") or [])})
+    return {"roles": roles, "bindings": out}
 
 
 def _scope(clusters, namespaces):
@@ -98,6 +118,12 @@ def _bound(ident):
 
 def roles(ident):
     return sorted({b["role"] for b in _bound(ident)})
+
+
+def teams_and_orgs(ident):
+    """-> (teams, orgs) this user's bindings name, for showing who they are."""
+    bs = _bound(ident)
+    return sorted(set().union(*(b.get("teams", ()) for b in bs))), sorted(set().union(*(b.get("orgs", ()) for b in bs)))
 
 
 def grants(ident):

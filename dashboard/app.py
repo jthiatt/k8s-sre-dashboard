@@ -85,6 +85,7 @@ def api_me():
                     "permissions": sorted(perms), "roles": auth.roles(g.identity), "can_write": "actions" in perms,
                     # where view is limited to, as "cluster/namespace" ("*" for any); None: everywhere
                     "scope": None if sc is None else sorted(f"{c}/{n}" for c, n in sc),
+                    **dict(zip(("teams", "orgs"), auth.teams_and_orgs(g.identity))),
                     "actions": actions.ENABLED, "terminal": actions.ENABLED and terminal.ENABLED and "terminal" in perms, "prod_pattern": actions.PROD.pattern, "explain": explain.ENABLED, "chat": explain.ENABLED and g.identity.get("user") is not None and "view" in perms,
                     "traffic": [c for c in kube.clusters() if hubble.enabled(c)]})
 

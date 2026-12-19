@@ -141,7 +141,7 @@ def test_policy_from_the_environment_at_start(tmp_path, monkeypatch):
     f.write_text('{"bindings": [{"role": "admin", "groups": ["ops"]}]}')
     monkeypatch.setenv("ACCESS_POLICY", str(f))
     try:
-        assert importlib.reload(auth).POLICY["bindings"] == [{"role": "admin", "users": set(), "groups": {"ops"}, "scope": None}]
+        assert importlib.reload(auth).POLICY["bindings"] == [{"role": "admin", "users": set(), "groups": {"ops"}, "scope": None, "teams": set(), "orgs": set()}]
     finally:
         monkeypatch.delenv("ACCESS_POLICY")
         importlib.reload(auth)
@@ -255,3 +255,64 @@ def test_a_role_with_only_cluster_pages(proxy, tmp_path):
 def test_admin_cant_be_redefined(tmp_path):
     with pytest.raises(ValueError, match="admin is built in"):
         policy(tmp_path, {"roles": {"admin": ["view"]}})
+
+
+ORG = {"teams": {"shop": ["shop"], "data": ["data"], "platform": ["observability", "kube-*"]},
+       "orgs": {"commerce": ["shop", "data"], "infra": ["platform"]}}
+LEAD = {"X-Forwarded-Email": "lea@acme.io", "X-Forwarded-Groups": "commerce-architects"}
+
+
+@pytest.fixture
+def org(proxy, tmp_path):
+    proxy.setattr(auth, "POLICY", policy(tmp_path, {**ORG, "bindings": [
+        {"role": "lead", "groups": ["commerce-architects"], "orgs": ["commerce"]},
+        {"role": "developer", "groups": ["team-shop"], "teams": ["shop"], "clusters": ["staging"]}]}))
+    return app.test_client()
+
+
+def test_a_lead_sees_every_team_in_their_org(org):
+    me = org.get("/api/me", headers=LEAD).json
+    assert me["roles"] == ["lead"] and me["orgs"] == ["commerce"] and me["teams"] == ["data", "shop"]
+    assert me["permissions"] == ALL and me["scope"] == ["*/data", "*/shop"]
+    ws = org.get("/api/workloads", headers=LEAD).json["workloads"]
+    assert {w["namespace"] for w in ws} == {"shop", "data"}
+    assert org.get("/api/workloads/staging/data/StatefulSet/postgres", headers=LEAD).status_code == 200
+    r = org.get("/api/logs/staging/observability/x", headers=LEAD)
+    assert r.status_code == 403 and "staging/observability" in r.json["error"]
+
+
+def test_a_teams_developer_sees_only_their_team(org):
+    me = org.get("/api/me", headers=DEV).json
+    assert me["teams"] == ["shop"] and me["orgs"] == [] and me["scope"] == ["staging/shop"]
+    ws = org.get("/api/workloads", headers=DEV).json["workloads"]
+    assert {(w["cluster"], w["namespace"]) for w in ws} == {("staging", "shop")}
+
+
+def test_a_lead_can_act_across_the_org(org, monkeypatch):
+    from dashboard import actions
+    monkeypatch.setattr(actions, "ENABLED", True)
+    monkeypatch.setattr(actions, "PROD", __import__("re").compile("^$"))
+    act = lambda ns, kind, name: org.post("/api/actions/restart", headers=LEAD,
+                                          json={"cluster": "staging", "namespace": ns, "kind": kind, "name": name}).status_code
+    assert act("shop", "Deployment", "checkout") == 200 and act("data", "StatefulSet", "postgres") == 200
+    assert act("argocd", "Deployment", "argocd-server") == 403
+
+
+def test_team_patterns_and_per_environment_leads(proxy, tmp_path):
+    proxy.setattr(auth, "POLICY", policy(tmp_path, {**ORG, "bindings": [
+        {"role": "lead", "groups": ["infra-architects"], "orgs": ["infra"], "clusters": ["staging"]},
+        {"role": "viewer", "groups": ["infra-architects"], "orgs": ["infra"], "clusters": ["prod-*"]}]}))
+    ident = auth.identity({"X-Forwarded-Email": "ira@acme.io", "X-Forwarded-Groups": "infra-architects"})
+    assert auth.can(ident, "terminal", "staging", "kube-system") and auth.can(ident, "view", "prod-eu-west-1", "kube-public")
+    assert not auth.can(ident, "terminal", "prod-eu-west-1", "kube-system") and not auth.can(ident, "view", "staging", "shop")
+
+
+@pytest.mark.parametrize("bad, message", [
+    ({"teams": {"shop": []}}, "team shop needs a list of namespaces"),
+    ({"teams": {"shop": ["shop"]}, "orgs": {"commerce": ["shop", "nope"]}}, r"org commerce needs a list of teams; unknown: \['nope'\]"),
+    ({"teams": {"shop": ["shop"]}, "bindings": [{"role": "lead", "groups": ["g"], "orgs": ["commerse"]}]}, "unknown teams or orgs"),
+    ({"bindings": [{"role": "developer", "groups": ["g"], "teams": ["shop"]}]}, "unknown teams or orgs"),
+])
+def test_team_and_org_mistakes_stop_the_app(tmp_path, bad, message):
+    with pytest.raises(ValueError, match=message):
+        policy(tmp_path, bad)
