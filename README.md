@@ -219,14 +219,30 @@ access:
   bindings:
     - {role: admin, groups: [sre-admins]}
     - {role: admin, users: [ana@acme.io]}
+    - {role: developer, groups: [team-shop], namespaces: [shop]}
 ```
 
-**Roles.** Once someone is signed in, `access` decides what they may do. A role is a set of permissions: `view`
-(every page), `actions` (restart, scale, sync…; needs `actions.enabled`) and `terminal` (needs `actions.terminal`).
-`admin` is built in and may do everything. Bindings give a role to users (their email, or their htpasswd name) and
-to groups (as the IdP names them). You can add your own roles now, e.g. `roles: {viewer: [view]}`; finer-grained
-permissions will come later. Someone signed in with no role sees **No access**, and the denial is audited. Hover over
-the name in the top bar to see your groups, roles and permissions.
+**Roles.** Once someone is signed in, `access` decides what they may do. A role is a set of permissions:
+
+| Permission | Lets you | Limited by a binding's namespaces |
+|---|---|---|
+| `view` | Overview, Workloads, logs, Cost, Security, Pipelines, Traffic, Explain | yes |
+| `actions` | restart, scale, sync, rollback… (needs `actions.enabled`) | yes |
+| `terminal` | shells in pods (needs `actions.terminal`) | yes |
+| `status` | the Status page | no: it's about the whole cluster |
+| `runbooks` | Runbooks | no |
+
+Two roles are built in: `admin` (everything) and `developer` (`view`, `actions`, `status`, `runbooks`). Add your own,
+or redefine `developer`, under `roles`, e.g. `viewer: [view, status, runbooks]`. Bindings give a role to users
+(their email, or their htpasswd name) and to groups (as the IdP names them). A binding with `namespaces` and/or
+`clusters` limits its role to them: a developer bound with `namespaces: [shop]` sees only the shop namespace
+(on every cluster, or on `clusters: [...]`) everywhere in the UI: workloads, logs, cost (cluster totals are their
+namespaces' sum), findings, the Argo CD apps that deploy there, and traffic. They can act only there, and still read
+the cluster-wide Status and Runbooks pages. Chat (`c`) is only for people who may view every namespace, since its
+tools see the whole cluster. Bindings add up, and one without namespaces or clusters applies everywhere.
+
+Someone signed in with no role sees **No access**, and the denial is audited. Hover over the name in the top bar to
+see your groups, roles, permissions and namespaces.
 
 Without `access.bindings`, everyone signed in may view and, if `WRITE_ALLOW` is unset or lists them or one of
 their groups, act. Without sign-in on a laptop, you are admin with your kubeconfig's permissions (audited as

@@ -90,16 +90,20 @@ auth:
     requests: {cpu: 10m, memory: 32Mi}
     limits: {memory: 128Mi}
 
-# -- Who may do what once signed in (ACCESS_POLICY). Roles are sets of permissions: view (every page), actions
-# (restart, scale, ...; needs actions.enabled) and terminal (needs actions.terminal); admin (everything) is built
-# in. Bindings give a role to users (as the proxy names them: email, or the htpasswd name) and groups. Signed-in
+# -- Who may do what once signed in (ACCESS_POLICY). Roles are sets of permissions: view (workloads, logs, cost,
+# security, pipelines, traffic), actions (restart, scale, ...; needs actions.enabled), terminal (needs
+# actions.terminal), status and runbooks. Built in: admin (everything) and developer (view, actions, status,
+# runbooks). Bindings give a role to users (as the proxy names them: email, or the htpasswd name) and groups;
+# namespaces and/or clusters limit it to those (status and runbooks are cluster-wide and stay whole). Signed-in
 # people without a role see "No access". Empty bindings: everyone signed in may view, WRITE_ALLOW may act.
 access:
   roles: {}
-    # viewer: [view]
+    # viewer: [view, status, runbooks]
+    # developer: [view, actions, terminal, status, runbooks]   # redefine the built-in one
   bindings: []
     # - {role: admin, users: [ana@acme.io], groups: [sre-admins]}
-    # - {role: viewer, groups: [engineering]}
+    # - {role: developer, groups: [team-shop], namespaces: [shop]}
+    # - {role: viewer, groups: [engineering], clusters: [staging]}
 
 # -- Without auth.enabled the dashboard has no login and can read every pod's logs: only expose it behind SSO.
 # Example with ingress-nginx and an oauth2-proxy installed separately at auth.example.com:

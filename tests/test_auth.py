@@ -64,6 +64,7 @@ def policy(tmp_path, p):
     return auth.load_policy(str(f))
 
 
+ALL = ["actions", "runbooks", "status", "terminal", "view"]
 ANA = {"X-Forwarded-Email": "Ana@acme.io", "X-Forwarded-Groups": "devs"}
 BEN = {"X-Forwarded-Email": "ben@acme.io", "X-Forwarded-Groups": "SRE-Admins,devs"}
 CY = {"X-Forwarded-Email": "cy@acme.io", "X-Forwarded-Groups": "devs"}
@@ -80,7 +81,7 @@ def rbac(proxy, tmp_path):
 def test_admin_by_user_or_group_can_do_everything(rbac):
     for who in (ANA, BEN):  # case doesn't matter, for users or groups
         me = rbac.get("/api/me", headers=who).json
-        assert me["roles"] == ["admin"] and me["permissions"] == ["actions", "terminal", "view"] and me["can_write"]
+        assert me["roles"] == ["admin"] and me["permissions"] == ALL and me["can_write"]
         assert rbac.get("/api/workloads", headers=who).status_code == 200
 
 
@@ -110,7 +111,7 @@ def test_actions_and_terminal_need_their_own_permissions(rbac, monkeypatch):
     r = rbac.post("/api/actions/restart", json=body, headers=CY)
     assert r.status_code == 403 and "permission to make changes" in r.json["message"]
     auth.POLICY["roles"]["operator"] = {"view", "actions"}
-    auth.POLICY["bindings"].append({"role": "operator", "users": {"cy@acme.io"}, "groups": set()})
+    auth.POLICY["bindings"].append({"role": "operator", "users": {"cy@acme.io"}, "groups": set(), "scope": None})
     assert rbac.post("/api/actions/restart", json=body, headers=CY).status_code == 200
     r = rbac.post("/api/terminal", json={**body, "name": "checkout-1"}, headers=CY)
     assert r.status_code == 403 and "terminal permission" in r.json["message"]
@@ -121,7 +122,7 @@ def test_on_a_laptop_you_are_admin_even_with_a_policy(monkeypatch, tmp_path):
     monkeypatch.setattr(auth, "IN_CLUSTER", False)
     monkeypatch.setattr(auth, "POLICY", policy(tmp_path, {"bindings": [{"role": "admin", "users": ["x@y.z"]}]}))
     me = app.test_client().get("/api/me").json
-    assert me["permissions"] == ["actions", "terminal", "view"] and me["sign_out"] is None
+    assert me["permissions"] == ALL and me["sign_out"] is None
 
 
 @pytest.mark.parametrize("bad, message", [
@@ -140,7 +141,7 @@ def test_policy_from_the_environment_at_start(tmp_path, monkeypatch):
     f.write_text('{"bindings": [{"role": "admin", "groups": ["ops"]}]}')
     monkeypatch.setenv("ACCESS_POLICY", str(f))
     try:
-        assert importlib.reload(auth).POLICY["bindings"] == [{"role": "admin", "users": set(), "groups": {"ops"}}]
+        assert importlib.reload(auth).POLICY["bindings"] == [{"role": "admin", "users": set(), "groups": {"ops"}, "scope": None}]
     finally:
         monkeypatch.delenv("ACCESS_POLICY")
         importlib.reload(auth)
@@ -152,3 +153,90 @@ def test_the_user_name_when_there_is_no_email(proxy):
     assert me["user"] == "ana"
     me = app.test_client().get("/api/me", headers={"X-Forwarded-User": "ana", "X-Forwarded-Email": "ana@acme.io"}).json
     assert me["user"] == "ana@acme.io"
+
+
+DEV = {"X-Forwarded-Email": "dee@acme.io", "X-Forwarded-Groups": "team-shop"}
+
+
+@pytest.fixture
+def dev(proxy, tmp_path):
+    """dee is a developer in the shop namespace, on every cluster."""
+    proxy.setattr(auth, "POLICY", policy(tmp_path, {"bindings": [
+        {"role": "admin", "users": ["ana@acme.io"]}, {"role": "developer", "groups": ["team-shop"], "namespaces": ["shop"]}]}))
+    c = app.test_client()
+    return lambda method, path, **kw: getattr(c, method)(path, headers=DEV, **kw)
+
+
+def test_a_developer_sees_only_their_namespace(dev):
+    me = dev("get", "/api/me").json
+    assert me["roles"] == ["developer"] and me["permissions"] == ["actions", "runbooks", "status", "view"]
+    assert me["scope"] == ["*/shop"] and me["chat"] is False and me["terminal"] is False
+    ws = dev("get", "/api/workloads").json["workloads"]
+    assert ws and {w["namespace"] for w in ws} == {"shop"}
+    cost = dev("get", "/api/cost").json
+    assert {n["namespace"] for n in cost["by_namespace"]} == {"shop"} and {w["namespace"] for w in cost["workloads"]} == {"shop"}
+    shop_total = sum(n["monthly"] for n in cost["by_namespace"])
+    assert abs(sum(c["monthly"] for c in cost["by_cluster"]) - shop_total) < 0.01
+    vulns = dev("get", "/api/vulns").json
+    assert {w["namespace"] for w in vulns["workloads"] + vulns["misconfig"] + vulns["exposed_secrets"]} <= {"shop"}
+    assert all(w.split("/")[1] == "shop" for v in vulns["cves"] for w in v["workloads"])
+    apps = dev("get", "/api/pipelines").json["apps"]
+    assert apps and "postgres" not in {a["name"] for a in apps}  # deploys to data
+    clusters = dev("get", "/api/clusters").json
+    assert sum(c["workloads"] for c in clusters) == len(ws)
+
+
+def test_a_developer_cant_open_other_namespaces(dev):
+    for path in ("/api/workloads/staging/data/StatefulSet/postgres", "/api/logs/staging/data/postgres-0",
+                 "/api/logs/staging/data/StatefulSet/postgres", "/api/traffic/staging/data"):
+        r = dev("get", path)
+        assert r.status_code == 403 and "view permission in staging/data" in r.json["error"], path
+    assert dev("get", "/api/workloads/staging/shop/Deployment/checkout").status_code == 200
+    assert dev("post", "/api/explain", json={"cluster": "staging", "namespace": "data", "kind": "StatefulSet", "name": "postgres"}).status_code in (403, 404)
+
+
+def test_a_developer_has_the_cluster_pages(dev):
+    assert dev("get", "/api/status").status_code == 200
+    assert dev("get", "/api/runbooks").status_code == 200 and dev("get", "/api/runbooks/oomkilled").status_code == 200
+
+
+def test_a_developer_acts_only_in_their_namespace(dev, monkeypatch):
+    from dashboard import actions, demo, terminal
+    monkeypatch.setattr(actions, "ENABLED", True)
+    monkeypatch.setattr(terminal, "ENABLED", True)
+    r = dev("post", "/api/actions/restart", json={"cluster": "staging", "namespace": "data", "kind": "StatefulSet", "name": "postgres"})
+    assert r.status_code == 403 and "staging/data" in r.json["message"]
+    assert not any("/namespaces/data/" in w[2] for w in demo.WRITES)
+    assert dev("post", "/api/actions/restart", json={"cluster": "staging", "namespace": "shop", "kind": "Deployment", "name": "checkout"}).status_code == 200
+    r = dev("post", "/api/terminal", json={"cluster": "staging", "namespace": "shop", "name": "checkout-1"})
+    assert r.status_code == 403 and "terminal permission" in r.json["message"]
+    r = dev("post", "/api/chat", json={"message": "hi"})
+    assert r.status_code in (403, 404)
+
+
+def test_bindings_add_up(proxy, tmp_path):
+    proxy.setattr(auth, "POLICY", policy(tmp_path, {"roles": {"debugger": ["terminal"]}, "bindings": [
+        {"role": "developer", "groups": ["team-shop"], "namespaces": ["shop"]},
+        {"role": "developer", "users": ["dee@acme.io"], "namespaces": ["data"], "clusters": ["staging"]},
+        {"role": "debugger", "users": ["dee@acme.io"], "namespaces": ["shop"], "clusters": ["staging"]}]}))
+    ident = auth.identity(DEV)
+    assert auth.can(ident, "view", "prod-us-east-1", "shop") and auth.can(ident, "view", "staging", "data")
+    assert not auth.can(ident, "view", "prod-us-east-1", "data")
+    assert auth.can(ident, "terminal", "staging", "shop") and not auth.can(ident, "terminal", "prod-us-east-1", "shop")
+    assert auth.scope(ident, "status") is None  # cluster-wide pages aren't limited by namespaces
+    proxy.setattr(auth, "POLICY", policy(tmp_path, {"bindings": [  # everywhere wins over somewhere
+        {"role": "developer", "groups": ["team-shop"], "namespaces": ["shop"]}, {"role": "developer", "users": ["dee@acme.io"]}]}))
+    assert auth.scope(ident) is None
+
+
+def test_a_role_with_only_cluster_pages(proxy, tmp_path):
+    proxy.setattr(auth, "POLICY", policy(tmp_path, {"roles": {"oncall-lite": ["status", "runbooks"]},
+                                                    "bindings": [{"role": "oncall-lite", "groups": ["team-shop"]}]}))
+    c = app.test_client()
+    assert c.get("/api/status", headers=DEV).status_code == 200
+    assert c.get("/api/workloads", headers=DEV).status_code == 403
+
+
+def test_admin_cant_be_redefined(tmp_path):
+    with pytest.raises(ValueError, match="admin is built in"):
+        policy(tmp_path, {"roles": {"admin": ["view"]}})

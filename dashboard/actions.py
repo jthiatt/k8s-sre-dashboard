@@ -315,6 +315,8 @@ def check(ident, b, permission="actions"):
         return "refused", 400, "cluster, namespace and name are required"
     if not (kube.NAME.match(namespace) and kube.NAME.match(name)):  # they go into API paths: no "/", "..", "?"
         return "refused", 400, "namespace and name must be Kubernetes names"
+    if not auth.can(ident, permission, cluster, namespace):
+        return "denied", 403, f"You may not do that in {cluster}/{namespace}."
     if needs_typed_name(cluster) and b.get("confirm") != name:
         return "refused", 400, f"{cluster} looks like production: type the name ({name}) to confirm."
     return None

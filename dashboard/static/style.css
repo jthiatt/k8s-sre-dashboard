@@ -451,3 +451,4 @@ ul.plain { list-style: none; padding: 0; margin: 0; display: grid; gap: .35rem; 
 .t-flows td { vertical-align: top; }
 .t-row-drop td:first-child { box-shadow: inset 3px 0 var(--down); } .t-row-err td:first-child { box-shadow: inset 3px 0 var(--warn); }
 .down-text, .err-text { color: var(--down); }
+.rail a[hidden] { display: none; }

@@ -1105,11 +1105,14 @@ async function render() {
   navCtrl = new AbortController();
   current = {};
   await meReady;
-  if (me && !me.permissions?.includes("view")) { draw(view, noAccessView()); return; }
+  if (me && !me.permissions?.length) { draw(view, noAccessView()); return; }
   const [path, qs] = location.hash.slice(1).split("?");
   const q = new URLSearchParams(qs || "");
   const hit = routes.map(([re, name, nav]) => [path.match(re), name, nav]).find(([m]) => m);
   const [m, name, nav] = hit || [null, "overview", "overview"];
+  if (me && !me.permissions.includes("view") && !["status", "runbooks", "runbook"].includes(name)) {
+    location.replace(me.permissions.includes("status") ? "#/status" : "#/runbooks"); return;
+  }
   $$(".rail a").forEach((a) => a.dataset.nav === nav ? a.setAttribute("aria-current", "page") : a.removeAttribute("aria-current"));
   const my = ++seq;
   if (!view.firstElementChild || view.dataset.route !== name) draw(view, html`<p class="loading">Loading…</p>`);
@@ -1486,9 +1489,12 @@ meReady.then((me) => {
   const el = $("#user");
   el.textContent = me.user.replace(/^local:/, "");
   el.title = `${me.local ? "Local session (your kubeconfig)" : `Signed in as ${me.user}`}${me.groups.length ? `\nGroups: ${me.groups.join(", ")}` : ""}`
-    + `${me.roles.length ? `\nRoles: ${me.roles.join(", ")}` : ""}\nMay: ${me.permissions.join(", ") || "nothing"}`;
+    + `${me.roles.length ? `\nRoles: ${me.roles.join(", ")}` : ""}\nMay: ${me.permissions.join(", ") || "nothing"}`
+    + `${me.scope ? `\nIn: ${me.scope.map((s) => s.replace(/^\*\//, "").replace(/\/\*$/, " (all namespaces)")).join(", ")}` : ""}`;
   el.hidden = false;
   if (me.sign_out) { const out = $("#sign-out"); out.href = me.sign_out; out.hidden = false; }
+  // pages this person can't open: status and runbooks have their own permissions, the rest need view
+  $$(".rail a").forEach((a) => { a.hidden = !me.permissions.includes(["status", "runbooks"].includes(a.dataset.nav) ? a.dataset.nav : "view"); });
 }).catch(() => {});
 
 // ---------- theme ----------

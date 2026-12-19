@@ -200,7 +200,7 @@ def test_users_who_cant_write_get_no_proposals_and_cant_approve(model, monkeypat
     investigate(model)
     cid = events(ask("why?"))[-1][1]["id"]
     assert "propose_action" in {t["name"] for t in model.requests[0]["tools"]}
-    monkeypatch.setattr(auth, "permissions", lambda ident: {"view"})
+    monkeypatch.setattr(auth, "grants", lambda ident: {"view": None})
     model.script.append(([text("ok")], "end_turn"))
     r = app.test_client().post(f"/api/chat/{cid}/proposals/p1", json={"decision": "approve"})
     events(r)

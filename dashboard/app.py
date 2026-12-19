@@ -57,18 +57,35 @@ def who():
     g.identity = auth.identity(request.headers)
     if g.identity is None and request.path.startswith("/api/"):
         return jsonify({"error": "not signed in", "sign_in": auth.SIGN_IN_URL}), 401
-    if request.path.startswith("/api/") and request.path != "/api/me" and not auth.can(g.identity, "view"):
+    if request.path.startswith("/api/") and request.path != "/api/me" and not auth.permissions(g.identity):
         return jsonify({"error": "no access: you have no role here"}), 403
+
+
+def need(permission, cluster=None, namespace=None):
+    """403 unless the user has the permission (in that cluster and namespace, if given)."""
+    if not auth.can(g.identity, permission, cluster, namespace):
+        where = f" in {cluster}/{namespace}" if namespace else ""
+        abort(Response(json.dumps({"error": f"You don't have the {permission} permission{where}."}), 403, mimetype="application/json"))
+
+
+def visible(rows, key=lambda r: (r["cluster"], r["namespace"])):
+    """The rows in namespaces this user may view (all of them for most people)."""
+    need("view")
+    sc = auth.scope(g.identity)
+    return rows if sc is None else [r for r in rows if auth.allows(sc, *key(r))]
 
 
 @app.get("/api/me")
 def api_me():
     perms = auth.permissions(g.identity)
-    if "view" not in perms:  # once per page load: the UI shows "no access" and calls nothing else
+    sc = auth.scope(g.identity)
+    if not perms:  # once per page load: the UI shows "no access" and calls nothing else
         auth.audit(g.identity, "sign-in", None, None, None, None, result="denied", message="no role")
     return jsonify({**g.identity, "auth_proxy": auth.AUTH_PROXY, "sign_out": auth.SIGN_OUT_URL if auth.AUTH_PROXY else None,
                     "permissions": sorted(perms), "roles": auth.roles(g.identity), "can_write": "actions" in perms,
-                    "actions": actions.ENABLED, "terminal": actions.ENABLED and terminal.ENABLED and "terminal" in perms, "prod_pattern": actions.PROD.pattern, "explain": explain.ENABLED, "chat": explain.ENABLED and g.identity.get("user") is not None,
+                    # where view is limited to, as "cluster/namespace" ("*" for any); None: everywhere
+                    "scope": None if sc is None else sorted(f"{c}/{n}" for c, n in sc),
+                    "actions": actions.ENABLED, "terminal": actions.ENABLED and terminal.ENABLED and "terminal" in perms, "prod_pattern": actions.PROD.pattern, "explain": explain.ENABLED, "chat": explain.ENABLED and g.identity.get("user") is not None and sc is None and "view" in perms,
                     "traffic": [c for c in kube.clusters() if hubble.enabled(c)]})
 
 
@@ -83,6 +100,7 @@ def api_explain():
     b = request.get_json(silent=True)
     if not isinstance(b, dict) or not all(isinstance(b.get(k), str) and b[k] for k in ("cluster", "namespace", "kind", "name")):
         return jsonify({"error": "send JSON with cluster, namespace, kind and name"}), 400
+    need("view", b["cluster"], b["namespace"])
     snap = explain.snapshot(b["cluster"], b["namespace"], b["kind"], b["name"], b.get("pod") or None)
     if snap is None:
         abort(404)
@@ -141,6 +159,8 @@ def _chat_guard():
         abort(403)
     if g.identity.get("user") is None:
         abort(401)
+    if auth.scope(g.identity) is not None:  # ponytail: chat's tools see every namespace; scope them to open it up
+        abort(Response(json.dumps({"error": "Chat is for people who may view every namespace."}), 403, mimetype="application/json"))
     b = request.get_json(silent=True)
     if not isinstance(b, dict):
         abort(400)
@@ -209,9 +229,9 @@ def api_action(action):
 @app.get("/api/gitops/preview")
 def api_gitops_preview():
     """What a fix pull request would change: repo, file, the line before and after, and the CVEs it addresses."""
-    if not actions.ENABLED or not auth.can_write(g.identity):
-        abort(403)
     a = request.args
+    if not actions.ENABLED or not auth.can(g.identity, "actions", a.get("cluster", ""), a.get("namespace", "")):
+        abort(403)
     w = workloads.find(a.get("cluster", ""), a.get("namespace", ""), a.get("kind", ""), a.get("name", ""))
     app_ = next((x for x in pipelines.apps(a["cluster"]) if x["name"] == w["argo_app"]), None) if w and w["argo_app"] else None
     if not app_:
@@ -238,8 +258,11 @@ def index():
 @app.get("/api/clusters")
 def api_clusters():
     rows, errors = per_cluster(enriched)
+    rows, sc = visible(rows), auth.scope(g.identity)
     out = []
     for c in kube.clusters():
+        if sc is not None and not any(sc_cluster in ("*", c) for sc_cluster, _ in sc):
+            continue
         ws = [w for w in rows if w["cluster"] == c]
         out.append({"name": c, "error": errors.get(c), "workloads": len(ws),
                     "healthy": sum(w["health"] == "healthy" for w in ws),
@@ -257,11 +280,12 @@ def api_clusters():
 @app.get("/api/workloads")
 def api_workloads():
     rows, errors = per_cluster(enriched, request.args.get("cluster"))
-    return jsonify({"workloads": rows, "errors": errors})
+    return jsonify({"workloads": visible(rows), "errors": errors})
 
 
 @app.get("/api/workloads/<cluster>/<namespace>/<kind>/<name>")
 def api_workload(cluster, namespace, kind, name):
+    need("view", cluster, namespace)
     w = workloads.find(cluster, namespace, kind, name)
     if not w:
         abort(404)
@@ -281,7 +305,7 @@ def api_workload(cluster, namespace, kind, name):
                     "misconfig": audit, "exposed_secrets": misconfig.secrets(cluster).get((namespace, kind, name), []),
                     "events": workloads.events(cluster, namespace, name),
                     "pipeline": {**pipelines.pipeline(argo), "fix_prs": gitops.prs(argo)} if argo else None,
-                    "runbooks": runbooks.related([name], states),
+                    "runbooks": runbooks.related([name], states) if auth.can(g.identity, "runbooks") else [],
                     "resources": resources.panel(cluster, w, h, throttling.for_cluster(cluster, workloads.workloads(cluster))) if kind in actions.PLURAL else None})
 
 
@@ -290,11 +314,18 @@ def api_cost():
     window = history.window_or_default(request.args.get("window"))
     rows, errors = per_cluster(workloads.workloads, request.args.get("cluster"))
     hist = {c: cost_history(c, [w for w in rows if w["cluster"] == c], window) for c in {w["cluster"] for w in rows}}
-    return jsonify({**cost.summarize(rows, hist), "window": window, "windows": list(history.WINDOWS), "errors": errors})
+    out = cost.summarize(visible(rows), hist)
+    if auth.scope(g.identity) is not None:  # a cluster's trend is all of it: sum just the namespaces shown instead
+        for b in out["by_cluster"]:
+            trends = [n["trend"] for n in out["by_namespace"] if n["cluster"] == b["cluster"]]
+            b["trend"] = [sum(t) for t in zip(*trends)] if trends else []
+    return jsonify({**out, "window": window, "windows": list(history.WINDOWS), "errors": errors})
 
 
 @app.get("/api/vulns")
 def api_vulns():
+    sc = auth.scope(g.identity)
+
     def rows(cluster):
         ws = {(w["namespace"], w["kind"], w["name"]): w for w in workloads.workloads(cluster)}
         auto = {a["name"] for a in pipelines.apps(cluster) if a["auto_sync"]}
@@ -305,11 +336,14 @@ def api_vulns():
                  "images": [r["image"] for r in rs], "top_fix": next((r["remediation"][0] for r in rs if r["remediation"]), None)}
                 for (ns, kind, name), rs in vulns.reports(cluster).items()]
     out, errors = per_cluster(rows, request.args.get("cluster"))
+    out = visible(out)
     cves = {}
     for cluster in ([request.args["cluster"]] if request.args.get("cluster") else kube.clusters()):
         if cluster in errors:
             continue
         for (ns, kind, name), rs in vulns.reports(cluster).items():
+            if not auth.allows(sc, cluster, ns):
+                continue
             for r in rs:
                 for v in r["vulnerabilities"]:
                     e = cves.setdefault(v["vulnerabilityID"], {**v, "workloads": set()})
@@ -327,6 +361,7 @@ def api_vulns():
                 for (ns, kind, name), found in misconfig.secrets(cluster).items() for s in found]
     configs, _ = per_cluster(config_rows, request.args.get("cluster"))
     secrets, _ = per_cluster(secret_rows, request.args.get("cluster"))
+    configs, secrets = visible(configs), visible(secrets)
     return jsonify({"workloads": sorted(out, key=lambda w: -w["risk"]), "totals": totals, "errors": errors,
                     "cves": [{**v, "workloads": sorted(v["workloads"])} for v in top[:100]],
                     "misconfig": sorted(configs, key=lambda w: -w["risk"]), "exposed_secrets": secrets})
@@ -334,12 +369,17 @@ def api_vulns():
 
 @app.get("/api/pipelines")
 def api_pipelines():
-    out, errors = per_cluster(lambda c: [{**pipelines.pipeline(a), "fix_prs": gitops.prs(a)} for a in pipelines.apps(c)], request.args.get("cluster"))
+    need("view")
+    sc = auth.scope(g.identity)  # an Argo CD app is in the namespace it deploys to
+    out, errors = per_cluster(lambda c: [{**pipelines.pipeline(a), "fix_prs": gitops.prs(a)} for a in pipelines.apps(c)
+                                         if sc is None or a["destination"] and auth.allows(sc, c, a["destination"])],
+                              request.args.get("cluster"))
     return jsonify({"apps": out, "errors": errors, "github_token": bool(pipelines.GITHUB_TOKEN) or kube.DEMO})
 
 
 @app.get("/api/status")
 def api_status():
+    need("status")
     try:
         s = status.status()
     except Exception as e:
@@ -353,11 +393,13 @@ def api_status():
 
 @app.get("/api/runbooks")
 def api_runbooks():
+    need("runbooks")
     return jsonify(runbooks.search(request.args.get("q", "")))
 
 
 @app.get("/api/runbooks/<slug>")
 def api_runbook(slug):
+    need("runbooks")
     return jsonify(runbooks.get(slug) or abort(404))
 
 
@@ -371,6 +413,7 @@ def api_traffic(cluster, namespace):
     workload = request.args.get("workload") or None
     if cluster not in kube.clusters() or not NAME.match(namespace) or (workload and not NAME.match(workload)):
         abort(404)
+    need("view", cluster, namespace)
     if not hubble.enabled(cluster):
         return jsonify({"error": f"No Hubble Relay configured for {cluster} (HUBBLE_RELAY_URL)"}), 404
     ev = lambda kind, data: f"event: {kind}\ndata: {json.dumps(data)}\n\n"
@@ -445,6 +488,7 @@ def api_terminal_input(sid):
 @app.get("/api/logs/<cluster>/<namespace>/<pod>")
 def api_logs(cluster, namespace, pod):
     """Server-sent events, one log line per `data:` message. follow=1 keeps the stream open."""
+    need("view", cluster, namespace)
     args = request.args
     lines = kube.log_lines(cluster, namespace, pod, container=args.get("container") or None,
                            tail=int(args.get("tail", 500)), follow=args.get("follow") == "1",
@@ -464,6 +508,7 @@ def api_logs(cluster, namespace, pod):
 @app.get("/api/logs/<cluster>/<namespace>/<kind>/<name>")
 def api_workload_logs(cluster, namespace, kind, name):
     """Every pod of a workload in one SSE stream: data is {"pod", "container", "line"}; `event: sys` for joins/ends."""
+    need("view", cluster, namespace)
     events = logs.merged(cluster, namespace, kind, name, tail=int(request.args.get("tail", 500)),
                          follow=request.args.get("follow") != "0")
 
