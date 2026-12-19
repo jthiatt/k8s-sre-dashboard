@@ -44,6 +44,7 @@ tests:
       - contains: {path: "spec.template.spec.containers[0].env", content: {name: CREATE_WORKLOADS_ENABLED, value: "true"}}
       - contains: {path: "spec.template.spec.containers[0].env", content: {name: BUILD_REGISTRY, value: registry.internal:5000}}
       - contains: {path: "spec.template.spec.containers[0].env", content: {name: BUILD_INSECURE_REGISTRY, value: "true"}}
+      - contains: {path: "spec.template.spec.containers[0].env", content: {name: BUILD_SIGNING_KEY, valueFrom: {secretKeyRef: {name: RELEASE-NAME-k8s-sre-dashboard-build, key: signing-key}}}}
       - notContains: {path: "spec.template.spec.containers[0].env", content: {name: BUILD_PUSH_SECRET}, any: true}
   - it: prices GPUs per model
     set:

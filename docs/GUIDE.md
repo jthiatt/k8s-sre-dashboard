@@ -327,6 +327,7 @@ the workload sticks). [sre-dashboard-demo-app](https://github.com/jthiatt/sre-da
 | `BUILD_PULL_REGISTRY` | where nodes pull the same images from, if that differs |
 | `BUILD_PUSH_SECRET` | a `kubernetes.io/dockerconfigjson` Secret, in each namespace builds run in, for pushing |
 | `BUILD_INSECURE_REGISTRY` | `true` for a plain-HTTP registry |
+| `BUILD_SIGNING_KEY` | signs the workload each build Job carries; the dashboard deploys only build Jobs it signed, shaped like the ones New workload makes. The chart generates it. Unset: a key per process, so a build still running across a restart isn't deployed |
 | `BUILD_IMAGE`, `BUILD_GIT_IMAGE` | Podman (`quay.io/podman/stable:v6.2.1`, run as its `podman` user) and git |
 | `BUILD_TIMEOUT_MINUTES` | `60` |
 

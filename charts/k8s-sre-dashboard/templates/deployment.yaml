@@ -103,6 +103,8 @@ spec:
             {{- end }}
             {{- if .Values.actions.createWorkloads }}
             - {name: CREATE_WORKLOADS_ENABLED, value: "true"}
+            - name: BUILD_SIGNING_KEY
+              valueFrom: {secretKeyRef: {name: {{ include "sre.fullname" . }}-build, key: signing-key}}
             {{- $build := .Values.actions.build | default dict }}
             {{- with $build.registry }}
             - {name: BUILD_REGISTRY, value: {{ . | quote }}}
