@@ -88,10 +88,24 @@ def argo_refresh(cluster, namespace, name, user, hard=False, **_):
     return f"{'Hard r' if hard is True else 'R'}efreshing {name}: Argo CD compares it with Git now"
 
 
-def destination(cluster, namespace, name):
-    """The namespace an Argo CD app deploys to: who may sync it is decided there, not in argocd's namespace."""
+def app_out_of_scope(ident, permission, cluster, namespace, name):
+    """Why this user may not sync, roll back or refresh an Argo CD app -> a reason, or None (#110). A sync changes
+    everything the app manages, so a namespace-scoped user needs every namespace it touches: its destination and each
+    managed object's. Cluster-scoped objects and other clusters need someone who may act everywhere."""
+    sc = auth.scope(ident, permission)
+    if sc is None:
+        return None
     app = next((a for a in pipelines.apps(cluster) if (a["namespace"], a["name"]) == (namespace, name)), None)
-    return app and app["destination"]
+    if not app:  # decided in argocd's namespace: not yours unless that is
+        return None if auth.allows(sc, cluster, namespace) else f"You may not do that in {cluster}/{namespace}."
+    if app["remote"]:
+        return f"{name} deploys to another cluster: only someone who may act everywhere can sync it."
+    touched = {app["destination"] or "", *(r["namespace"] for r in app["resources"])}
+    if "" in touched:
+        return f"{name} manages cluster-scoped objects: only someone who may act everywhere can sync it."
+    if outside := sorted(n for n in touched if not auth.allows(sc, cluster, n)):
+        return f"{name} also manages objects in {', '.join(f'{cluster}/{n}' for n in outside)}, where you may not act."
+    return None
 
 
 def argo_rollback(cluster, namespace, name, user, history_id=None, **_):
@@ -414,11 +428,11 @@ def check(ident, b, permission="actions", kind=None, typed=True):
         return "refused", 400, "cluster, namespace and name are required"
     if not (kube.NAME.match(namespace) and kube.NAME.match(name)):  # they go into API paths: no "/", "..", "?"
         return "refused", 400, "namespace and name must be Kubernetes names"
-    where = namespace
-    if kind == "Application" and not auth.can(ident, permission, cluster, namespace):
-        where = destination(cluster, namespace, name) or namespace
-    if not auth.can(ident, permission, cluster, where):
-        return "denied", 403, f"You may not do that in {cluster}/{where}."
+    if kind == "Application":
+        if why := app_out_of_scope(ident, permission, cluster, namespace, name):
+            return "denied", 403, why
+    elif not auth.can(ident, permission, cluster, namespace):
+        return "denied", 403, f"You may not do that in {cluster}/{namespace}."
     if typed and needs_typed_name(cluster) and b.get("confirm") != name:
         return "refused", 400, f"{cluster} looks like production: type the name ({name}) to confirm."
     return None
