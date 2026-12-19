@@ -135,10 +135,12 @@ def seen(ident):
     """Remember a signed-in user (once per page load, from /api/me), so admins can see who's using the dashboard."""
     if not ident or not ident.get("user") or ident.get("local"):
         return
-    _seen[ident["user"].lower()] = {"user": ident["user"], "groups": ident["groups"], "last": time.time()}
+    key = ident["user"].lower()
+    _seen.pop(key, None)  # re-insert: dict order is recency, so equal timestamps can't reorder it
+    _seen[key] = {"user": ident["user"], "groups": ident["groups"], "last": time.time()}
     if len(_seen) > SEEN_MAX:
-        del _seen[min(_seen, key=lambda k: _seen[k]["last"])]
+        del _seen[next(iter(_seen))]
 
 
 def seen_users():
-    return sorted(_seen.values(), key=lambda u: -u["last"])
+    return list(reversed(_seen.values()))
