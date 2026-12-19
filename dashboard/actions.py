@@ -5,7 +5,7 @@ import os
 import re
 from datetime import datetime, timezone
 
-from dashboard import auth, gitops, kube, pipelines, resources, vulns, workloads
+from dashboard import auth, builds, gitops, gpu, kube, pipelines, resources, vulns, workloads
 
 ENABLED = os.environ.get("ACTIONS_ENABLED", "").lower() in ("1", "true", "yes")
 # Clusters whose actions need the object's name typed to confirm, not just a click
@@ -13,6 +13,9 @@ PROD = re.compile(os.environ.get("PROD_CONTEXT_PATTERN", r"prod"), re.I)
 MAX_REPLICAS = int(os.environ.get("MAX_REPLICAS", "100"))
 MAX_CPU = workloads.qty(os.environ.get("MAX_CPU", "16"))         # per container, for set-resources
 MAX_MEMORY = workloads.qty(os.environ.get("MAX_MEMORY", "64Gi"))
+CREATE = os.environ.get("CREATE_WORKLOADS_ENABLED", "").lower() in ("1", "true", "yes")
+MAX_GPUS = int(os.environ.get("MAX_GPUS", "8"))  # per created workload, all replicas together
+MAX_JOB_HOURS = int(os.environ.get("MAX_JOB_HOURS", "72"))
 PLURAL = {"Deployment": "deployments", "StatefulSet": "statefulsets", "DaemonSet": "daemonsets"}
 
 
@@ -310,13 +313,90 @@ def set_image(cluster, namespace, name, user, kind=None, image=None, container=N
     return f"Updating {c['name']} in {kind} {namespace}/{name} from {c['image']} to {image}" + (" (as non-root)" if run_as_non_root else "")
 
 
+def create_workload(cluster, namespace, name, user, kind=None, image=None, replicas=1, cpu=None, memory=None, gpus=0,
+                    gpu_model=None, command=None, max_hours=24, repo=None, ref="main", dockerfile=None, **_):
+    """Create a Deployment or Job from an image, or from a Git repo (builds.py: its unit tests must exist and pass
+    before there's an image). Requests equal limits; GPUs are optional: a GPU workload gets the GPU taint's
+    toleration and, if a model is picked, a node selector for it. A Job stops after max_hours and is cleaned up an
+    hour after it finishes, so a forgotten run can't hold a GPU for days."""
+    if not CREATE:
+        raise Refused("Creating workloads is turned off (CREATE_WORKLOADS_ENABLED)")
+    if kind not in ("Deployment", "Job"):
+        raise Refused("Create a Deployment (a service that keeps running) or a Job (runs to completion)")
+    if len(name) > 52:
+        raise Refused("Keep the name to 52 characters or fewer")
+    build_id = None
+    if repo is not None:
+        if not builds.enabled():
+            raise Refused("Building from Git is off: set BUILD_REGISTRY to the registry builds push to")
+        try:
+            pre = builds.preflight(repo, ref, dockerfile)
+        except builds.Problem as e:
+            raise Refused(str(e))
+        if not pre["ok"]:
+            raise Refused(f"{repo} can't be built here: " + "; ".join(f"{c['name']}: {c['detail']}" for c in pre["checks"] if not c["ok"]))
+        build_id = builds.stamp()
+        image = builds.image_for(namespace, name, build_id)
+    _image(image)
+    replicas = _whole(replicas, 1, MAX_REPLICAS, "Replicas") if kind == "Deployment" else 1
+    gpus = _whole(gpus, 0, MAX_GPUS, f"GPUs per pod (MAX_GPUS {MAX_GPUS})")
+    if gpus * replicas > MAX_GPUS:
+        raise Refused(f"{gpus * replicas} GPUs in all is more than MAX_GPUS ({MAX_GPUS})")
+    for v, rx, top, label in ((cpu, CPU_QTY, MAX_CPU, "CPU"), (memory, MEM_QTY, MAX_MEMORY, "Memory")):
+        if not isinstance(v, str) or not rx.match(v) or not 0 < workloads.qty(v) <= top:
+            raise Refused(f"{label} must be a quantity above 0 and within {'MAX_CPU' if label == 'CPU' else 'MAX_MEMORY'} (e.g. {'4 or 500m' if label == 'CPU' else '16Gi'})")
+    if command is not None and (not isinstance(command, list) or len(command) > 50
+                                or not all(isinstance(a, str) and len(a) <= 2000 for a in command)):
+        raise Refused("command is a list of up to 50 strings")
+    nodes = gpu.for_cluster(cluster, workloads.workloads(cluster))["nodes"]
+    if gpu_model:
+        if not gpus:
+            raise Refused("A GPU model without GPUs: set GPUs per pod")
+        if gpu_model not in {n["model"] for n in nodes}:
+            raise Refused(f"No node in {cluster} has {gpu_model} GPUs")
+    hours = _whole(max_hours, 1, MAX_JOB_HOURS, f"Max run time in hours (MAX_JOB_HOURS {MAX_JOB_HOURS})") if kind == "Job" else None
+    labels = {"app.kubernetes.io/name": name, "app.kubernetes.io/managed-by": "sre-dashboard"}
+    container = {"name": name, "image": image, **({"command": command} if command else {}),
+                 "resources": {"requests": {"cpu": cpu, "memory": memory}, "limits": {"cpu": cpu, "memory": memory, **({"nvidia.com/gpu": str(gpus)} if gpus else {})}},
+                 "securityContext": {"allowPrivilegeEscalation": False, "privileged": False}}
+    pod = {"containers": [container], "automountServiceAccountToken": False,
+           **({"tolerations": [{"key": "nvidia.com/gpu", "operator": "Exists", "effect": "NoSchedule"}]} if gpus else {}),
+           **({"nodeSelector": {"nvidia.com/gpu.product": gpu_model}} if gpu_model else {}),
+           **({"restartPolicy": "Never"} if kind == "Job" else {})}
+    template = {"metadata": {"labels": labels}, "spec": pod}
+    meta = {"name": name, "namespace": namespace, "labels": labels, "annotations": {"sre-dashboard/created-by": user or "unknown"}}
+    if repo is not None:
+        meta["annotations"]["sre-dashboard/built-from"] = f"{repo}@{ref}"
+    if kind == "Deployment":
+        body = {"apiVersion": "apps/v1", "kind": "Deployment", "metadata": meta,
+                "spec": {"replicas": replicas, "selector": {"matchLabels": {"app.kubernetes.io/name": name}}, "template": template}}
+    else:
+        body = {"apiVersion": "batch/v1", "kind": "Job", "metadata": meta,
+                "spec": {"backoffLimit": 2, "activeDeadlineSeconds": hours * 3600, "ttlSecondsAfterFinished": 3600, "template": template}}
+    cost = gpus * replicas * gpu.price(gpu_model) * gpu.HOURS_PER_MONTH if gpus else 0  # no model picked: the default price
+    what = f"{plural_(gpus * replicas, 'GPU')}, about ${cost:,.0f} a month while it runs" if gpus else "no GPUs"
+    after = (f". It stops after {hours}h and is deleted an hour after it finishes" if hours else
+             ". Scale it to 0 when you're done" + ("" if repo else ", or move it to your app's Git repo to keep it"))
+    if repo is not None:
+        b = builds.job(namespace, name, build_id, repo, ref, dockerfile, body, user)
+        kube.write(cluster, "POST", f"/apis/batch/v1/namespaces/{namespace}/jobs", b)
+        return (f"Building {repo}@{ref} as Job {namespace}/{b['metadata']['name']}: unit tests first, then the image. "
+                f"{kind} {name} ({what}) is created when it succeeds{after}")
+    kube.write(cluster, "POST", builds.PATHS[kind].format(namespace), body)
+    return f"Created {kind} {namespace}/{name} ({what}){after}"
+
+
+def plural_(n, word):
+    return f"{n} {word}{'' if n == 1 else 's'}"
+
+
 # action -> (kind of object it acts on, function)
 ACTIONS = {"restart": (None, restart), "scale": (None, scale), "delete-pod": ("Pod", delete_pod),
            "argo-sync": ("Application", argo_sync), "argo-rollback": ("Application", argo_rollback),
            "argo-refresh": ("Application", argo_refresh),
            "set-image": (None, set_image), "gitops-pr": (None, gitops_pr), "set-resources": (None, set_resources), "vpa": (None, vpa),
-           "autoscale": (None, autoscale), "autoscale-off": (None, autoscale_off)}
-PARAMS = ("replicas", "history_id", "prune", "hard", "image", "container", "run_as_non_root", "run_as_user", *FIELDS, "mode", "min_allowed", "max_allowed",
+           "autoscale": (None, autoscale), "autoscale-off": (None, autoscale_off), "create-workload": (None, create_workload)}
+PARAMS = ("replicas", "cpu", "memory", "gpus", "gpu_model", "command", "max_hours", "repo", "ref", "dockerfile", "history_id", "prune", "hard", "image", "container", "run_as_non_root", "run_as_user", *FIELDS, "mode", "min_allowed", "max_allowed",
           "min_replicas", "max_replicas", "cpu_percent", "memory_percent")
 
 

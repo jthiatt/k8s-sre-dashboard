@@ -313,6 +313,51 @@ def test_overview_lists_idle_gpus_and_empty_gpu_nodes(page, base_url, errors):
     expect(page).to_have_url(re.compile("#/gpu$"))
 
 
+@pytest.fixture
+def create_on(actions_on, monkeypatch):
+    from dashboard import actions
+    monkeypatch.setattr(actions, "CREATE", True)
+    return actions_on
+
+
+def test_new_workload_from_a_git_repo_needs_unit_tests(page, base_url, create_on):
+    """The repo is checked as you type; one without tests can't be submitted; one with them starts a build."""
+    go(page, base_url, "/gpu")
+    page.get_by_role("button", name="New workload…").click()
+    d = page.locator("dialog.confirm")
+    d.locator("#nw-cluster").select_option("staging")
+    d.locator("#nw-ns").fill("ml")
+    d.locator("#nw-name").fill("hello")
+    d.locator("#nw-repo").fill("https://github.com/acme/legacy-api")
+    expect(d.locator("#nw-pre")).to_contain_text("no test files found")
+    expect(d.get_by_role("button", name="Build and create")).to_be_disabled()
+    d.locator("#nw-repo").fill("https://github.com/acme/hello-api")
+    expect(d.locator("#nw-pre")).to_contain_text("1 test file, e.g. test_app.py")
+    expect(d.locator("#nw-summary")).to_contain_text("in GPUs")
+    d.get_by_role("button", name="Build and create").click()
+    expect(page.locator("#toast")).to_contain_text("unit tests first, then the image")
+    _, method, path, body = create_on[-1]
+    assert (method, path) == ("POST", "/apis/batch/v1/namespaces/ml/jobs") and body["metadata"]["labels"]["sre-dashboard/build"] == "true"
+    expect(page).to_have_url(re.compile(r"#/w/staging/ml/Job/build-hello-\d+$"))
+
+
+def test_new_workload_from_an_image_on_the_workloads_page(page, base_url, create_on):
+    go(page, base_url, "/workloads")
+    page.get_by_role("button", name="New workload…").click()
+    d = page.locator("dialog.confirm")
+    d.get_by_role("button", name="Image").click()
+    d.locator("#nw-cluster").select_option("staging")
+    d.locator("#nw-ns").fill("shop")
+    d.locator("#nw-kind").select_option("Deployment")
+    d.locator("#nw-name").fill("echo")
+    d.locator("#nw-image").fill("ghcr.io/acme/echo:1.0.0")
+    expect(d.locator("#nw-summary")).to_contain_text("No GPUs")
+    d.get_by_role("button", name="Create", exact=True).click()
+    expect(page.locator("#toast")).to_contain_text("Created Deployment shop/echo (no GPUs)")
+    _, method, path, body = create_on[-1]
+    assert (method, path) == ("POST", "/apis/apps/v1/namespaces/shop/deployments") and body["spec"]["template"]["spec"]["containers"][0]["image"] == "ghcr.io/acme/echo:1.0.0"
+
+
 def test_cost_window_and_trends(page, base_url, errors):
     go(page, base_url, "/cost")
     expect(page.locator("#view .head p")).to_contain_text("OpenCost over the last 7d")

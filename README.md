@@ -385,12 +385,59 @@ With `ACTIONS_ENABLED=true`, people [allowed to make changes](#sign-in-and-roles
 | VPA | same | | creates, changes the mode of, or removes the workload's VerticalPodAutoscaler |
 | Open fix PR | Argo CD-managed workload (workload page, Security) | | a pull request in the app's Git repo that changes the image; see [Fix pull requests](#fix-pull-requests) |
 | Terminal | a running pod (Pods tab) | `t` | a shell in the pod, with `TERMINAL_ENABLED` too; see [Terminal](#terminal) |
+| New workload | Workloads and GPUs pages | | a Deployment or Job from an image or a Git repo, with `CREATE_WORKLOADS_ENABLED` too; see [New workloads](#new-workloads) |
 
 Every action asks first, naming the cluster, namespace and object. On clusters matching `PROD_CONTEXT_PATTERN` you
 type the name to confirm (the API checks this too). Every attempt is written to the [audit log](#sign-in-and-roles).
 In a cluster, also apply [`deploy/rbac-actions.yaml`](deploy/rbac-actions.yaml): `patch` on workloads, their `scale`
 and Argo CD Applications, `delete` on pods, create/patch/delete on HPAs and VPAs, nothing else. Bind it per namespace
 with RoleBindings to limit where actions work. With the Helm chart, `--set actions.enabled=true` does both.
+
+### New workloads
+
+With `CREATE_WORKLOADS_ENABLED=true` as well as `ACTIONS_ENABLED` (chart: `actions.createWorkloads`), **New
+workload…** on the Workloads and GPUs pages creates a Deployment (keeps running) or a Job (runs to completion) in a
+namespace where you may make changes. Requests equal limits. GPUs are optional: ask for some and the pod gets the GPU
+taint's toleration, and a node selector if you pick a model. The dialog shows what it will cost before you create it,
+the free GPUs of each model, and warnings (more GPUs than are free, more than one node has). Guardrails:
+
+- **Jobs stop** after a time limit you pick (at most `MAX_JOB_HOURS`, 72) and are deleted an hour after they
+  finish, so a forgotten run can't hold a GPU for days.
+- **At most `MAX_GPUS`** (8) GPUs per workload, CPU and memory within `MAX_CPU` and `MAX_MEMORY`.
+- No privilege escalation, no ServiceAccount token, labelled `app.kubernetes.io/managed-by: sre-dashboard` and
+  annotated with who created it. The namespace's Pod Security level still applies.
+- Production clusters ask for the name typed, as every action does, and every attempt is audited.
+
+**From an image:** any image reference with a tag.
+
+**From a Git repo** (needs `BUILD_REGISTRY`): point it at a repo and a branch or tag. The repo must have:
+
+1. a `Dockerfile` or `Containerfile` (at the root, or a path you give),
+2. a stage named **`test`** that runs the unit tests (`FROM base AS test` then `RUN pytest`, `go test ./...`, ...),
+3. unit test files (`test_*.py`, `*_test.go`, `*.test.ts`, `*Test.java`, `*_spec.rb`, ...).
+
+For GitHub repos the dashboard checks these as you type and refuses a repo that fails them. For other Git hosts the
+build checks them. The build is a Job in the same namespace (`build-<name>-<id>`, with its logs on the Workloads
+page). It clones the branch, builds the `test` stage with [Kaniko](https://github.com/GoogleContainerTools/kaniko)
+so the tests run, and stops there if any fail. Only then does it build the image and push it to
+`BUILD_REGISTRY/<namespace>/<name>:<id>`. When the build succeeds, the dashboard creates your Deployment or Job with
+that image (it checks every 15 seconds; a build that finished more than 10 minutes ago is left alone, so deleting
+the workload sticks). [sre-dashboard-demo-app](https://github.com/jthiatt/sre-dashboard-demo-app) is a repo to try:
+`main` passes, `failing-test` stops at the tests, `no-tests` is refused.
+
+| Variable | |
+|---|---|
+| `BUILD_REGISTRY` | where builds push (`ghcr.io/acme/builds`); unset turns Git builds off |
+| `BUILD_PULL_REGISTRY` | where nodes pull the same images from, if that differs |
+| `BUILD_PUSH_SECRET` | a `kubernetes.io/dockerconfigjson` Secret, in each namespace builds run in, for pushing |
+| `BUILD_INSECURE_REGISTRY` | `true` for a plain-HTTP registry |
+| `BUILD_IMAGE`, `BUILD_GIT_IMAGE` | Kaniko (a `-debug` image: the build script needs its shell) and git |
+| `BUILD_TIMEOUT_MINUTES` | `60` |
+
+Kaniko runs as root, without privileges. A namespace at Pod Security `restricted` rejects the build pod. Private
+repos aren't supported yet: the clone has no credentials. Creating needs `create` on deployments and jobs: the chart
+adds it with `actions.createWorkloads`; without the chart apply [`deploy/rbac-create.yaml`](deploy/rbac-create.yaml).
+What you create isn't in Git: move it to your app's repo to keep it.
 
 ### Terminal
 
