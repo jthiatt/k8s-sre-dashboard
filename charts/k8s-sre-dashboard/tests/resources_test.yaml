@@ -122,3 +122,33 @@ tests:
       - equal: {path: spec.ingressClassName, value: nginx}
       - equal: {path: "spec.rules[0].host", value: sre.example.com}
       - equal: {path: "metadata.annotations['nginx.ingress.kubernetes.io/auth-url']", value: https://auth.example.com/oauth2/auth}
+  - it: binds write access cluster-wide when no namespaces are listed
+    template: templates/rbac.yaml
+    set:
+      actions.enabled: true
+    asserts:
+      - hasDocuments: {count: 4}
+      - contains: {path: rules, content: {apiGroups: [argoproj.io], resources: [applications], verbs: [patch]}}
+        documentIndex: 2
+      - isKind: {of: ClusterRoleBinding}
+        documentIndex: 3
+  - it: binds write access only in the listed namespaces, and Applications only in Argo CD's
+    template: templates/rbac.yaml
+    set:
+      actions: {enabled: true, namespaces: [shop, data]}
+    asserts:
+      - hasDocuments: {count: 7}  # read role + binding, write role, 2 RoleBindings, argocd Role + RoleBinding
+      - notContains: {path: rules, content: {apiGroups: [argoproj.io], resources: [applications], verbs: [patch]}}
+        documentIndex: 2
+      - isKind: {of: RoleBinding}
+        documentIndex: 3
+      - equal: {path: metadata.namespace, value: shop}
+        documentIndex: 3
+      - equal: {path: roleRef.kind, value: ClusterRole}
+        documentIndex: 3
+      - equal: {path: metadata.namespace, value: data}
+        documentIndex: 4
+      - equal: {path: rules, value: [{apiGroups: [argoproj.io], resources: [applications], verbs: [patch]}]}
+        documentIndex: 5
+      - equal: {path: metadata.namespace, value: argocd}
+        documentIndex: 6
