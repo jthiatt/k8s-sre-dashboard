@@ -1,0 +1,21 @@
+suite: auth config maps
+templates:
+  - templates/auth-configmaps.yaml
+set:
+  clusterName: prod-us
+tests:
+  - it: writes the access policy as JSON
+    set:
+      access: {roles: {viewer: [view]}, bindings: [{role: admin, users: [ana@acme.io]}]}
+    documentIndex: 0
+    asserts:
+      - equal: {path: "data[\"access.json\"]", value: '{"bindings":[{"role":"admin","users":["ana@acme.io"]}],"roles":{"viewer":["view"]}}'}
+  - it: ships the password-only sign-in page for basic auth
+    set:
+      auth: {enabled: true, existingSecret: s, provider: htpasswd}
+    asserts:
+      - hasDocuments: {count: 1}
+      - matchRegex: {path: "data[\"sign_in.html\"]", pattern: 'action="\{\{\.ProxyPrefix\}\}/sign_in"'}
+  - it: renders nothing by default
+    asserts:
+      - hasDocuments: {count: 0}

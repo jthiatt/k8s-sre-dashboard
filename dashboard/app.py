@@ -57,12 +57,18 @@ def who():
     g.identity = auth.identity(request.headers)
     if g.identity is None and request.path.startswith("/api/"):
         return jsonify({"error": "not signed in", "sign_in": auth.SIGN_IN_URL}), 401
+    if request.path.startswith("/api/") and request.path != "/api/me" and not auth.can(g.identity, "view"):
+        return jsonify({"error": "no access: you have no role here"}), 403
 
 
 @app.get("/api/me")
 def api_me():
-    return jsonify({**g.identity, "auth_proxy": auth.AUTH_PROXY, "can_write": auth.can_write(g.identity),
-                    "actions": actions.ENABLED, "terminal": actions.ENABLED and terminal.ENABLED, "prod_pattern": actions.PROD.pattern, "explain": explain.ENABLED, "chat": explain.ENABLED and g.identity.get("user") is not None,
+    perms = auth.permissions(g.identity)
+    if "view" not in perms:  # once per page load: the UI shows "no access" and calls nothing else
+        auth.audit(g.identity, "sign-in", None, None, None, None, result="denied", message="no role")
+    return jsonify({**g.identity, "auth_proxy": auth.AUTH_PROXY, "sign_out": auth.SIGN_OUT_URL if auth.AUTH_PROXY else None,
+                    "permissions": sorted(perms), "roles": auth.roles(g.identity), "can_write": "actions" in perms,
+                    "actions": actions.ENABLED, "terminal": actions.ENABLED and terminal.ENABLED and "terminal" in perms, "prod_pattern": actions.PROD.pattern, "explain": explain.ENABLED, "chat": explain.ENABLED and g.identity.get("user") is not None,
                     "traffic": [c for c in kube.clusters() if hubble.enabled(c)]})
 
 

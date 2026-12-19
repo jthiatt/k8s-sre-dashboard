@@ -605,3 +605,19 @@ def test_terminal_on_prod_asks_for_the_pod_name(page, base_url, actions_on, monk
     page.locator("#tm-confirm").fill(pod["name"])
     page.locator("#tm-confirm").press("Enter")
     expect(page.locator("#tm-stat")).to_contain_text("Connected")
+
+
+def test_signed_in_without_a_role_sees_no_access_and_can_sign_out(page, base_url, monkeypatch):
+    from dashboard import auth
+    monkeypatch.setattr(auth, "AUTH_PROXY", True)
+    monkeypatch.setattr(auth, "POLICY", {"roles": {"admin": {"*"}}, "bindings": [
+        {"role": "admin", "users": {"ana@acme.io"}, "groups": set()}]})
+    page.set_extra_http_headers({"X-Forwarded-Email": "eve@acme.io"})
+    page.goto(base_url + "/#/workloads")
+    expect(page.get_by_role("heading", name="No access")).to_be_visible()
+    expect(page.locator("#view")).to_contain_text("signed in as eve@acme.io")
+    expect(page.locator("#sign-out")).to_have_attribute("href", "/oauth2/sign_out")
+    page.set_extra_http_headers({"X-Forwarded-Email": "ana@acme.io"})
+    page.reload()
+    expect(page.get_by_role("heading", name="No access")).to_have_count(0)
+    expect(page.locator("#user")).to_have_text("ana@acme.io")

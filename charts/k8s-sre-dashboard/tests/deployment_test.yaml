@@ -113,3 +113,47 @@ tests:
   - it: leaves actions off by default
     asserts:
       - notContains: {path: "spec.template.spec.containers[0].env", content: {name: ACTIONS_ENABLED, value: "true"}}
+  - it: with auth, puts oauth2-proxy in front and the dashboard on localhost only
+    set:
+      auth: {enabled: true, existingSecret: sre-auth, oidcIssuerUrl: "https://idp.acme.io", clientId: sre}
+    asserts:
+      - equal: {path: "spec.template.spec.containers[1].name", value: oauth2-proxy}
+      - equal: {path: "spec.template.spec.containers[1].ports[0]", value: {name: http, containerPort: 4180}}
+      - notExists: {path: "spec.template.spec.containers[0].ports"}
+      - contains: {path: "spec.template.spec.containers[0].env", content: {name: GUNICORN_CMD_ARGS, value: "--bind 127.0.0.1:8080"}}
+      - contains: {path: "spec.template.spec.containers[0].env", content: {name: AUTH_PROXY, value: "true"}}
+      - contains: {path: "spec.template.spec.containers[0].env", content: {name: AUTH_USER_HEADERS, value: "X-Forwarded-Email,X-Forwarded-User"}}
+      - exists: {path: "spec.template.spec.containers[0].livenessProbe.exec"}
+      - contains: {path: "spec.template.spec.containers[1].args", content: --upstream=http://127.0.0.1:8080}
+      - contains: {path: "spec.template.spec.containers[1].args", content: --provider=oidc}
+      - contains: {path: "spec.template.spec.containers[1].args", content: --oidc-issuer-url=https://idp.acme.io}
+      - contains: {path: "spec.template.spec.containers[1].args", content: "--skip-auth-route=GET=^/healthz$"}
+      - contains: {path: "spec.template.spec.containers[1].env", content: {name: OAUTH2_PROXY_CLIENT_SECRET, valueFrom: {secretKeyRef: {name: sre-auth, key: client-secret}}}}
+  - it: with basic auth, mounts the htpasswd file and the password-only sign-in page
+    set:
+      auth: {enabled: true, existingSecret: sre-auth, provider: htpasswd, htpasswdGroups: [sre]}
+    asserts:
+      - contains: {path: "spec.template.spec.containers[1].args", content: --htpasswd-file=/etc/oauth2-proxy/htpasswd}
+      - contains: {path: "spec.template.spec.containers[1].args", content: --htpasswd-user-group=sre}
+      - notContains: {path: "spec.template.spec.containers[1].env", content: {name: OAUTH2_PROXY_CLIENT_SECRET, valueFrom: {secretKeyRef: {name: sre-auth, key: client-secret}}}}
+      - contains: {path: "spec.template.spec.volumes", content: {name: auth-templates, configMap: {name: RELEASE-NAME-k8s-sre-dashboard-sign-in}}}
+  - it: needs a secret and, for oidc, an issuer
+    set:
+      auth.enabled: true
+    asserts:
+      - failedTemplate: {errorPattern: "auth.existingSecret .* is required"}
+  - it: needs an issuer for oidc
+    set:
+      auth: {enabled: true, existingSecret: s}
+    asserts:
+      - failedTemplate: {errorPattern: "auth.oidcIssuerUrl is required"}
+  - it: mounts the access policy when there are bindings
+    set:
+      access.bindings: [{role: admin, groups: [sre-admins]}]
+    asserts:
+      - contains: {path: "spec.template.spec.containers[0].env", content: {name: ACCESS_POLICY, value: /etc/sre-dashboard/access.json}}
+      - exists: {path: "spec.template.metadata.annotations.checksum/access"}
+  - it: has no sidecar or policy by default
+    asserts:
+      - lengthEqual: {path: spec.template.spec.containers, count: 1}
+      - notContains: {path: "spec.template.spec.containers[0].env", content: {name: AUTH_PROXY, value: "true"}}

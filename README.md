@@ -132,8 +132,8 @@ for several clusters, run it on a laptop with your kubeconfig (above) or install
 Contexts that authenticate with an exec plugin (`aws eks get-token`, `gke-gcloud-auth-plugin`) need that CLI in the
 image, so on a laptop running it with `uv` is simpler.
 
-**The dashboard has no login of its own.** It can read every pod's logs, so put it behind your SSO and turn on
-[sign-in](#sign-in-and-audit), or keep it on localhost.
+**It can read every pod's logs**, so turn on [sign-in](#sign-in-and-roles) (the chart's `auth.enabled`) or keep it
+on localhost.
 
 ### What each section needs
 
@@ -168,9 +168,10 @@ image, so on a laptop running it with `uv` is simpler.
 | `SPLUNK_REALM`, `SPLUNK_API_TOKEN` | – | turns on Status; the other k8s-health status variables (`DETECTOR_MATCH`, `HISTORY_DAYS`, …) work too |
 | `LOG_MAX_STREAMS` | `20` | most containers one merged log follows at once (one thread each) |
 | `AUTH_PROXY` | off | `true`: trust the auth proxy's user header; requests without it get 401 |
-| `AUTH_USER_HEADERS` / `AUTH_GROUPS_HEADERS` | `X-Forwarded-Email,X-Auth-Request-Email` / `X-Forwarded-Groups,X-Auth-Request-Groups` | first header present wins |
-| `AUTH_SIGN_IN_URL` | `/oauth2/start` | where the UI sends you when you're not signed in (`?rd=` is added) |
-| `WRITE_ALLOW` | everyone signed in | emails and groups allowed to make changes, comma-separated |
+| `AUTH_USER_HEADERS` / `AUTH_GROUPS_HEADERS` | `X-Forwarded-Email,X-Auth-Request-Email,X-Forwarded-User,X-Auth-Request-User` / `X-Forwarded-Groups,X-Auth-Request-Groups` | first header present wins |
+| `AUTH_SIGN_IN_URL` / `AUTH_SIGN_OUT_URL` | `/oauth2/start` / `/oauth2/sign_out` | where the UI sends you to sign in (`?rd=` is added) and out |
+| `ACCESS_POLICY` | – | JSON file of roles and bindings (see [Sign-in and roles](#sign-in-and-roles)) |
+| `WRITE_ALLOW` | everyone signed in | without `ACCESS_POLICY`: emails and groups allowed to make changes, comma-separated |
 | `ACTIONS_ENABLED` | off | `true`: restart, scale, delete pod, Argo CD sync and rollback (see [Actions](#actions)) |
 | `TERMINAL_ENABLED` | off | `true` (with `ACTIONS_ENABLED`): shells in running pods (see [Terminal](#terminal)) |
 | `TERMINAL_MAX_SESSIONS` | `10` | terminals open at once (each holds a server thread) |
@@ -190,28 +191,65 @@ A CronJob is **degraded** when its last finished run failed, or when it hasn't s
 usual interval (estimated from the gaps between its recent runs, plus 5 minutes). Its Jobs appear as runs on the
 CronJob, not as separate workloads. Batch pods only count toward cost while they're running.
 
-### Sign-in and audit
+### Sign-in and roles
 
-Put an auth proxy in front (oauth2-proxy, an ingress `auth-url`, Google IAP…) and set `AUTH_PROXY=true`. The
-dashboard then takes the user from the proxy's header, shows it in the top bar, refuses API calls without it, and
-writes a JSON line to stdout for every change someone tries (allowed or denied):
+Turn on `auth.enabled` in the Helm chart and an [oauth2-proxy](https://oauth2-proxy.github.io/oauth2-proxy/) sidecar
+becomes the only way in: the dashboard listens on localhost in the pod and the Service points at the proxy. It
+signs people in with a password (basic auth), OAuth (GitHub, Google, GitLab…) or any OIDC provider (Okta, Entra ID,
+Keycloak, Dex…), and the top bar shows who's signed in, with a **Sign out** link.
+
+```sh
+# basic auth: bcrypt password lines and a cookie secret
+htpasswd -nB ana > htpasswd
+kubectl create secret generic sre-auth --from-file=htpasswd --from-literal=cookie-secret=$(openssl rand -hex 16)
+```
+
+```yaml
+auth:
+  enabled: true
+  provider: htpasswd               # or oidc, github, google, ...
+  existingSecret: sre-auth         # cookie-secret, plus client-secret for OAuth/OIDC or htpasswd for basic auth
+  htpasswdGroups: [sre-admins]     # groups every htpasswd user is in
+  # provider: oidc
+  # oidcIssuerUrl: https://acme.okta.com
+  # clientId: sre-dashboard
+  # redirectUrl: https://sre.example.com/oauth2/callback
+  # extraArgs: [--scope=openid email profile groups]   # GitHub: --github-org=acme
+access:
+  bindings:
+    - {role: admin, groups: [sre-admins]}
+    - {role: admin, users: [ana@acme.io]}
+```
+
+**Roles.** Once someone is signed in, `access` decides what they may do. A role is a set of permissions: `view`
+(every page), `actions` (restart, scale, sync…; needs `actions.enabled`) and `terminal` (needs `actions.terminal`).
+`admin` is built in and may do everything. Bindings give a role to users (their email, or their htpasswd name) and
+to groups (as the IdP names them). You can add your own roles now, e.g. `roles: {viewer: [view]}`; finer-grained
+permissions will come later. Someone signed in with no role sees **No access**, and the denial is audited. Hover over
+the name in the top bar to see your groups, roles and permissions.
+
+Without `access.bindings`, everyone signed in may view and, if `WRITE_ALLOW` is unset or lists them or one of
+their groups, act. Without sign-in on a laptop, you are admin with your kubeconfig's permissions (audited as
+`local:<user>`). Without sign-in in a pod, everyone may view and nobody may act. Outside the chart, set
+`ACCESS_POLICY` to a JSON file shaped like `access`; a mistake in it (an unknown role or permission) stops the app
+at start.
+
+Every change someone tries, allowed or denied, and every refused sign-in, is a JSON line on stdout:
 
 ```json
 {"ts": "2026-12-05T21:40:31.286+00:00", "audit": true, "user": "ana@acme.io", "groups": ["sre"], "action": "restart",
  "cluster": "prod-us-east-1", "namespace": "shop", "kind": "Deployment", "name": "checkout", "result": "ok"}
 ```
 
-Who may change things: with `AUTH_PROXY`, signed-in users (or only `WRITE_ALLOW`); without it, on a laptop, you
-(audited as `local:<user>`, with your kubeconfig's permissions); without it in a pod, nobody.
-
-Only trust the header when the proxy is the only way in. Anyone who can reach the pod directly can send it, so
-limit the pod's ingress to your ingress controller with a NetworkPolicy. With the Helm chart and ingress-nginx:
+**Your own proxy instead.** If an ingress `auth-url`, Google IAP or another proxy already signs people in, set
+`AUTH_PROXY=true` and the dashboard takes the user from its headers (`AUTH_USER_HEADERS`, `AUTH_GROUPS_HEADERS`).
+Only do this when the proxy is the only way in: anyone who can reach the pod directly can send those headers. Limit
+the pod's ingress to your ingress controller with a NetworkPolicy. With ingress-nginx:
 
 ```yaml
 extraEnv:
   - {name: AUTH_PROXY, value: "true"}
   - {name: AUTH_SIGN_IN_URL, value: "https://auth.example.com/oauth2/start"}
-  - {name: WRITE_ALLOW, value: "sre@example.com"}       # a group, as your IdP names it
 ingress:
   enabled: true
   className: nginx
@@ -227,7 +265,7 @@ oauth2-proxy only sends groups with `--set-xauthrequest` and a provider that ret
 
 ### Actions
 
-With `ACTIONS_ENABLED=true`, people [allowed to make changes](#sign-in-and-audit) can act on what they're looking at:
+With `ACTIONS_ENABLED=true`, people [allowed to make changes](#sign-in-and-roles) can act on what they're looking at:
 
 | Action | Where | Key | Does |
 |---|---|---|---|
@@ -244,7 +282,7 @@ With `ACTIONS_ENABLED=true`, people [allowed to make changes](#sign-in-and-audit
 | Terminal | a running pod (Pods tab) | `t` | a shell in the pod, with `TERMINAL_ENABLED` too; see [Terminal](#terminal) |
 
 Every action asks first, naming the cluster, namespace and object. On clusters matching `PROD_CONTEXT_PATTERN` you
-type the name to confirm (the API checks this too). Every attempt is written to the [audit log](#sign-in-and-audit).
+type the name to confirm (the API checks this too). Every attempt is written to the [audit log](#sign-in-and-roles).
 In a cluster, also apply [`deploy/rbac-actions.yaml`](deploy/rbac-actions.yaml): `patch` on workloads, their `scale`
 and Argo CD Applications, `delete` on pods, create/patch/delete on HPAs and VPAs, nothing else. Bind it per namespace
 with RoleBindings to limit where actions work. With the Helm chart, `--set actions.enabled=true` does both.
@@ -260,7 +298,7 @@ annotation, else the first, is the default). An image without a shell (distroles
 
 It's off by default even with actions on: a shell can read whatever the pod mounts, Secrets included, and reach
 whatever the pod can. The same people who may make changes can open one, production clusters need the pod's name
-typed, and opening and closing (with how long it lasted) go to the [audit log](#sign-in-and-audit). What's typed
+typed, and opening and closing (with how long it lasted) go to the [audit log](#sign-in-and-roles). What's typed
 isn't logged, since it can hold passwords and tokens. Only the person who opened a terminal can type into it; it
 ends when the shell exits or the tab closes. In a cluster, also apply
 [`deploy/rbac-terminal.yaml`](deploy/rbac-terminal.yaml) (`pods/exec`); with the Helm chart,

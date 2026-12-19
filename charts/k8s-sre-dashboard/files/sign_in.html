@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sign in · SRE Dashboard</title>
+  <style>
+    body { font: 15px/1.4 system-ui, sans-serif; background: #0f1419; color: #e6e6e6; display: grid; place-items: center; min-height: 100vh; margin: 0; }
+    form { background: #1a2129; padding: 2rem; border-radius: 8px; width: 18rem; display: grid; gap: .75rem; }
+    h1 { font-size: 1.2rem; margin: 0 0 .5rem; }
+    input, button { font: inherit; padding: .5rem .6rem; border-radius: 4px; border: 1px solid #39424d; background: #0f1419; color: inherit; }
+    button { background: #3b82f6; border: 0; color: #fff; cursor: pointer; }
+    .err { color: #f87171; margin: 0; }
+  </style>
+</head>
+<body>
+  <form method="POST" action="{{.ProxyPrefix}}/sign_in">
+    <h1>SRE Dashboard</h1>
+    <input type="hidden" name="rd" value="{{.Redirect}}">
+    {{- if .StatusCode }}{{ if ne .StatusCode 403 }}<p class="err">Sign-in failed ({{.StatusCode}}).</p>{{ end }}{{ end }}
+    <input name="username" placeholder="Username" autocomplete="username" autofocus required>
+    <input name="password" type="password" placeholder="Password" autocomplete="current-password" required>
+    <button>Sign in</button>
+  </form>
+</body>
+</html>
