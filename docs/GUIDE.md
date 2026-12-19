@@ -82,7 +82,7 @@ on localhost.
 | `SPLUNK_REALM`, `SPLUNK_API_TOKEN` | – | turns on Status; the other k8s-health status variables (`DETECTOR_MATCH`, `HISTORY_DAYS`, …) work too |
 | `LOG_MAX_STREAMS` | `20` | most containers one merged log follows at once (one thread each) |
 | `AUTH_PROXY` | off | `true`: trust the auth proxy's user header; requests without it get 401 |
-| `AUTH_USER_HEADERS` / `AUTH_GROUPS_HEADERS` | `X-Forwarded-Email,X-Auth-Request-Email,X-Forwarded-User,X-Auth-Request-User` / `X-Forwarded-Groups,X-Auth-Request-Groups` | first header present wins |
+| `AUTH_USER_HEADERS` / `AUTH_GROUPS_HEADERS` | `X-Forwarded-*` or `X-Auth-Request-*` (Email, User, Groups), one family per request | the headers your proxy sets **and strips from the client's request**; first present wins. With the defaults, a request carrying both families is refused (one came from the client). Set them to exactly your proxy's headers; the chart does |
 | `AUTH_SIGN_IN_URL` / `AUTH_SIGN_OUT_URL` | `/oauth2/start` / `/oauth2/sign_out` | where the UI sends you to sign in (`?rd=` is added) and out |
 | `ACCESS_POLICY` | – | JSON file of roles and bindings (see [Sign-in and roles](#sign-in-and-roles)); editable on the Access page if the app can write it |
 | `LDAP_URL` (and `LDAP_*`) | – | look up groups in LDAP; see [Sign-in and roles](#sign-in-and-roles) and `dashboard/ldap.py` |
