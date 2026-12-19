@@ -1,6 +1,8 @@
 {{- $secret := include "sre.secretName" . }}
 {{- $rb := .Values.runbooks }}
 {{- $auth := .Values.auth }}
+{{- $ldap := .Values.ldap }}
+{{- if and $ldap.enabled (not $ldap.url) }}{{ fail "ldap.url is required when ldap.enabled is true" }}{{ end }}
 {{- if and $auth.enabled (not $auth.existingSecret) }}{{ fail "auth.existingSecret (cookie-secret, client-secret, htpasswd) is required when auth.enabled is true" }}{{ end }}
 {{- if and $auth.enabled (eq $auth.provider "oidc") (not $auth.oidcIssuerUrl) }}{{ fail "auth.oidcIssuerUrl is required with auth.provider oidc" }}{{ end }}
 {{- if and $rb.gitSync.enabled (not $rb.gitSync.repo) }}{{ fail "runbooks.gitSync.repo is required when runbooks.gitSync.enabled is true" }}{{ end }}
@@ -56,6 +58,29 @@ spec:
             - {name: AUTH_USER_HEADERS, value: "X-Forwarded-Email,X-Forwarded-User"}
             - {name: AUTH_GROUPS_HEADERS, value: X-Forwarded-Groups}
             {{- end }}
+            {{- if $ldap.enabled }}
+            - {name: LDAP_URL, value: {{ $ldap.url | quote }}}
+            - {name: LDAP_USER_BASE, value: {{ required "ldap.userBase is required" $ldap.userBase | quote }}}
+            - {name: LDAP_USER_FILTER, value: {{ $ldap.userFilter | default "(|(mail={user})(uid={user})(sAMAccountName={local}))" | quote }}}
+            - {name: LDAP_CACHE_SECONDS, value: {{ $ldap.cacheSeconds | default 300 | quote }}}
+            {{- with $ldap.bindDN }}
+            - {name: LDAP_BIND_DN, value: {{ . | quote }}}
+            {{- end }}
+            {{- with $ldap.existingSecret }}
+            - name: LDAP_BIND_PASSWORD
+              valueFrom: {secretKeyRef: {name: {{ . }}, key: bind-password}}
+            {{- end }}
+            {{- with $ldap.groupBase }}
+            - {name: LDAP_GROUP_BASE, value: {{ . | quote }}}
+            - {name: LDAP_GROUP_FILTER, value: {{ $ldap.groupFilter | default "(|(member={dn})(uniqueMember={dn})(memberUid={uid}))" | quote }}}
+            {{- end }}
+            {{- if $ldap.startTLS }}
+            - {name: LDAP_START_TLS, value: "true"}
+            {{- end }}
+            {{- if $ldap.caConfigMap }}
+            - {name: LDAP_CA_FILE, value: /etc/ldap-ca/ca.crt}
+            {{- end }}
+            {{- end }}
             {{- if .Values.access.editable }}
             - {name: ACCESS_POLICY_CONFIGMAP, value: {{ printf "%s/%s-access" .Release.Namespace (include "sre.fullname" .) | quote }}}
             {{- else if .Values.access.bindings }}
@@ -104,6 +129,9 @@ spec:
             {{- end }}
             {{- if and .Values.access.bindings (not .Values.access.editable) }}
             - {name: access, mountPath: /etc/sre-dashboard, readOnly: true}
+            {{- end }}
+            {{- if and $ldap.enabled $ldap.caConfigMap }}
+            - {name: ldap-ca, mountPath: /etc/ldap-ca, readOnly: true}
             {{- end }}
         {{- if $auth.enabled }}
         - name: oauth2-proxy
@@ -187,6 +215,10 @@ spec:
         {{- end }}
         {{- if $rb.gitSync.enabled }}
         - {name: runbooks-git, emptyDir: {}}
+        {{- end }}
+        {{- if and $ldap.enabled $ldap.caConfigMap }}
+        - name: ldap-ca
+          configMap: {name: {{ $ldap.caConfigMap }}, items: [{key: ca.crt, path: ca.crt}]}
         {{- end }}
         {{- if and .Values.access.bindings (not .Values.access.editable) }}
         - name: access

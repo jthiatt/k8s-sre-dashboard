@@ -164,3 +164,20 @@ tests:
       - contains: {path: "spec.template.spec.containers[0].env", content: {name: ACCESS_POLICY_CONFIGMAP, value: "NAMESPACE/RELEASE-NAME-k8s-sre-dashboard-access"}}
       - notContains: {path: "spec.template.spec.containers[0].env", content: {name: ACCESS_POLICY, value: /etc/sre-dashboard/access.json}}
       - notExists: {path: "spec.template.metadata.annotations.checksum/access"}
+  - it: looks up groups in LDAP with a bind password from a Secret and a private CA
+    set:
+      ldap: {enabled: true, url: "ldaps://ldap.acme.io", bindDN: "cn=reader,dc=acme,dc=io", existingSecret: ldap, userBase: "ou=people,dc=acme,dc=io", groupBase: "ou=groups,dc=acme,dc=io", caConfigMap: acme-ca}
+    asserts:
+      - contains: {path: "spec.template.spec.containers[0].env", content: {name: LDAP_URL, value: "ldaps://ldap.acme.io"}}
+      - contains: {path: "spec.template.spec.containers[0].env", content: {name: LDAP_BIND_PASSWORD, valueFrom: {secretKeyRef: {name: ldap, key: bind-password}}}}
+      - contains: {path: "spec.template.spec.containers[0].env", content: {name: LDAP_GROUP_BASE, value: "ou=groups,dc=acme,dc=io"}}
+      - contains: {path: "spec.template.spec.containers[0].env", content: {name: LDAP_CA_FILE, value: /etc/ldap-ca/ca.crt}}
+      - contains: {path: "spec.template.spec.volumes", content: {name: ldap-ca, configMap: {name: acme-ca, items: [{key: ca.crt, path: ca.crt}]}}}
+  - it: needs an LDAP URL and user base
+    set:
+      ldap.enabled: true
+    asserts:
+      - failedTemplate: {errorPattern: "ldap.url is required"}
+  - it: leaves LDAP off by default
+    asserts:
+      - notContains: {path: "spec.template.spec.containers[0].env", content: {name: LDAP_URL, value: ""}}

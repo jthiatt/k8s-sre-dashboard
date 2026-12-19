@@ -90,10 +90,29 @@ auth:
     requests: {cpu: 10m, memory: 32Mi}
     limits: {memory: 128Mi}
 
+# -- Groups from LDAP (Active Directory, OpenLDAP, FreeIPA), added to the ones sign-in sends, so a binding can name
+# an LDAP group (ENG_DEVS) even with basic auth or GitHub sign-in. Looked up per user and cached.
+ldap:
+  enabled: false
+  url: ""                # ldaps://ldap.acme.io (or ldap://... with startTLS)
+  startTLS: false
+  bindDN: ""             # a read-only service account: cn=sre-dashboard,ou=services,dc=acme,dc=io
+  # -- Secret with bind-password.
+  existingSecret: ""
+  userBase: ""           # ou=people,dc=acme,dc=io
+  # -- {user}: who signed in (email or name); {local}: before the @
+  userFilter: "(|(mail={user})(uid={user})(sAMAccountName={local}))"
+  # -- Empty: the user's memberOf (AD; OpenLDAP's memberof overlay). Else search groups here with groupFilter.
+  groupBase: ""
+  groupFilter: "(|(member={dn})(uniqueMember={dn})(memberUid={uid}))"
+  # -- ConfigMap with ca.crt, for a private CA.
+  caConfigMap: ""
+  cacheSeconds: 300
+
 # -- Who may do what once signed in (ACCESS_POLICY). Roles are sets of permissions: view (workloads, logs, cost,
 # security, pipelines, traffic, chat), actions (restart, scale, ...; needs actions.enabled), terminal (needs
 # actions.terminal), status and runbooks. Built in: admin (everything), lead and developer (view, actions, terminal,
-# status, runbooks) and viewer (view, status, runbooks). teams name sets of namespaces and orgs sets of teams; a
+# status, runbooks), viewer (view, status, runbooks) and observer (status, runbooks: no namespaced objects). teams name sets of namespaces and orgs sets of teams; a
 # binding's teams or orgs add their namespaces (a lead, e.g. a staff engineer, is bound to a whole org). Bindings give a role to users (as the proxy names them: email, or
 # the htpasswd name) and groups; namespaces and/or clusters (patterns: prod-*) limit it to those (status and runbooks
 # are cluster-wide and stay whole). Signed-in

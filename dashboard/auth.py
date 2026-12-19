@@ -33,6 +33,8 @@ import sys
 from datetime import datetime, timezone
 from fnmatch import fnmatchcase
 
+from dashboard import ldap
+
 env_list = lambda name, default="": [x.strip() for x in os.environ.get(name, default).split(",") if x.strip()]
 
 AUTH_PROXY = os.environ.get("AUTH_PROXY", "").lower() in ("1", "true", "yes")
@@ -46,6 +48,8 @@ PERMISSIONS = ("view", "status", "runbooks", "actions", "terminal", "access")
 # about the cluster or the dashboard, not its objects: a binding's namespaces don't limit them
 CLUSTER_WIDE = {"status", "runbooks", "access"}
 BUILTIN_ROLES = {"admin": {"*"}, "developer": {"view", "actions", "terminal", "status", "runbooks"},
+                 # people who need the cluster's state but not its objects (managers, support, product)
+                 "observer": {"status", "runbooks"},
                  # a staff engineer or architect: a developer's permissions, bound to a whole org (every team in it)
                  "lead": {"view", "actions", "terminal", "status", "runbooks"},
                  "viewer": {"view", "status", "runbooks"}}
@@ -125,7 +129,8 @@ def identity(headers):
     if not user:
         return None
     groups = [g.strip() for h in GROUP_HEADERS for g in headers.get(h, "").split(",") if g.strip()]
-    return {"user": user, "groups": groups, "local": False}
+    from_ldap = ldap.groups(user)
+    return {"user": user, "groups": [*groups, *(x for x in from_ldap if x not in groups)], "local": False, "ldap_groups": from_ldap}
 
 
 def _bound(ident, policy=None):
