@@ -241,3 +241,14 @@ def test_runbooks_from_several_dirs_later_wins(tmp_path, monkeypatch):
     assert sorted(r["title"] for r in runbooks.search("")) == ["Nodes", "Our DNS"]
     assert runbooks.get("dns")["title"] == "Our DNS" and runbooks.get("nodes")["title"] == "Nodes"
     assert runbooks.get("../x") is None and runbooks.get("nope") is None
+
+
+def test_a_runbook_cannot_run_script_in_the_dashboard(tmp_path, monkeypatch):
+    """Runbooks come from repos, ConfigMaps and Helm values: their HTML must show as text, never run (#103)."""
+    from dashboard import runbooks
+    (tmp_path / "evil.md").write_text('# Evil\n\n<img src=x onerror="alert(1)">\n\n<script>alert(2)</script>\n\n'
+                                      '[click](javascript:alert(3)) and `kubectl -n <ns> get pods` | a | b |\n')
+    monkeypatch.setattr(runbooks, "RUNBOOKS_DIRS", [tmp_path])
+    html = runbooks.get("evil")["html"]
+    assert "<img" not in html and "<script" not in html and "href=\"javascript" not in html
+    assert "&lt;img src=x" in html and "&lt;script&gt;" in html and "&lt;ns&gt;" in html

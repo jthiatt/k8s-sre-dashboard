@@ -6,6 +6,10 @@
 {{- if and $ldap.enabled (not $ldap.url) }}{{ fail "ldap.url is required when ldap.enabled is true" }}{{ end }}
 {{- if and $auth.enabled (not $auth.existingSecret) }}{{ fail "auth.existingSecret (cookie-secret, client-secret, htpasswd) is required when auth.enabled is true" }}{{ end }}
 {{- if and $auth.enabled (eq $auth.provider "oidc") (not $auth.oidcIssuerUrl) }}{{ fail "auth.oidcIssuerUrl is required with auth.provider oidc" }}{{ end }}
+{{- $public := has $auth.provider (list "github" "google" "gitlab") }}
+{{- $restricted := false }}{{- range $auth.extraArgs }}{{- if regexMatch "^--(github-org|github-team|github-user|gitlab-group|google-group)=" . }}{{- $restricted = true }}{{- end }}{{- end }}
+{{- if and $auth.enabled $public (has "*" ($auth.emailDomains | default (list "*"))) (not $restricted) }}{{ fail (printf "auth.provider %s with auth.emailDomains \"*\" lets anyone with an account sign in: set auth.emailDomains, or restrict it in auth.extraArgs (--github-org=..., --gitlab-group=..., --google-group=...)" $auth.provider) }}{{ end }}
+{{- if and $auth.enabled .Values.actions.enabled (not .Values.access.bindings) (not .Values.access.editable) (not .Values.actions.writeAllow) }}{{ fail "actions.enabled with sign-in needs to know who may act: set access.bindings (or access.editable), or actions.writeAllow" }}{{ end }}
 {{- if and $rb.gitSync.enabled (not $rb.gitSync.repo) }}{{ fail "runbooks.gitSync.repo is required when runbooks.gitSync.enabled is true" }}{{ end }}
 apiVersion: apps/v1
 kind: Deployment
@@ -101,11 +105,16 @@ spec:
             - {name: RUNBOOKS_DIR, value: {{ include "sre.runbooksDir" . | quote }}}
             {{- if .Values.actions.enabled }}
             - {name: ACTIONS_ENABLED, value: "true"}
+            {{- with .Values.actions.writeAllow }}
+            - {name: WRITE_ALLOW, value: {{ join "," . | quote }}}
+            {{- end }}
             {{- if .Values.actions.terminal }}
             - {name: TERMINAL_ENABLED, value: "true"}
             {{- end }}
             {{- if .Values.actions.createWorkloads }}
             - {name: CREATE_WORKLOADS_ENABLED, value: "true"}
+            - name: BUILD_SIGNING_KEY
+              valueFrom: {secretKeyRef: {name: {{ include "sre.fullname" . }}-build, key: signing-key}}
             {{- $build := .Values.actions.build | default dict }}
             {{- with $build.registry }}
             - {name: BUILD_REGISTRY, value: {{ . | quote }}}
@@ -118,6 +127,12 @@ spec:
             {{- end }}
             {{- if $build.insecure }}
             - {name: BUILD_INSECURE_REGISTRY, value: "true"}
+            {{- end }}
+            {{- with $build.namespace }}
+            - {name: BUILD_NAMESPACE, value: {{ . | quote }}}
+            {{- end }}
+            {{- with $build.runtimeClass }}
+            - {name: BUILD_RUNTIME_CLASS, value: {{ . | quote }}}
             {{- end }}
             {{- end }}
             {{- end }}
@@ -169,7 +184,9 @@ spec:
             - --http-address=0.0.0.0:4180
             - --upstream=http://127.0.0.1:8080
             - --reverse-proxy=true  # behind the ingress: use its X-Forwarded-* for the callback URL
-            - --email-domain=*      # who may do what is the access policy's job
+            {{- range ($auth.emailDomains | default (list "*")) }}
+            - --email-domain={{ . }}  # who may sign in; what they may do is the access policy's job
+            {{- end }}
             - --skip-auth-route=GET=^/healthz$
             {{- if eq $auth.provider "htpasswd" }}
             - --htpasswd-file=/etc/oauth2-proxy/htpasswd
