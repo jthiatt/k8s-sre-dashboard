@@ -91,7 +91,9 @@ jobs:
           version: v4.3.0
       - run: helm lint charts/k8s-sre-dashboard --set clusterName=ci
       - name: Chart unit tests (helm-unittest, an image pinned by digest instead of an unverified plugin install)
-        run: docker run --rm -v "$PWD/charts/k8s-sre-dashboard:/apps" helmunittest/helm-unittest:4.3.0-1.2.1@sha256:fed74186027b67cbed51e5d8609a1decd5306d8d34815a25a2cc05fe6627ef38 .
+        run: |
+          chmod -R a+w charts/k8s-sre-dashboard/tests  # the image runs as its own user; it writes tests/__snapshot__
+          docker run --rm -v "$PWD/charts/k8s-sre-dashboard:/apps" helmunittest/helm-unittest:4.3.0-1.2.1@sha256:fed74186027b67cbed51e5d8609a1decd5306d8d34815a25a2cc05fe6627ef38 .
       - name: Render with every option on
         run: >
           helm template ci charts/k8s-sre-dashboard --set clusterName=ci
