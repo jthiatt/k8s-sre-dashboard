@@ -28,6 +28,13 @@ existingSecret: ""
 secretKeys:
   githubToken: github-token
   splunkApiToken: splunk-api-token
+  argocdToken: argocd-token
+
+# -- Argo CD's API, only for the "Differences from Git" on an app's page (the rest comes from the Application objects).
+# A read-only token of one local account (see the README), so people need no Argo CD accounts of their own.
+argocd:
+  url: ""     # http://argocd-server.argocd (or ctx=url,ctx2=url per cluster)
+  token: ""   # or put it in existingSecret under secretKeys.argocdToken
 
 runbooks:
   # -- Keep the runbooks built into the image (CoreDNS, CrashLoopBackOff, OOMKilled, ...).

@@ -588,13 +588,78 @@ views.pipelines = async () => {
   return { refresh: views.pipelines, cleanup: () => view.removeEventListener("refilter", t.render) };
 };
 
+// One Argo CD app, as Argo CD's own UI shows it: what it manages and how each object is, why it's out of sync
+// (the diff, with ARGOCD_URL), how the last sync went, and its events. So people don't need Argo CD accounts.
+const WORKLOAD_KINDS = ["Deployment", "StatefulSet", "DaemonSet", "CronJob", "Job"];
+const badRes = (r) => (r.sync !== "Synced" ? 2 : 0) + (r.health && !["Healthy", "Suspended"].includes(r.health) ? 1 : 0);
+
+function argoResources(p) {
+  const rows = [...p.resources].sort((a, b) => badRes(b) - badRes(a) || a.kind.localeCompare(b.kind) || a.name.localeCompare(b.name));
+  const counts = (k) => Object.entries(rows.reduce((m, r) => (r[k] && (m[r[k]] = (m[r[k]] || 0) + 1), m), {}));
+  return html`<section><h2>Resources <span class="sub">${plural(rows.length, "object")} · ${counts("sync").map(([s, n]) => html`${st(s, `${n} ${s}`)} `)}</span></h2>
+    <p class="sub">What the app manages in the cluster. Problems first.</p>
+    ${rows.length ? html`<div class="table-wrap"><table><thead><tr><th>Kind</th><th>Name</th><th class="opt">Namespace</th><th>Sync</th><th>Health</th></tr></thead><tbody>
+    ${rows.map((r) => html`<tr><td class="mono sub">${r.kind}</td>
+      <td>${WORKLOAD_KINDS.includes(r.kind) && r.namespace ? html`<a class="name" href="${wlHref({ ...r, cluster: p.cluster })}">${r.name}</a>` : html`<span class="name">${r.name}</span>`}
+        ${r.hook ? html` <span class="sub">hook</span>` : ""}</td>
+      <td class="opt mono sub">${r.namespace || "(cluster)"}</td>
+      <td>${st(r.sync)}${r.prune ? html`<div class="sub warn-text">not in Git: deleted by a sync with prune</div>` : ""}</td>
+      <td>${r.health ? st(r.health) : html`<span class="muted">–</span>`}${r.health_message ? html`<div class="sub">${r.health_message}</div>` : ""}</td></tr>`)}</tbody></table></div>`
+    : html`<p class="muted">Argo CD hasn't reported any objects yet.</p>`}</section>`;
+}
+
+function argoLastSync(p) {
+  const o = p.operation;
+  if (!o) return html`<section><h2>Last sync</h2><p class="muted">Never synced.</p></section>`;
+  const failed = o.resources.filter((r) => !["Synced", "Pruned"].includes(r.status));
+  return html`<section><h2>Last sync</h2>
+    <p>${st(o.phase === "Succeeded" ? "success" : o.phase === "Running" ? "in_progress" : "failure", o.phase)}
+      <span class="muted">${o.finished ? `${since(o.finished)} ago` : o.started ? `started ${since(o.started)} ago` : ""}${o.by ? ` · by ${o.by}` : ""}${o.revision ? html` · <span class="mono">${short(o.revision)}</span>` : ""}</span></p>
+    <p class="sub">${o.message}</p>
+    ${o.resources.length ? html`<details ${failed.length ? raw("open") : ""}><summary>${plural(o.resources.length, "object")}${failed.length ? `, ${failed.length} failed` : ""}</summary>
+      <ul class="plain">${[...failed, ...o.resources.filter((r) => !failed.includes(r))].map((r) => html`<li>${st(r.status === "Synced" || r.status === "Pruned" ? "success" : "failure", r.status)}
+        <span class="mono">${r.kind}/${r.name}</span>${r.hook ? html` <span class="sub">hook ${r.hook}</span>` : ""}<div class="sub">${r.message}</div></li>`)}</ul></details>` : ""}</section>`;
+}
+
+function argoDiffs(p, live) {
+  const head = html`<h2>Differences from Git</h2>`;
+  if (!live) return html`<section>${head}<p class="muted">Loading…</p></section>`;
+  if (!live.diff_configured) return p.sync === "Synced" ? "" : html`<section>${head}<p class="muted">Argo CD says it's out of sync. To see exactly what differs here, give the dashboard a read-only Argo CD token (<code>argocd.url</code> and <code>argocd.token</code>; see the README).</p></section>`;
+  if (live.diff_error) return html`<section>${head}<div class="banner err">${live.diff_error}</div></section>`;
+  if (!live.diffs.length) return p.sync === "Synced" ? "" : html`<section>${head}<p class="muted">Nothing differs that you can see.</p></section>`;
+  const color = (text) => text.split("\n").map((l) => html`<span class="${l.startsWith("+") && !l.startsWith("+++") ? "add" : l.startsWith("-") && !l.startsWith("---") ? "del" : l.startsWith("@@") ? "sub" : ""}">${l}</span>\n`);
+  return html`<section>${head}<p class="sub"><span class="del">−</span> what's running · <span class="add">+</span> what Git (as Argo CD renders it) wants. A sync makes the cluster match Git.</p>
+    ${live.diffs.map((x) => html`<h3 style="margin:1rem 0 .4rem"><span class="mono">${x.kind}/${x.name}</span> <span class="sub">${x.namespace} · ${{ added: "not in the cluster yet", removed: "not in Git: a sync with prune deletes it", changed: "changed" }[x.change]}</span></h3>
+      <pre class="diff">${color(x.diff)}</pre>`)}</section>`;
+}
+
+function argoEvents(live) {
+  if (!live) return "";
+  return html`<section><h2>Events</h2>${live.events.length ? html`<ul class="plain">${live.events.map((e) => html`<li>
+    ${e.type === "Warning" ? st("degraded", e.reason) : html`<strong>${e.reason}</strong>`} <span class="sub">${since(e.last)} ago${e.count > 1 ? ` · ×${e.count}` : ""}</span><div class="sub">${e.message}</div></li>`)}</ul>`
+    : html`<p class="muted">No recent events (Kubernetes keeps them for about an hour).</p>`}</section>`;
+}
+
 views.pipeline = async ([cluster, name]) => {
   const d = await api(`/api/pipelines?cluster=${enc(cluster)}`);
   const p = d.apps.find((a) => a.name === name);
   if (!p) throw new Error(`No Argo CD application ${name} in ${cluster}`);
-  draw(view, html`<div class="crumbs"><a href="#/pipelines">pipelines</a> / ${cluster}</div>
-    <div class="head"><div><h1 class="name">${name}</h1></div></div>${pipelinePanel(p)}`);
-  return {};
+  const t = { cluster: p.cluster, namespace: p.namespace, name: p.name, kind: "Application" };
+  let live = null;
+  const paint = () => draw(view, html`<div class="crumbs"><a href="#/pipelines">pipelines</a> / ${cluster}</div>
+    <div class="head"><div><h1 class="name">${name}</h1>
+      <p>${st(p.sync)} ${st(p.health)} <span class="muted">· ${p.project} · ${p.destination || "?"}${p.refreshed ? ` · compared with Git ${since(p.refreshed)} ago` : ""}</span></p></div>
+      ${canAct() ? html`<div class="filters">${actBtn("argo-refresh", t, "Refresh")} ${actBtn("argo-refresh", { ...t, hard: true }, "Hard refresh")}
+        ${actBtn("argo-sync", { ...t, auto_prune: p.auto_prune, prunable: p.resources.filter((r) => r.prune).length }, "Sync…")}</div>` : ""}</div>
+    ${p.conditions.map((c) => html`<div class="banner ${/Error/.test(c.type) ? "err" : ""}"><strong>${c.type}</strong> <span class="sub">${since(c.time)} ago</span><div class="mono sub">${c.message}</div></div>`)}
+    ${argoResources(p)}
+    ${argoDiffs(p, live)}
+    <div class="cols">${argoLastSync(p)}${argoEvents(live)}</div>
+    <h2 style="margin:1.5rem 0 .75rem">Delivery</h2>${pipelinePanel(p)}`);
+  paint();
+  api(`/api/pipelines/${enc(cluster)}/${enc(name)}/live`).then((x) => { live = x; if (location.hash.startsWith(`#/pipelines/${enc(cluster)}/`)) paint(); })
+    .catch((e) => { live = { events: [], diff_configured: true, diff_error: e.message }; paint(); });
+  return { refresh: () => views.pipeline([cluster, name]) };
 };
 
 views.status = async () => {
@@ -1457,10 +1522,10 @@ function toast(text, kind = "ok") {
 // Ask before acting, naming the cluster, namespace and object; prod-looking clusters need the name typed.
 function confirmAction(action, t) {
   const [verb, noun] = { restart: ["Restart", t.kind], scale: ["Scale", t.kind], "delete-pod": ["Delete", "pod"],
-    "argo-sync": ["Sync", "Argo CD app"], "argo-rollback": ["Roll back", "Argo CD app"], "set-image": ["Update image", `of ${t.kind}`], "gitops-pr": ["Open pull request", `for ${t.kind}`],
+    "argo-sync": ["Sync", "Argo CD app"], "argo-rollback": ["Roll back", "Argo CD app"], "argo-refresh": [t.hard ? "Hard refresh" : "Refresh", "Argo CD app"], "set-image": ["Update image", `of ${t.kind}`], "gitops-pr": ["Open pull request", `for ${t.kind}`],
     "set-resources": ["Resize", `${t.kind}`], autoscale: [t.hpa ? "Change autoscaler of" : "Autoscale", t.kind], "autoscale-off": ["Stop autoscaling", t.kind], vpa: [t.mode === "remove" ? "Remove VPA of" : "Set VPA for", t.kind] }[action];
   const cs = t.containers || [], oldImage = (cs.find((c) => c.name === t.container) || cs[0])?.image || t.old_image || t.images?.[0];
-  const typed = new RegExp(me.prod_pattern, "i").test(t.cluster);
+  const typed = action !== "argo-refresh" && new RegExp(me.prod_pattern, "i").test(t.cluster);
   const d = document.createElement("dialog");
   d.className = "confirm";
   draw(d, html`<form method="dialog">
@@ -1468,7 +1533,7 @@ function confirmAction(action, t) {
     <dl><dt>Cluster</dt><dd class="mono">${t.cluster}</dd><dt>Namespace</dt><dd class="mono">${t.namespace}</dd><dt>${noun.replace(/^(of|for) /, "")}</dt><dd class="mono">${t.name}</dd>
       ${action === "argo-rollback" ? html`<dt>To revision</dt><dd class="mono">${short(t.revision)}</dd>` : ""}</dl>
     <p class="sub">${{ restart: "Every pod is replaced, a few at a time, as in a rollout.", "delete-pod": "Its controller creates a replacement.",
-      "argo-sync": "Argo CD applies what's in Git now.", "argo-rollback": "Argo CD deploys this earlier revision until the next sync.", scale: "" }[action]}</p>
+      "argo-sync": "Argo CD applies what's in Git now.", "argo-refresh": `Argo CD compares the app with Git now instead of at its next poll${t.hard ? ", rendering the manifests again (after a Helm chart or plugin change)" : ""}. Nothing in the cluster changes.`, "argo-rollback": "Argo CD deploys this earlier revision until the next sync.", scale: "" }[action]}</p>
     ${action === "set-resources" ? html`
       <p class="sub">Container <span class="mono">${t.container}</span> · peak use ${fmtCpu(t.used?.cpu)} CPU, ${fmtMem(t.used?.mem)} memory</p>
       <div class="grid2">${[["cpu_request", "CPU request", "requests", "cpu", "250m"], ["cpu_limit", "CPU limit", "limits", "cpu", "none"],
@@ -1500,6 +1565,7 @@ function confirmAction(action, t) {
         <label class="field">Memory target % <span class="sub">optional</span> <input id="cf-memp" type="number" min="10" max="500" step="1" placeholder="none" value="${(t.hpa_prefill || t.hpa)?.metrics.find((m) => m.resource === "memory")?.target ?? ""}"></label></div>
       <p class="sub">Replicas are added when average use goes above the target and removed (slowly) when it falls below. Min 2 or more keeps it available during a rollout or node loss.</p>
       ${t.argo_app ? html`<p class="warn-text">Argo CD app ${t.argo_app} sets replicas too: remove spec.replicas from Git (or ignore it) so syncs don't fight the HPA.</p>` : ""}` : ""}
+    ${action === "argo-sync" && !t.auto_prune ? html`<label class="check"><input type="checkbox" id="cf-prune"> Prune: delete objects that are no longer in Git${t.prunable ? html` <strong>(${plural(t.prunable, "object")})</strong>` : ""}</label>` : ""}
     ${action === "autoscale-off" ? html`<p class="sub">Replicas stay at the current count until you scale them.</p>` : ""}
     ${action === "scale" ? html`<label class="field">Replicas <input id="cf-replicas" type="number" min="0" step="1" required value="${t.replicas ?? 1}"></label>` : ""}
     ${typed ? html`<label class="field">${t.cluster} looks like production. Type <code>${t.name}</code> to confirm <input id="cf-name" autocomplete="off" spellcheck="false" required></label>` : ""}
@@ -1561,6 +1627,7 @@ function confirmAction(action, t) {
         return [k, v === el.dataset.now ? null : v];  // unchanged: null leaves it; cleared: "" removes it
       })) : {}),
       ...(action === "vpa" ? { mode: $("#cf-mode", d)?.value || t.mode } : {}),
+      ...(action === "argo-sync" ? { prune: !!$("#cf-prune", d)?.checked } : {}), ...(action === "argo-refresh" ? { hard: !!t.hard } : {}),
       ...(action === "autoscale" ? Object.fromEntries([["min_replicas", "min"], ["max_replicas", "max"], ["cpu_percent", "cpu"], ["memory_percent", "memp"]]
         .map(([k, id]) => [k, $(`#cf-${id}`, d).value === "" ? null : Number($(`#cf-${id}`, d).value)])) : {}),
       ...(imgEl ? { image: imgEl.value.trim(), container: $("#cf-container", d)?.value || cs[0]?.name, run_as_non_root: $("#cf-nonroot", d)?.checked, old_image: $("#cf-old", d)?.textContent } : {}) } : null);
@@ -1707,7 +1774,7 @@ function proposalCard(p) {
   const el = document.createElement("div");
   el.className = "msg proposal";
   el.dataset.pid = p.id;
-  const verb = { restart: "Restart", scale: `Scale to ${p.replicas}`, "delete-pod": "Delete pod", "argo-sync": "Sync", "argo-rollback": `Roll back to history ${p.history_id}`, "set-image": "Update image of", "gitops-pr": "Open a fix PR for", "set-resources": "Resize", autoscale: `Autoscale (${p.min_replicas}–${p.max_replicas}${p.cpu_percent ? `, CPU ${p.cpu_percent}%` : ""}${p.memory_percent ? `, memory ${p.memory_percent}%` : ""})`, "autoscale-off": "Stop autoscaling", vpa: p.mode === "remove" ? "Remove the VPA of" : `Set a VPA (${p.mode}) for` }[p.action] || p.action;
+  const verb = { restart: "Restart", scale: `Scale to ${p.replicas}`, "delete-pod": "Delete pod", "argo-sync": p.prune ? "Sync (and prune)" : "Sync", "argo-refresh": p.hard ? "Hard refresh" : "Refresh", "argo-rollback": `Roll back to history ${p.history_id}`, "set-image": "Update image of", "gitops-pr": "Open a fix PR for", "set-resources": "Resize", autoscale: `Autoscale (${p.min_replicas}–${p.max_replicas}${p.cpu_percent ? `, CPU ${p.cpu_percent}%` : ""}${p.memory_percent ? `, memory ${p.memory_percent}%` : ""})`, "autoscale-off": "Stop autoscaling", vpa: p.mode === "remove" ? "Remove the VPA of" : `Set a VPA (${p.mode}) for` }[p.action] || p.action;
   draw(el, html`<h3>Proposed: ${verb} <span class="mono">${p.name}</span></h3>
     <p class="sub mono">${p.cluster} / ${p.namespace}</p>
     ${p.action === "set-resources" ? html`<p class="mono">${p.container || ""} ${["cpu_request", "cpu_limit", "mem_request", "mem_limit"].filter((k) => p[k] != null).map((k) => `${k.replace("_", " ").replace("mem", "memory")} ${p.current?.[k] || "none"} → ${p[k] || "none"}`).join(" · ")}</p>` : ""}

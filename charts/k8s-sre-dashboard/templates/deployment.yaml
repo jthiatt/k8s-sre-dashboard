@@ -1,7 +1,8 @@
 {{- $secret := include "sre.secretName" . }}
 {{- $rb := .Values.runbooks }}
 {{- $auth := .Values.auth }}
-{{- $ldap := .Values.ldap }}
+{{- $ldap := .Values.ldap | default dict }}
+{{- $argocd := .Values.argocd | default dict }}
 {{- if and $ldap.enabled (not $ldap.url) }}{{ fail "ldap.url is required when ldap.enabled is true" }}{{ end }}
 {{- if and $auth.enabled (not $auth.existingSecret) }}{{ fail "auth.existingSecret (cookie-secret, client-secret, htpasswd) is required when auth.enabled is true" }}{{ end }}
 {{- if and $auth.enabled (eq $auth.provider "oidc") (not $auth.oidcIssuerUrl) }}{{ fail "auth.oidcIssuerUrl is required with auth.provider oidc" }}{{ end }}
@@ -105,6 +106,11 @@ spec:
               valueFrom: {secretKeyRef: {name: {{ $secret }}, key: {{ .Values.secretKeys.githubToken }}, optional: true}}
             - name: SPLUNK_API_TOKEN
               valueFrom: {secretKeyRef: {name: {{ $secret }}, key: {{ .Values.secretKeys.splunkApiToken }}, optional: true}}
+            - name: ARGOCD_TOKEN
+              valueFrom: {secretKeyRef: {name: {{ $secret }}, key: {{ .Values.secretKeys.argocdToken | default "argocd-token" }}, optional: true}}
+            {{- end }}
+            {{- with $argocd.url }}
+            - {name: ARGOCD_URL, value: {{ . | quote }}}
             {{- end }}
             {{- with .Values.extraEnv }}{{ toYaml . | nindent 12 }}{{ end }}
           # gunicorn can take a while to boot on a busy node; don't let liveness kill it mid-start

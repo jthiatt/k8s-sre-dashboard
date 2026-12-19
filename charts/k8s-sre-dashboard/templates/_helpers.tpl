@@ -26,7 +26,7 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 
 {{/* The Secret the tokens come from: the user's, or the chart's when an inline token is set; empty if neither. */}}
 {{- define "sre.secretName" -}}
-{{- if .Values.existingSecret -}}{{ .Values.existingSecret }}{{- else if or .Values.github.token .Values.splunk.apiToken -}}{{ include "sre.fullname" . }}{{- end -}}
+{{- if .Values.existingSecret -}}{{ .Values.existingSecret }}{{- else if or .Values.github.token .Values.splunk.apiToken (.Values.argocd | default dict).token -}}{{ include "sre.fullname" . }}{{- end -}}
 {{- end -}}
 
 {{/* RUNBOOKS_DIR: built-in, then ConfigMap, then git-sync; later directories win on the same file name. */}}

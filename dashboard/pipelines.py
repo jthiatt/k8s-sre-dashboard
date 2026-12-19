@@ -38,12 +38,27 @@ def parse_app(cluster, app):
         "revision": (st.get("sync") or {}).get("revision"),
         "health": (st.get("health") or {}).get("status", "Unknown"),
         "operation": {"phase": op.get("phase"), "message": op.get("message"), "finished": op.get("finishedAt"),
-                      "started": op.get("startedAt")} if op else None,
+                      "started": op.get("startedAt"), "revision": (op.get("syncResult") or {}).get("revision"),
+                      "by": ((op.get("operation") or {}).get("initiatedBy") or {}).get("username")
+                      or ("auto-sync" if ((op.get("operation") or {}).get("initiatedBy") or {}).get("automated") else None),
+                      "resources": [{"kind": r.get("kind"), "namespace": r.get("namespace"), "name": r.get("name"),
+                                     "status": r.get("status"), "message": r.get("message"), "hook": r.get("hookPhase")}
+                                    for r in (op.get("syncResult") or {}).get("resources") or []]} if op else None,
+        # what Argo CD's UI shows: each managed object's sync and health, and the app's errors and warnings
+        "resources": [{"group": r.get("group", ""), "kind": r.get("kind"), "namespace": r.get("namespace", ""),
+                       "name": r.get("name"), "sync": r.get("status", "Unknown"),
+                       "health": (r.get("health") or {}).get("status"), "health_message": (r.get("health") or {}).get("message"),
+                       "prune": bool(r.get("requiresPruning")), "hook": bool(r.get("hook"))}
+                      for r in st.get("resources") or []],
+        "conditions": [{"type": c.get("type"), "message": c.get("message"), "time": c.get("lastTransitionTime")}
+                       for c in st.get("conditions") or []],
+        "refreshed": st.get("reconciledAt"),
         "images": (st.get("summary") or {}).get("images") or [],
         "history": [{"revision": h.get("revision"), "deployed": h.get("deployedAt"), "id": h.get("id")}
                     for h in reversed(st.get("history") or [])][:10],
         "ci_repo": (md.get("annotations") or {}).get(CI_ANNOTATION) or github_repo(repo),
         "auto_sync": bool((spec.get("syncPolicy") or {}).get("automated")),
+        "auto_prune": bool(((spec.get("syncPolicy") or {}).get("automated") or {}).get("prune")),
     }
 
 

@@ -9,7 +9,7 @@ from urllib.parse import urlparse
 
 from flask import stream_with_context, Flask, Response, abort, g, jsonify, render_template, request
 
-from dashboard import access, actions, auth, chat, ldap, explain, gitops, hubble, resources, history, logs, misconfig, cost, kube, pipelines, runbooks, status, terminal, throttling, vulns, workloads
+from dashboard import access, actions, argocd, auth, chat, ldap, explain, gitops, hubble, resources, history, logs, misconfig, cost, kube, pipelines, runbooks, status, terminal, throttling, vulns, workloads
 
 app = Flask(__name__)
 pool = ThreadPoolExecutor(max_workers=16)
@@ -467,6 +467,30 @@ def api_pipelines():
                                          if sc is None or a["destination"] and auth.allows(sc, c, a["destination"])],
                               request.args.get("cluster"))
     return jsonify({"apps": out, "errors": errors, "github_token": bool(pipelines.GITHUB_TOKEN) or kube.DEMO})
+
+
+@app.get("/api/pipelines/<cluster>/<name>/live")
+def api_pipeline_live(cluster, name):
+    """For one app's page, on demand: its events and (with ARGOCD_URL) what differs from Git."""
+    need("view")
+    if cluster not in kube.clusters():
+        abort(404)
+    sc = auth.scope(g.identity)
+    app_ = next((a for a in pipelines.apps(cluster) if a["name"] == name), None)
+    if not app_ or not (sc is None or app_["destination"] and auth.allows(sc, cluster, app_["destination"])):
+        abort(Response(json.dumps({"error": f"No Argo CD application {name} in {cluster} that you can see."}), 404, mimetype="application/json"))
+    evs = [{"type": e.get("type"), "reason": e.get("reason"), "message": e.get("message"), "count": e.get("count") or 1,
+            "last": e.get("lastTimestamp") or e.get("eventTime") or e["metadata"].get("creationTimestamp")}
+           for e in kube.items(cluster, f"/api/v1/namespaces/{app_['namespace']}/events")
+           if (e.get("involvedObject") or {}).get("kind") == "Application" and e["involvedObject"].get("name") == name]
+    out = {"events": sorted(evs, key=lambda e: e["last"] or "", reverse=True)[:30], "diffs": None, "diff_error": None,
+           "diff_configured": argocd.configured(cluster)}
+    if out["diff_configured"]:
+        try:  # cluster-scoped objects (""): only for people who see everything
+            out["diffs"] = argocd.diffs(cluster, app_, lambda ns: sc is None or bool(ns) and auth.allows(sc, cluster, ns))
+        except Exception as e:
+            out["diff_error"] = f"Argo CD API: {type(e).__name__}: {e}"[:300]
+    return jsonify(out)
 
 
 @app.get("/api/status")

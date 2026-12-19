@@ -64,6 +64,11 @@ the workload's autoscalers.
 
 ![Pipelines: Argo CD apps, deploys and CI runs](docs/img/pipelines.png)
 
+An app's page stands in for Argo CD's UI (see [Argo CD without its UI](#argo-cd-without-its-ui)): what it manages,
+what's out of sync and why, the last sync and its errors, events, and refresh, sync (with prune) and rollback.
+
+![An Argo CD app: errors, resources, the diff from Git](docs/img/argo-app.png)
+
 **Status:** the [k8s-health](https://github.com/jthiatt/k8s-health) status page: each service's state and 30-day
 uptime per cluster, and recent incidents.
 
@@ -169,6 +174,7 @@ on localhost.
 | `TRAFFIC_MAX_STREAMS` | `20` | live Traffic streams open at once (each holds a relay connection) |
 | `PROMETHEUS_URL` | – | Prometheus with cAdvisor metrics (`http://prometheus-server.monitoring`), same per-cluster form |
 | `HISTORY_CACHE_SECONDS` | `600` | how long OpenCost/Prometheus results are reused |
+| `ARGOCD_URL`, `ARGOCD_TOKEN` | – | Argo CD's API and a read-only token, for diffs on an app's page (same per-cluster form as `PROMETHEUS_URL`) |
 | `GITHUB_TOKEN` | – | read access to Actions on your repos; without it, public repos only at 60 requests/hour |
 | `SPLUNK_REALM`, `SPLUNK_API_TOKEN` | – | turns on Status; the other k8s-health status variables (`DETECTOR_MATCH`, `HISTORY_DAYS`, …) work too |
 | `LOG_MAX_STREAMS` | `20` | most containers one merged log follows at once (one thread each) |
@@ -455,6 +461,40 @@ are. Autoscale is refused when a container has no request for the metric (utiliz
 a VPA in Auto or Recreate mode. For an Argo CD app it reminds you to drop `spec.replicas` from Git (or ignore it), so a
 sync doesn't fight the HPA. Scale still works on an autoscaled workload, but warns that the HPA will change it back.
 The chat can propose autoscale, e.g. a higher max for an HPA stuck at its limit.
+
+### Argo CD without its UI
+
+Everyone works with Argo CD through the dashboard, with the roles above, so nobody needs an Argo CD account or Argo
+CD RBAC of their own: a developer sees and syncs the apps that deploy to their namespaces, a viewer only sees them.
+An app's page (Pipelines, then the app) shows:
+
+- **Resources:** every object the app manages, its sync status and health (with Argo CD's message), problems first.
+  Objects no longer in Git are marked; workloads link to their page (pods, logs, events).
+- **Errors:** the app's conditions (`SyncError`, `ComparisonError`, ...) and the **last sync**: who started it,
+  the revision, and each object's result, failures first.
+- **Differences from Git**, per object, as Argo CD's Diff tab shows them (Secret values are never shown).
+- **Events**, and the existing deploy history, CI runs and fix PRs.
+- **Refresh** (compare with Git now) and **Hard refresh** (render the manifests again), which don't need a typed name
+  in production because they change nothing; **Sync**, optionally pruning what's no longer in Git; **Roll back**.
+  All are checked against the namespace the app deploys to, and audited.
+
+Everything but the diff comes from the Application objects, which the dashboard already reads. The diff needs
+Argo CD's API, because only Argo CD renders Git into manifests. Give it one read-only account, once:
+
+```sh
+kubectl -n argocd patch cm argocd-cm --type merge -p '{"data":{"accounts.sre-dashboard":"apiKey"}}'
+kubectl -n argocd patch cm argocd-rbac-cm --type merge -p '{"data":{"policy.csv":"g, sre-dashboard, role:readonly\n"}}'
+argocd account generate-token --account sre-dashboard   # into your Secret as argocd-token
+```
+
+```yaml
+argocd:
+  url: http://argocd-server.argocd   # in-cluster; with server.insecure (TLS at the ingress), else its https URL
+existingSecret: sre-dashboard        # with argocd-token (or argocd.token, for a quick try)
+```
+
+Then the Argo CD UI can be left without an ingress, for admins only.
+If an existing `policy.csv` is set, add the `g, sre-dashboard, role:readonly` line to it instead of replacing it.
 
 ### Fix pull requests
 
