@@ -44,6 +44,7 @@ tests:
       - contains: {path: "spec.template.spec.containers[0].env", content: {name: CREATE_WORKLOADS_ENABLED, value: "true"}}
       - contains: {path: "spec.template.spec.containers[0].env", content: {name: BUILD_REGISTRY, value: registry.internal:5000}}
       - contains: {path: "spec.template.spec.containers[0].env", content: {name: BUILD_INSECURE_REGISTRY, value: "true"}}
+      - contains: {path: "spec.template.spec.containers[0].env", content: {name: BUILD_SIGNING_KEY, valueFrom: {secretKeyRef: {name: RELEASE-NAME-k8s-sre-dashboard-build, key: signing-key}}}}
       - notContains: {path: "spec.template.spec.containers[0].env", content: {name: BUILD_PUSH_SECRET}, any: true}
   - it: prices GPUs per model
     set:
@@ -165,6 +166,35 @@ tests:
       auth: {enabled: true, existingSecret: s}
     asserts:
       - failedTemplate: {errorPattern: "auth.oidcIssuerUrl is required"}
+  - it: refuses a public provider that admits any account
+    set:
+      auth: {enabled: true, existingSecret: s, provider: github, clientId: sre}
+    asserts:
+      - failedTemplate: {errorPattern: "lets anyone with an account sign in"}
+  - it: accepts a public provider restricted to an org or to email domains
+    set:
+      auth: {enabled: true, existingSecret: s, provider: github, clientId: sre, extraArgs: [--github-org=acme]}
+    asserts:
+      - contains: {path: "spec.template.spec.containers[1].args", content: --github-org=acme}
+  - it: passes the email domains to oauth2-proxy
+    set:
+      auth: {enabled: true, existingSecret: s, provider: google, clientId: sre, emailDomains: [acme.io, acme.dev]}
+    asserts:
+      - contains: {path: "spec.template.spec.containers[1].args", content: --email-domain=acme.io}
+      - contains: {path: "spec.template.spec.containers[1].args", content: --email-domain=acme.dev}
+      - notContains: {path: "spec.template.spec.containers[1].args", content: "--email-domain=*"}
+  - it: refuses actions with sign-in when nobody is named to act
+    set:
+      auth: {enabled: true, existingSecret: s, provider: htpasswd}
+      actions.enabled: true
+    asserts:
+      - failedTemplate: {errorPattern: "needs to know who may act"}
+  - it: passes writeAllow to the app
+    set:
+      auth: {enabled: true, existingSecret: s, provider: htpasswd}
+      actions: {enabled: true, writeAllow: [sre, boss@acme.io]}
+    asserts:
+      - contains: {path: "spec.template.spec.containers[0].env", content: {name: WRITE_ALLOW, value: "sre,boss@acme.io"}}
   - it: mounts the access policy when there are bindings
     set:
       access.bindings: [{role: admin, groups: [sre-admins]}]
@@ -213,3 +243,9 @@ tests:
       existingSecret: s
     asserts:
       - contains: {path: "spec.template.spec.containers[0].env", content: {name: ARGOCD_TOKEN, valueFrom: {secretKeyRef: {name: s, key: argocd-token, optional: true}}}}
+  - it: passes the build namespace and runtime class
+    set:
+      actions: {enabled: true, createWorkloads: true, build: {namespace: builds, runtimeClass: gvisor}}
+    asserts:
+      - contains: {path: "spec.template.spec.containers[0].env", content: {name: BUILD_NAMESPACE, value: builds}}
+      - contains: {path: "spec.template.spec.containers[0].env", content: {name: BUILD_RUNTIME_CLASS, value: gvisor}}
