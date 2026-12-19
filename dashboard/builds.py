@@ -6,19 +6,20 @@ GitHub (preflight), so you hear at once, and again in the build, so other Git ho
 
 The build is a Job in the workload's namespace, visible on the Workloads page with its logs:
   clone   git clone --depth 1 of the branch or tag
-  build   BuildKit (rootless, as user 1000) builds the `test` stage (the tests run; a failure stops here), then the
+  build   Podman (rootless, as user 1000) builds the `test` stage (the tests run; a failure stops here), then the
           image, pushed to BUILD_REGISTRY/<namespace>/<name>:<build id>. The second build reuses the first's layers.
+          vfs storage and chroot isolation: no /dev/fuse, no mounts, no privileged.
 When the Job succeeds, the dashboard creates the Deployment or Job you asked for with that image (checked every 15s;
 a build that finished more than 10 minutes ago is left alone, so deleting the workload sticks).
 
-Rootless BuildKit needs seccomp and AppArmor Unconfined (it creates its own user namespace, through newuidmap), so
+Rootless Podman needs seccomp and AppArmor Unconfined (it creates its own user namespace, through newuidmap), so
 Pod Security `baseline` and `restricted` reject the build pod: run builds where `privileged` is allowed.
 
 BUILD_REGISTRY           where builds push (`ghcr.io/acme/builds`, `registry.internal:5000`); unset: Git builds are off
 BUILD_PULL_REGISTRY      where nodes pull the same images from, if that differs (minikube: localhost:5000)
 BUILD_PUSH_SECRET        a kubernetes.io/dockerconfigjson Secret, in the workload's namespace, for pushing
 BUILD_INSECURE_REGISTRY  true for a plain-HTTP registry
-BUILD_IMAGE, BUILD_GIT_IMAGE  the BuildKit (a -rootless image) and git images"""
+BUILD_IMAGE, BUILD_GIT_IMAGE  the Podman (runs as its `podman` user, 1000) and git images"""
 import base64
 import json
 import os
@@ -33,7 +34,7 @@ REGISTRY = (os.environ.get("BUILD_REGISTRY") or "").rstrip("/")
 PULL = (os.environ.get("BUILD_PULL_REGISTRY") or REGISTRY).rstrip("/")
 PUSH_SECRET = os.environ.get("BUILD_PUSH_SECRET") or ""
 INSECURE = os.environ.get("BUILD_INSECURE_REGISTRY", "").lower() in ("1", "true", "yes")
-BUILDKIT = os.environ.get("BUILD_IMAGE") or "moby/buildkit:v0.35.2-rootless"
+PODMAN = os.environ.get("BUILD_IMAGE") or "quay.io/podman/stable:v6.2.1"
 GIT = os.environ.get("BUILD_GIT_IMAGE") or "alpine/git:v2.47.2"
 TIMEOUT_MINUTES = int(os.environ.get("BUILD_TIMEOUT_MINUTES") or 60)
 DEPLOY_WITHIN = 600  # seconds after a build finishes that its workload is still created
@@ -54,13 +55,12 @@ if [ -z "$F" ]; then for c in Dockerfile Containerfile; do if [ -f "$c" ]; then 
 if [ -z "$F" ] || [ ! -f "$F" ]; then echo "REFUSED: no Dockerfile or Containerfile${DOCKERFILE:+ at $DOCKERFILE}."; exit 2; fi
 if ! grep -qE "$TEST_STAGE" "$F"; then echo "REFUSED: $F has no stage named test. Add one that runs the unit tests: FROM base AS test, then RUN <your tests>."; exit 3; fi
 if ! find . -path ./.git -prune -o -type f -print | grep -qE "$TEST_FILES"; then echo "REFUSED: no unit test files in the repo (test_*.py, *_test.go, *.test.ts, *Test.java, ...)."; exit 3; fi
-export BUILDKITD_FLAGS=--oci-worker-no-process-sandbox
-build() { buildctl-daemonless.sh build --progress plain --frontend dockerfile.v0 --local context=/workspace \
-  --local dockerfile="$(dirname "$F")" --opt filename="$(basename "$F")" "$@"; }
+P="podman --storage-driver vfs"
 echo "== Unit tests: building stage test of $F =="
-build --opt target=test
+$P build --isolation chroot --target test -f "$F" .
 echo "== Tests passed. Building and pushing $DEST =="
-build --output "type=image,name=$DEST,push=true$PUSH_OPTS"
+$P build --isolation chroot -t "$DEST" -f "$F" .
+$P push --tls-verify="$TLS_VERIFY" "$DEST"
 echo "== Pushed $DEST =="
 '''
 
@@ -117,7 +117,7 @@ def job(namespace, name, build_id, repo, ref, dockerfile, workload, user):
     """The build Job, carrying the workload to create once it succeeds."""
     dest = f"{REGISTRY or 'registry.demo'}/{namespace}/{name}:{build_id}"
     env = {"REPO": repo, "REF": ref, "DOCKERFILE": dockerfile or "", "DEST": dest, "TEST_STAGE": TEST_STAGE, "TEST_FILES": TEST_FILES,
-           "PUSH_OPTS": ",registry.insecure=true" if INSECURE else ""}
+           "TLS_VERIFY": "false" if INSECURE else "true", **({"REGISTRY_AUTH_FILE": "/run/push/config.json"} if PUSH_SECRET else {})}
     env = [{"name": k, "value": v} for k, v in env.items()]
     secure = {"allowPrivilegeEscalation": False, "privileged": False}
     labels = {"sre-dashboard/build": "true", "sre-dashboard/for": name, "app.kubernetes.io/managed-by": "sre-dashboard"}
@@ -132,14 +132,14 @@ def job(namespace, name, build_id, repo, ref, dockerfile, workload, user):
                                              "command": ["sh", "-c", 'git clone --depth 1 --branch "$REF" -- "$REPO" /workspace && git -C /workspace log -1 --format="cloned %H %s"'],
                                              "volumeMounts": [{"name": "workspace", "mountPath": "/workspace"}]}],
                          # rootless: user 1000, no privileged; newuidmap needs privilege escalation and Unconfined profiles
-                         "containers": [{"name": "build", "image": BUILDKIT, "env": env, "command": ["sh", "-c", SCRIPT],
+                         "containers": [{"name": "build", "image": PODMAN, "env": env, "command": ["sh", "-c", SCRIPT],
                                          "securityContext": {"runAsUser": 1000, "runAsGroup": 1000, "privileged": False,
                                                              "seccompProfile": {"type": "Unconfined"}, "appArmorProfile": {"type": "Unconfined"}},
                                          "resources": {"requests": {"cpu": "500m", "memory": "1Gi"}, "limits": {"memory": "4Gi"}},
                                          "volumeMounts": [{"name": "workspace", "mountPath": "/workspace", "readOnly": True},
-                                                          {"name": "buildkit", "mountPath": "/home/user/.local/share/buildkit"},
-                                                          *([{"name": "push", "mountPath": "/home/user/.docker"}] if PUSH_SECRET else [])]}],
-                         "volumes": [{"name": "workspace", "emptyDir": {}}, {"name": "buildkit", "emptyDir": {}},
+                                                          {"name": "storage", "mountPath": "/home/podman/.local/share/containers"},
+                                                          *([{"name": "push", "mountPath": "/run/push", "readOnly": True}] if PUSH_SECRET else [])]}],
+                         "volumes": [{"name": "workspace", "emptyDir": {}}, {"name": "storage", "emptyDir": {}},
                                      *([{"name": "push", "secret": {"secretName": PUSH_SECRET, "items": [{"key": ".dockerconfigjson", "path": "config.json"}]}}] if PUSH_SECRET else [])]}}}}
 
 

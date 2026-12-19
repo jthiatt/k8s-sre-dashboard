@@ -115,9 +115,9 @@ def test_a_repo_with_tests_is_built_then_deployed(post, gh):
     assert env["REPO"] == REPO["repo"] and env["REF"] == "main" and env["DEST"] == f"registry.internal:5000/ml/train:{bid}"
     script = build["spec"]["template"]["spec"]["containers"][0]["command"][2]
     assert script == builds.SCRIPT and REPO["repo"] not in script  # user input only ever in env, never in the script
-    assert script.index("target=test") < script.index("push=true")
+    assert script.index("--target test") < script.index("push --tls-verify")
     ctr = build["spec"]["template"]["spec"]["containers"][0]
-    assert ctr["image"].startswith("moby/buildkit:") and ctr["securityContext"]["runAsUser"] == 1000 and not ctr["securityContext"]["privileged"]
+    assert ctr["image"].startswith("quay.io/podman/") and ctr["securityContext"]["runAsUser"] == 1000 and not ctr["securityContext"]["privileged"]
     w = json.loads(build["metadata"]["annotations"]["sre-dashboard/workload"])
     assert w["kind"] == "Deployment" and w["spec"]["template"]["spec"]["containers"][0]["image"] == f"localhost:5000/ml/train:{bid}"
     assert w["metadata"]["annotations"]["sre-dashboard/built-from"] == "https://github.com/acme/hello-api@main"
