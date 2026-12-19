@@ -72,6 +72,7 @@ def pod_summary(pod, usage):
         "ip": st.get("podIP"),
         "age": age_seconds(pod["metadata"].get("creationTimestamp")),
         "containers": [c["name"] for c in pod["spec"]["containers"]],
+        "gpu": gpus(pod["spec"]),
         "cpu": (u or {}).get("cpu", 0.0),
         "memory": (u or {}).get("memory", 0.0),
         "has_metrics": u is not None,  # metrics-server hasn't sampled a new pod for up to a minute
@@ -79,7 +80,7 @@ def pod_summary(pod, usage):
 
 
 def requests_limits(template_spec):
-    out = {"cpu_request": 0.0, "cpu_limit": 0.0, "mem_request": 0.0, "mem_limit": 0.0}
+    out = {"cpu_request": 0.0, "cpu_limit": 0.0, "mem_request": 0.0, "mem_limit": 0.0, "gpu": gpus(template_spec)}
     for c in template_spec.get("containers", []):
         r = c.get("resources") or {}
         req, lim = r.get("requests") or {}, r.get("limits") or {}
@@ -89,6 +90,13 @@ def requests_limits(template_spec):
         out["cpu_limit"] += qty(lim.get("cpu"))
         out["mem_limit"] += qty(lim.get("memory"))
     return out
+
+
+def gpus(spec):
+    """GPUs a pod spec asks for: any `<vendor>/gpu` extended resource (nvidia.com/gpu, amd.com/gpu). Extended
+    resources can't be overcommitted, so the limit is the request and each GPU is reserved whole."""
+    return sum(int(qty(v)) for c in spec.get("containers", [])
+               for k, v in ((c.get("resources") or {}).get("limits") or {}).items() if k.endswith("/gpu"))
 
 
 def health(desired, ready, pods):

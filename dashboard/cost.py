@@ -10,9 +10,20 @@ HEADROOM = float(os.environ.get("RIGHTSIZE_HEADROOM", "1.3"))  # suggested reque
 GIB = 2**30
 
 
-def workload_cost(w, h=None, window=None):
-    """Monthly cost. h: this workload's history (history.for_cluster) over `window`, if a source is configured."""
-    h = h or {}
+def workload_cost(w, h=None, window=None, g=None):
+    """Monthly cost. h: this workload's history (history.for_cluster) over `window`, if a source is configured.
+    g: its GPU summary (gpu.for_cluster), added on top."""
+    c = _cpu_mem_cost(w, h or {}, window)
+    if g:  # OpenCost's own GPU cost when it has one, else ours; idle from 24h utilization
+        oc_gpu = (h or {}).get("gpu_cost", 0) * HOURS_PER_MONTH / h["hours"] if (h or {}).get("hours") else 0
+        gpu_monthly = oc_gpu or g["monthly"]
+        gpu_idle = gpu_monthly * (1 - g["util_avg"]) if g["util_avg"] is not None else None
+        c.update(monthly=c["monthly"] - oc_gpu + gpu_monthly, gpu_monthly=gpu_monthly, gpu_idle_monthly=gpu_idle,
+                 idle_monthly=None if c["idle_monthly"] is None and gpu_idle is None else (c["idle_monthly"] or 0) + (gpu_idle or 0))
+    return c
+
+
+def _cpu_mem_cost(w, h, window):
     if h.get("hours"):  # OpenCost: real allocated cost over the window, as a monthly rate
         rate = HOURS_PER_MONTH / h["hours"]
         cpu_price = h["cpu_cost"] / h["cpu_core_hours"] if h["cpu_core_hours"] else CPU_HOURLY
@@ -51,8 +62,11 @@ def basis(w, h, window):
     return w["cpu"] / pods, w["memory"] / pods, "current usage (one metrics-server sample)"
 
 
-def recommendation(w, c, h=None, window=None):
-    """A rightsizing suggestion for over-requested workloads (per pod), or for ones with no requests at all."""
+def recommendation(w, c, h=None, window=None, g=None):
+    """A rightsizing suggestion for over-requested workloads (per pod), or for ones with no requests at all.
+    An idle or underused GPU comes first: it's the bigger bill."""
+    if g and g["level"]:
+        return {"kind": "gpu", "save_monthly": c["gpu_idle_monthly"], "text": g["text"]}
     h = h or {}
     pods = max(len(w["pods"]), 1)
     if not w["cpu_request"] and not w["mem_request"]:
@@ -81,17 +95,18 @@ def fmt_mem(b):
     return f"{round(b / 2**20)}Mi" if b < GIB else f"{b / GIB:.2g}Gi"
 
 
-def summarize(ws, hist=None):
+def summarize(ws, hist=None, gpus=None):
     """-> totals by cluster and namespace (with a cost trend when there's history), and the workloads by spend.
-    hist: {cluster: history.for_cluster(...)}."""
-    hist = hist or {}
+    hist: {cluster: history.for_cluster(...)}; gpus: {cluster: gpu.for_cluster(...)}."""
+    hist, gpus = hist or {}, gpus or {}
     rows, by_cluster, by_ns = [], {}, {}
     for w in ws:
         hc = hist.get(w["cluster"]) or {}
         h = (hc.get("workloads") or {}).get((w["namespace"], w["kind"], w["name"]))
-        c = workload_cost(w, h, hc.get("window"))
-        rows.append({**{k: w[k] for k in ("cluster", "namespace", "kind", "name", "cpu", "memory", "cpu_request", "mem_request")},
-                     **c, "recommendation": recommendation(w, c, h, hc.get("window"))})
+        g = (gpus.get(w["cluster"]) or {}).get("workloads", {}).get((w["namespace"], w["kind"], w["name"]))
+        c = workload_cost(w, h, hc.get("window"), g)
+        rows.append({**{k: w[k] for k in ("cluster", "namespace", "kind", "name", "cpu", "memory", "cpu_request", "mem_request", "gpu")},
+                     **c, "recommendation": recommendation(w, c, h, hc.get("window"), g)})
         for bucket, key in ((by_cluster, w["cluster"]), (by_ns, (w["cluster"], w["namespace"]))):
             b = bucket.setdefault(key, {"monthly": 0.0, "idle_monthly": 0.0})
             b["monthly"] += c["monthly"]
@@ -107,6 +122,8 @@ def summarize(ws, hist=None):
                         "steps": [p["start"] for p in v["trend"]]} for c, v in hist.items()},
         "total_monthly": sum(r["monthly"] for r in rows),
         "idle_monthly": sum(r["idle_monthly"] or 0 for r in rows),
+        "gpu_monthly": sum(r.get("gpu_monthly", 0) for r in rows),
+        "gpu_idle_monthly": sum(r.get("gpu_idle_monthly") or 0 for r in rows),
         "by_cluster": [{"cluster": k, **v} for k, v in sorted(by_cluster.items(), key=lambda kv: -kv[1]["monthly"])],
         "by_namespace": [{"cluster": k[0], "namespace": k[1], **v} for k, v in sorted(by_ns.items(), key=lambda kv: -kv[1]["monthly"])],
         "workloads": rows,

@@ -7,7 +7,7 @@ metadata:
   labels: {{- include "sre.labels" . | nindent 4 }}
 rules:
   - apiGroups: [""]
-    resources: [pods, pods/log, events]
+    resources: [pods, pods/log, events, nodes]
     verbs: [get, list]
   - apiGroups: [apps]
     resources: [deployments, statefulsets, daemonsets]

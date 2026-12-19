@@ -10,6 +10,9 @@ image:
 cost:
   cpuCoreHourly: "0.031611"
   memGbHourly: "0.004237"
+  # -- Price per GPU-hour, and per model (`A100=2.93,H100=4.10,T4=0.53`, matched against the node's GPU product label)
+  gpuHourly: "0.95"
+  gpuHourlyByModel: ""
   rightsizeHeadroom: "1.3"
 
 github:

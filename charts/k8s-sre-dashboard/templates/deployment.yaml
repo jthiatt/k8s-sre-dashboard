@@ -90,6 +90,10 @@ spec:
             - {name: CLUSTER_NAME, value: {{ required "clusterName is required" .Values.clusterName | quote }}}
             - {name: COST_CPU_CORE_HOURLY, value: {{ .Values.cost.cpuCoreHourly | quote }}}
             - {name: COST_MEM_GB_HOURLY, value: {{ .Values.cost.memGbHourly | quote }}}
+            - {name: COST_GPU_HOURLY, value: {{ .Values.cost.gpuHourly | default "0.95" | quote }}}
+            {{- with .Values.cost.gpuHourlyByModel }}
+            - {name: COST_GPU_HOURLY_BY_MODEL, value: {{ . | quote }}}
+            {{- end }}
             - {name: RIGHTSIZE_HEADROOM, value: {{ .Values.cost.rightsizeHeadroom | quote }}}
             - {name: RUNBOOKS_DIR, value: {{ include "sre.runbooksDir" . | quote }}}
             {{- if .Values.actions.enabled }}
