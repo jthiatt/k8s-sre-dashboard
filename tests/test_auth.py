@@ -341,3 +341,21 @@ def test_a_viewer_bound_to_an_org_reads_its_namespaces_only(proxy, tmp_path, mon
     body = {"cluster": "staging", "namespace": "shop", "kind": "Deployment", "name": "checkout"}
     assert c.post("/api/actions/restart", json=body, headers=who).status_code == 403
     assert c.post("/api/terminal", json={**body, "name": "checkout-1"}, headers=who).status_code == 403
+
+
+def test_a_change_is_also_an_event_on_the_object(monkeypatch):
+    """Audit outlives stdout and shows on the object's Events tab (#117)."""
+    from dashboard import kube
+    monkeypatch.setattr(kube, "DEMO", False)
+    posted = []
+    monkeypatch.setattr(kube, "write", lambda c, m, path, body=None, patch="merge": posted.append((c, m, path, body)))
+    e = auth.audit({"user": "ana@acme.io"}, "set-image", "prod", "shop", "Deployment", "checkout")
+    auth._event(e)  # what audit() starts in the background
+    c, m, path, body = posted[-1]
+    assert (c, m, path) == ("prod", "POST", "/api/v1/namespaces/shop/events")
+    assert body["involvedObject"] == {"kind": "Deployment", "name": "checkout", "namespace": "shop", "apiVersion": "apps/v1"}
+    assert body["reason"] == "SreDashboardSetImage" and body["type"] == "Normal" and body["message"] == "sre-dashboard: ana@acme.io set-image"
+    auth._event(auth.audit({"user": "dee"}, "scale", "prod", "data", "StatefulSet", "pg", result="denied", message="not in data"))
+    assert posted[-1][3]["type"] == "Warning" and posted[-1][3]["message"] == "sre-dashboard: dee scale (denied) - not in data"
+    monkeypatch.setattr(kube, "write", lambda *a, **k: (_ for _ in ()).throw(kube.ApiError(403, "forbidden")))
+    auth._event(e)  # best effort: no raise

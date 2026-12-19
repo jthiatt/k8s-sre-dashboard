@@ -12,3 +12,5 @@ def _no_build_loop(monkeypatch):
     """Tests that turn on builds would start the reconcile thread against the real kubeconfig."""
     from dashboard import builds
     monkeypatch.setattr(builds, "start", lambda: None)
+    from dashboard import auth
+    monkeypatch.setattr(auth, "AUDIT_EVENTS", False)  # tests that record kube.write see only the change itself
