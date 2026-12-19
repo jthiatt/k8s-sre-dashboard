@@ -598,8 +598,8 @@ views.gpu = async () => {
 // without GPUs: the cost before you click, and a time limit on Jobs.
 async function newWorkload(g, defaultGpus = 0) {
   g = g || await api("/api/gpu");
-  const known = (cache.clusters || []).map((c) => c.name);
-  const cl = (known.length ? known : Object.keys(g.models)).filter((c) => !state.cluster || c === state.cluster);
+  cache.clusters ||= await api("/api/clusters");
+  const cl = cache.clusters.filter((c) => !c.error && (!state.cluster || c.name === state.cluster)).map((c) => c.name);
   const d = document.createElement("dialog");
   d.className = "confirm";
   draw(d, html`<form method="dialog">

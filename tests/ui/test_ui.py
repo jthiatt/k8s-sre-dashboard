@@ -334,6 +334,8 @@ def test_new_workload_from_a_git_repo_needs_unit_tests(page, base_url, create_on
     d.locator("#nw-repo").fill("https://github.com/acme/hello-api")
     expect(d.locator("#nw-pre")).to_contain_text("1 test file, e.g. test_app.py")
     expect(d.locator("#nw-summary")).to_contain_text("in GPUs")
+    expect(d.locator("#nw-image")).to_be_hidden()
+    expect(d.locator("#nw-rep")).to_be_hidden()
     d.get_by_role("button", name="Build and create").click()
     expect(page.locator("#toast")).to_contain_text("unit tests first, then the image")
     _, method, path, body = create_on[-1]

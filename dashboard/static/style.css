@@ -360,6 +360,7 @@ kbd { border: 1px solid var(--rule); border-bottom-width: 2px; border-radius: 4p
 .btn.danger, dialog button.danger { color: #fff; background: #c9343b; border-color: #c9343b; }
 dialog.confirm h2 { overflow-wrap: anywhere; }
 dialog .field { display: block; margin: .75rem 0; }
+dialog .field[hidden] { display: none; }
 dialog .field input, dialog .field textarea, dialog .field select { display: block; box-sizing: border-box; width: 100%; margin-top: .35rem; padding: .45rem .6rem; font: inherit; font-family: var(--mono);
   background: var(--ink); color: var(--fg); border: 1px solid var(--rule); border-radius: 5px; }
 dialog .actions { display: flex; gap: .5rem; justify-content: flex-end; margin-top: 1rem; }
