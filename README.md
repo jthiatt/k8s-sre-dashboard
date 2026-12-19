@@ -216,11 +216,17 @@ auth:
   # redirectUrl: https://sre.example.com/oauth2/callback
   # extraArgs: [--scope=openid email profile groups]   # GitHub: --github-org=acme
 access:
+  teams:                           # a team's namespaces (patterns allowed)
+    shop: [shop, shop-*]
+    payments: [payments]
+  orgs:                            # an org's teams
+    commerce: [shop, payments]
   bindings:
     - {role: admin, groups: [sre-admins]}
     - {role: admin, users: [ana@acme.io]}
-    - {role: developer, groups: [team-shop], namespaces: [shop], clusters: [staging*]}
-    - {role: viewer, groups: [team-shop], namespaces: [shop], clusters: [prod-*]}
+    - {role: lead, groups: [commerce-architects], orgs: [commerce]}
+    - {role: developer, groups: [team-shop], teams: [shop], clusters: [staging*]}
+    - {role: viewer, groups: [team-shop], teams: [shop], clusters: [prod-*]}
 ```
 
 **Roles.** Once someone is signed in, `access` decides what they may do. A role is a set of permissions:
@@ -233,14 +239,25 @@ access:
 | `status` | the Status page | no: it's about the whole cluster |
 | `runbooks` | Runbooks | no |
 
-Three roles are built in: `admin` (everything), `developer` (`view`, `actions`, `terminal`, `status`, `runbooks`) and
-`viewer` (`view`, `status`, `runbooks`). Add your own, or redefine `developer` and `viewer`, under `roles`, e.g.
+Four roles are built in, from widest to narrowest:
+
+| Role | Permissions | Usually bound to |
+|---|---|---|
+| `admin` | everything | everywhere (SRE, platform) |
+| `lead` | `view`, `actions`, `terminal`, `status`, `runbooks` | an org: every namespace of every team in it (staff engineers, architects) |
+| `developer` | the same | a team's namespaces |
+| `viewer` | `view`, `status`, `runbooks` | anywhere read-only is enough, e.g. prod |
+
+`teams` name a team's namespaces and `orgs` name an org's teams, so bindings say `teams: [shop]` or `orgs: [commerce]`
+instead of listing namespaces, and a new namespace only has to be added to its team. Add your own roles, or redefine
+any but `admin`, under `roles`, e.g.
 `oncall: [status, runbooks]`. Bindings give a role to users (their email, or their htpasswd name) and to groups (as
 the IdP names them).
 
-A binding with `namespaces` and/or `clusters` (shell-style patterns: `prod-*`) limits its role to them. Bind
+A binding with `namespaces`, `teams`, `orgs` and/or `clusters` (shell-style patterns: `prod-*`) limits its role to
+them. Bind
 per environment, as above: the shop team develops in `shop` on staging and can only look at it in prod. A developer
-sees only their namespaces everywhere in the UI: workloads, logs, cost (cluster totals are their namespaces' sum),
+(or a lead) sees only their namespaces everywhere in the UI: workloads, logs, cost (cluster totals are their namespaces' sum),
 findings, the Argo CD apps that deploy there, and traffic. They can act and open shells only where their binding
 allows, and still read the cluster-wide Status and Runbooks pages. Chat (`c`) works too, scoped the same way: its tools
 list only their namespaces and refuse others, and a proposal is checked against their permissions when approved.

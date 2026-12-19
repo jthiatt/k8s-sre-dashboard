@@ -9,7 +9,7 @@ tests:
       access: {roles: {viewer: [view]}, bindings: [{role: admin, users: [ana@acme.io]}]}
     documentIndex: 0
     asserts:
-      - equal: {path: "data[\"access.json\"]", value: '{"bindings":[{"role":"admin","users":["ana@acme.io"]}],"roles":{"viewer":["view"]}}'}
+      - equal: {path: "data[\"access.json\"]", value: '{"bindings":[{"role":"admin","users":["ana@acme.io"]}],"orgs":{},"roles":{"viewer":["view"]},"teams":{}}'}
   - it: ships the password-only sign-in page for basic auth
     set:
       auth: {enabled: true, existingSecret: s, provider: htpasswd}
@@ -19,3 +19,9 @@ tests:
   - it: renders nothing by default
     asserts:
       - hasDocuments: {count: 0}
+  - it: passes teams and orgs through to the policy
+    set:
+      access: {teams: {shop: [shop]}, orgs: {commerce: [shop]}, bindings: [{role: lead, groups: [arch], orgs: [commerce]}]}
+    documentIndex: 0
+    asserts:
+      - equal: {path: "data[\"access.json\"]", value: '{"bindings":[{"groups":["arch"],"orgs":["commerce"],"role":"lead"}],"orgs":{"commerce":["shop"]},"roles":{},"teams":{"shop":["shop"]}}'}

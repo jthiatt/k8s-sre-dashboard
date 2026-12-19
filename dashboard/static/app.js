@@ -1489,7 +1489,9 @@ meReady.then((me) => {
   const el = $("#user");
   el.textContent = me.user.replace(/^local:/, "");
   el.title = `${me.local ? "Local session (your kubeconfig)" : `Signed in as ${me.user}`}${me.groups.length ? `\nGroups: ${me.groups.join(", ")}` : ""}`
-    + `${me.roles.length ? `\nRoles: ${me.roles.join(", ")}` : ""}\nMay: ${me.permissions.join(", ") || "nothing"}`
+    + `${me.roles.length ? `\nRoles: ${me.roles.join(", ")}` : ""}`
+    + `${me.orgs?.length ? `\nOrgs: ${me.orgs.join(", ")}` : ""}${me.teams?.length ? `\nTeams: ${me.teams.join(", ")}` : ""}`
+    + `\nMay: ${me.permissions.join(", ") || "nothing"}`
     + `${me.scope ? `\nIn: ${me.scope.map((s) => s.replace(/^\*\//, "").replace(/\/\*$/, " (all namespaces)")).join(", ")}` : ""}`;
   el.hidden = false;
   if (me.sign_out) { const out = $("#sign-out"); out.href = me.sign_out; out.hidden = false; }
