@@ -9,7 +9,7 @@ from urllib.parse import urlparse
 
 from flask import stream_with_context, Flask, Response, abort, g, jsonify, render_template, request
 
-from dashboard import access, actions, argocd, auth, chat, ldap, explain, gitops, hubble, resources, history, logs, misconfig, cost, kube, pipelines, runbooks, status, terminal, throttling, vulns, workloads
+from dashboard import access, actions, argocd, auth, chat, ldap, explain, gitops, gpu, hubble, resources, history, logs, misconfig, cost, kube, pipelines, runbooks, status, terminal, throttling, vulns, workloads
 
 app = Flask(__name__)
 pool = ThreadPoolExecutor(max_workers=16)
@@ -39,12 +39,14 @@ def enriched(cluster):
     hpas = resources.hpas(cluster)
     hist = cost_history(cluster, ws)
     thr = throttling.for_cluster(cluster, ws)
+    gpus = gpu.for_cluster(cluster, ws)["workloads"]
     rows = []
     for w in ws:
         h = hist["workloads"].get((w["namespace"], w["kind"], w["name"]))
+        gp = gpus.get((w["namespace"], w["kind"], w["name"]))
         rows.append({**{k: v for k, v in w.items() if k != "pods"}, "pod_count": len(w["pods"]),
                      "pods_brief": [{k: p[k] for k in ("name", "status", "containers")} for p in w["pods"]],
-                     "cost": cost.workload_cost(w, h, hist["window"]),
+                     "cost": cost.workload_cost(w, h, hist["window"], gp), "gpu_usage": gp,
                      "vulns": vulns.summary(reports.get((w["namespace"], w["kind"], w["name"]), [])),
                      "hpa": {k: h[k] for k in ("min", "max", "current", "at_max")} if (h := hpas.get((w["namespace"], w["kind"], w["name"]))) else None,
                      # None: no Prometheus (unknown); {} with a source: not throttled, or no CPU limit (cpu_limit tells which)
@@ -387,12 +389,13 @@ def api_workload(cluster, namespace, kind, name):
     argo = next((a for a in pipelines.apps(cluster) if a["name"] == app_name), None) if app_name else None
     hist = cost_history(cluster, workloads.workloads(cluster))
     h = hist["workloads"].get((namespace, kind, name))
-    c = cost.workload_cost(w, h, hist["window"])
+    gp = gpu.for_cluster(cluster, workloads.workloads(cluster))["workloads"].get((namespace, kind, name))
+    c = cost.workload_cost(w, h, hist["window"], gp)
     states = {p["status"] for p in w["pods"]} | {p["last_termination"] for p in w["pods"] if p["last_termination"]}
     if w["batch"]:  # a finished pod's Error isn't a crash loop; the Job's reason (BackoffLimitExceeded) picks the runbook
         runs = w["batch"].get("runs") or [w["batch"]]
         states = (states - {"Error", "Completed"}) | {r.get("reason") or r.get("state") for r in runs[:1]}
-    return jsonify({**w, "cost": c, "recommendation": cost.recommendation(w, c, h, hist["window"]),
+    return jsonify({**w, "cost": c, "recommendation": cost.recommendation(w, c, h, hist["window"], gp), "gpu_usage": gp,
                     "vuln_summary": vulns.summary(reports), "vuln_reports": reports,
                     "misconfig": audit, "exposed_secrets": misconfig.secrets(cluster).get((namespace, kind, name), []),
                     "events": workloads.events(cluster, namespace, name),
@@ -406,12 +409,30 @@ def api_cost():
     window = history.window_or_default(request.args.get("window"))
     rows, errors = per_cluster(workloads.workloads, request.args.get("cluster"))
     hist = {c: cost_history(c, [w for w in rows if w["cluster"] == c], window) for c in {w["cluster"] for w in rows}}
-    out = cost.summarize(visible(rows), hist)
+    gpus = {c: gpu.for_cluster(c, [w for w in rows if w["cluster"] == c]) for c in hist}
+    out = cost.summarize(visible(rows), hist, gpus)
     if auth.scope(g.identity) is not None:  # a cluster's trend is all of it: sum just the namespaces shown instead
         for b in out["by_cluster"]:
             trends = [n["trend"] for n in out["by_namespace"] if n["cluster"] == b["cluster"]]
             b["trend"] = [sum(t) for t in zip(*trends)] if trends else []
     return jsonify({**out, "window": window, "windows": list(history.WINDOWS), "errors": errors})
+
+
+@app.get("/api/gpu")
+def api_gpu():
+    """GPU workloads with utilization and cost; GPU nodes and their unallocated GPUs for whoever sees whole clusters."""
+    rows, errors = per_cluster(workloads.workloads, request.args.get("cluster"))
+    gpus = {c: gpu.for_cluster(c, [w for w in rows if w["cluster"] == c]) for c in {w["cluster"] for w in rows}}
+    out = []
+    for w in visible([w for w in rows if w["gpu"]]):
+        gp = gpus[w["cluster"]]["workloads"][(w["namespace"], w["kind"], w["name"])]
+        out.append({**{k: w[k] for k in ("cluster", "namespace", "kind", "name", "health", "health_reason", "desired", "ready", "gpu")}, **gp,
+                    "pods": [{k: p[k] for k in ("name", "node", "gpu", "status")} for p in w["pods"] if p["gpu"]]})
+    sc = auth.scope(g.identity)
+    nodes = None if sc is not None else [{"cluster": c, **n} for c, v in sorted(gpus.items()) for n in v["nodes"]]
+    return jsonify({"workloads": out, "nodes": nodes, "errors": errors, "thresholds": {"idle": gpu.IDLE, "low": gpu.LOW},
+                    "sources": {c: {"source": v["source"], "error": v["error"]} for c, v in gpus.items()},
+                    "prices": {"default": gpu.HOURLY, "by_model": dict(gpu.BY_MODEL)}})
 
 
 @app.get("/api/vulns")

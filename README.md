@@ -56,6 +56,11 @@ the workload's autoscalers.
 
 ![Cost: totals, by namespace and per workload](docs/img/cost.png)
 
+**GPUs:** what each GPU workload costs and how busy its GPUs are over 24 hours, idle notebooks first, plus GPU nodes
+nobody is using (see [GPUs](#gpus)).
+
+![GPUs: cost, utilization and idle spend per workload, and unallocated GPU nodes](docs/img/gpu.png)
+
 **Security:** Trivy Operator findings for an end-of-life nginx image, ranked by risk, with the fix that clears the most.
 
 ![Security: CVEs by workload and the most widespread CVEs](docs/img/security.png)
@@ -168,6 +173,8 @@ on localhost.
 | `HOST`, `PORT` | `127.0.0.1`, `8080` | dev server bind address; set `HOST=0.0.0.0` only behind auth |
 | `COST_CPU_CORE_HOURLY` | `0.031611` | your blended price per core-hour (default: OpenCost's) |
 | `COST_MEM_GB_HOURLY` | `0.004237` | price per GiB-hour |
+| `COST_GPU_HOURLY` | `0.95` | price per GPU-hour (default: OpenCost's) |
+| `COST_GPU_HOURLY_BY_MODEL` | – | per model, matched against the node's GPU product label: `A100=2.93,H100=4.10,T4=0.53` |
 | `RIGHTSIZE_HEADROOM` | `1.3` | suggested request = usage × this |
 | `OPENCOST_URL` | – | OpenCost's API (`http://opencost.opencost:9003`), or `context=url,context=url` for one per cluster |
 | `HUBBLE_RELAY_URL` | in a pod: `hubble-relay.kube-system.svc:80` | Hubble Relay's gRPC address (plaintext), same per-cluster form as `PROMETHEUS_URL` |
@@ -304,7 +311,7 @@ Bindings add up, and one without namespaces or clusters applies everywhere.
 Someone signed in with no role sees **No access**, and the denial is audited. Hover over the name in the top bar to
 see your groups, roles, permissions and namespaces.
 
-**The Access page** (`8`, for admins: the `access` permission, which only `admin` has unless a role of yours adds
+**The Access page** (`9`, for admins: the `access` permission, which only `admin` has unless a role of yours adds
 it) shows the policy and, with `access.editable: true` in the chart, edits it:
 
 ```yaml
@@ -448,6 +455,28 @@ minikube with the Docker driver) label only the pod's cgroup, so there the numbe
 Without Prometheus, throttling isn't measured, and the Resources tab falls back to an estimate (CPU use near the
 limit). The kubelet serves the same counters at `/metrics/cadvisor`, but reading them takes `nodes/proxy`, which is
 far more access than a read-only dashboard should have, so there's no fallback.
+
+### GPUs
+
+A pod that asks for a GPU (`nvidia.com/gpu`, `amd.com/gpu`) holds it whole, busy or not. A notebook left open over
+the weekend costs as much as a training run. The **GPUs** page (`8`) shows every GPU workload you can see:
+
+- **GPUs and model**, from the pod spec and the node's `nvidia.com/gpu.product` label.
+- **Busy now and over 24 hours:** the share of time a kernel ran (`DCGM_FI_DEV_GPU_UTIL`), and GPU memory in use.
+- **Cost and idle cost:** GPUs × price per GPU-hour, and the part of it the GPUs spent doing nothing.
+- **A verdict:** under 10% busy over 24 hours is **Idle** (scale it to 0, or share or shrink the GPU), under 40% is
+  **Underused**. The workload's page shows the same warning, and the Cost page puts it first among the suggestions.
+- **GPU nodes** (for people who can see whole clusters): GPUs no pod holds, and what they cost. An empty GPU node is
+  usually the biggest waste of all.
+
+GPU cost is part of every workload's cost, the Cost page totals and namespace totals. With OpenCost, its GPU cost is
+used when it has one.
+
+Utilization needs NVIDIA's [DCGM exporter](https://github.com/NVIDIA/dcgm-exporter) (the GPU Operator installs it)
+scraped by the Prometheus in `PROMETHEUS_URL`. The dashboard reads the pod from `exported_namespace`/`exported_pod`,
+as the default ServiceMonitor leaves it, or from `namespace`/`pod` with `honorLabels`. Without it, GPUs and cost
+still show, marked "not measured". MIG slices don't report utilization. Listing GPU nodes needs `list` on nodes,
+which the chart's ClusterRole includes.
 
 ### Autoscaling
 
@@ -622,7 +651,7 @@ A container with a limit and no request is counted at its limit, as Kubernetes s
 ## Keyboard
 
 `:` command line (`wl checkout`, `logs payments` (every pod; a pod name for one), `rb dns`, `ctx staging`, `ns shop`) · `/` filter ·
-`0`–`7` sections · `j`/`k` move · `Enter` open · `l` logs for the selected row · `Esc` back · `?` help
+`0`–`9` sections · `j`/`k` move · `Enter` open · `l` logs for the selected row · `Esc` back · `?` help
 
 ## Runbooks
 

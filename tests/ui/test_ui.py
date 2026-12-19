@@ -287,6 +287,21 @@ def test_argo_app_page_replaces_argo_cds_ui(page, base_url, actions_on):
     assert actions_on[-1][3]["operation"]["sync"]["prune"] is True
 
 
+def test_gpu_page_shows_cost_utilization_and_waste(page, base_url, errors):
+    """Idle and underused GPU workloads, unallocated GPU nodes, and the verdict on the workload's page."""
+    go(page, base_url, "/gpu")
+    expect(page.locator(".banner.err")).to_contain_text("aren't allocated to any pod")
+    expect(page.locator("#gpu-t tbody tr").first).to_contain_text("research-notebook")
+    expect(page.locator("#gpu-t .badge.CRITICAL").first).to_have_text("Idle")
+    expect(page.locator("#gpu-t .badge.HIGH").first).to_have_text("Underused")
+    expect(page.locator("#gpu-n")).to_contain_text("gpu-a100-1.ec2.internal")
+    page.locator("#gpu-t tbody tr").first.click()
+    expect(page.locator(".banner.err")).to_contain_text("busy over 24 hours")
+    expect(page.locator("#tab")).to_contain_text("NVIDIA-A100-SXM4-80GB at $2.93/hour")
+    page.keyboard.press("8")
+    expect(page).to_have_url(re.compile("#/gpu$"))
+
+
 def test_cost_window_and_trends(page, base_url, errors):
     go(page, base_url, "/cost")
     expect(page.locator("#view .head p")).to_contain_text("OpenCost over the last 7d")

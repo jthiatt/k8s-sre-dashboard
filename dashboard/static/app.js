@@ -268,10 +268,12 @@ views.workload = async ([cluster, ns, kind, name], q) => {
         ${canAct() && RESTARTABLE.includes(kind) && !w.pipeline?.auto_sync ? actBtn("set-image", { cluster, namespace: ns, kind, name, containers: w.containers, cves: vs.scanned ? vs.counts : null }, "Update image…") : ""}
       ${me?.explain && ["degraded", "down"].includes(w.health) ? explainBtn({ cluster, namespace: ns, kind, name }) : ""}
       ${w.runbooks.slice(0, 2).map((r) => html`<a class="btn" href="#/runbooks/${r.slug}">Runbook: ${r.title}</a>`)}</div></div>
+    ${w.gpu_usage?.level ? html`<div class="banner ${w.gpu_usage.level === "idle" ? "err" : ""}">${w.gpu_usage.text} <a href="#/gpu">All GPUs</a></div>` : ""}
     <dl class="figures">
       <div><dt>Restarts</dt><dd>${w.restarts}</dd></div>
       <div><dt>CPU used / requested</dt><dd>${fmtCpu(w.cpu)}<small> / ${fmtCpu(w.cpu_request)}</small></dd></div>
       <div><dt>Memory used / requested</dt><dd>${fmtMem(w.memory)}<small> / ${fmtMem(w.mem_request)}</small></dd></div>
+      ${w.gpu_usage ? html`<div><dt>GPUs busy, 24h avg</dt><dd>${pct(w.gpu_usage.util_avg)}<small> of ${plural(w.gpu, "GPU")}</small></dd></div>` : ""}
       <div><dt>Est. monthly cost</dt><dd>${money(w.cost.monthly)}</dd></div>
       <div><dt>Critical / high CVEs</dt><dd>${vs.scanned ? `${vs.counts.CRITICAL} / ${vs.counts.HIGH}` : "–"}</dd></div>
     </dl>
@@ -333,10 +335,11 @@ function costPanel(w) {
       <dt>Estimated monthly</dt><dd><strong>${money(c.monthly)}</strong></dd>
       <dt>CPU</dt><dd>${money(c.cpu_monthly)} <span class="muted">· billed on ${fmtCpu(Math.max(w.cpu_request, w.cpu))} cores</span></dd>
       <dt>Memory</dt><dd>${money(c.mem_monthly)} <span class="muted">· billed on ${fmtMem(Math.max(w.mem_request, w.memory))}</span></dd>
+      ${w.gpu_usage ? html`<dt>GPU</dt><dd>${money(c.gpu_monthly)} <span class="muted">· ${w.gpu} × ${w.gpu_usage.model || "GPU"} at $${w.gpu_usage.hourly}/hour, ${pct(w.gpu_usage.util_avg)} busy over 24h, GPU memory ${gpuMem(w.gpu_usage)}</span></dd>` : ""}
       <dt>Idle (requested, unused)</dt><dd>${money(c.idle_monthly)}</dd>
       <dt>CPU efficiency</dt><dd>${pct(c.cpu_efficiency)} of request in use</dd>
       <dt>Memory efficiency</dt><dd>${pct(c.mem_efficiency)} of request in use</dd></dl></div>
-    <div>${r ? html`<div class="panel"><h2>${r.kind === "rightsize" ? `Save about ${money(r.save_monthly)} a month` : "Set resource requests"}</h2><p>${r.text}</p></div>`
+    <div>${r ? html`<div class="panel"><h2>${r.save_monthly ? `Save about ${money(r.save_monthly)} a month` : r.kind === "gpu" ? "Use the GPU or give it back" : "Set resource requests"}</h2><p>${r.text}</p></div>`
       : html`<p class="muted">Requests look in line with usage.</p>`}
       <p class="sub">Each resource is billed at the larger of request and current usage, the OpenCost allocation model. Current usage is a point-in-time sample from metrics-server.</p></div></div>`;
 }
@@ -498,6 +501,7 @@ views.cost = async (_, q) => {
     <dl class="figures">
       <div><dt>Est. monthly</dt><dd>${money(d.total_monthly)}</dd></div>
       <div><dt>Idle (requested, unused)</dt><dd>${money(d.idle_monthly)}<small> ${pct(d.idle_monthly / d.total_monthly)}</small></dd></div>
+      ${d.gpu_monthly ? html`<div><dt>GPUs</dt><dd>${money(d.gpu_monthly)}<small> ${money(d.gpu_idle_monthly)} idle · <a href="#/gpu">details</a></small></dd></div>` : ""}
       <div><dt>Rightsizing could save</dt><dd>${money(savings)}<small> /month</small></dd></div>
       <div><dt>Workloads to rightsize</dt><dd>${rows.filter((r) => r.recommendation).length}</dd></div>
     </dl>
@@ -515,12 +519,65 @@ views.cost = async (_, q) => {
     { id: "mem", label: "Memory in use", cls: "num", opt: true, sort: (r) => r.mem_efficiency ?? 9, cell: (r) => pct(r.mem_efficiency) },
     { id: "idle", label: "Idle / month", cls: "num", sort: (r) => r.idle_monthly ?? 0, cell: (r) => money(r.idle_monthly) },
     { id: "rec", label: "Recommendation", cls: "wrap", sort: (r) => r.recommendation?.save_monthly ?? 0, cell: (r) => r.recommendation
-      ? html`${r.recommendation.kind === "rightsize" ? html`<strong>Save ${money(r.recommendation.save_monthly)}</strong>: ` : ""}<span class="muted">${r.recommendation.text}</span>` : html`<span class="muted">–</span>` },
+      ? html`${r.recommendation.save_monthly ? html`<strong>Save ${money(r.recommendation.save_monthly)}</strong>: ` : ""}<span class="muted">${r.recommendation.text}</span>` : html`<span class="muted">–</span>` },
   ], { filterKey: "cost", match: (r) => `${r.name} ${r.namespace} ${r.cluster}`, initialSort: { id: "monthly", dir: "desc" } });
   view.addEventListener("refilter", t.render);
   t.set(rows.map((r) => ({ ...r, href: wlHref(r, "cost") })));
   if (q.get("window")) store.set("costWindow", window);
   return { cleanup: () => view.removeEventListener("refilter", t.render) };
+};
+
+// ---------- GPUs ----------
+const GPU_LEVEL = { idle: ["CRITICAL", "Idle"], low: ["HIGH", "Underused"] };
+const gpuBadge = (u) => u.util_avg == null ? html`<span class="muted" title="No DCGM series for its pods">not measured</span>`
+  : html`${u.level ? html`<span class="badge ${GPU_LEVEL[u.level][0]}">${GPU_LEVEL[u.level][1]}</span> ` : ""}${pct(u.util_avg)}`;
+const gpuMem = (u) => u.mem_total ? `${fmtMem(u.mem_used)} / ${fmtMem(u.mem_total)}` : "–";
+const gpuCount = (u) => html`${u.gpus}<span class="sub"> × ${u.model || "GPU"}</span>`;
+
+views.gpu = async () => {
+  const d = await api(scoped("/api/gpu"));
+  const rows = d.workloads.filter(inNs), nodes = (d.nodes || []).filter((n) => !state.cluster || n.cluster === state.cluster);
+  const sum = (xs, f) => xs.reduce((a, x) => a + (f(x) || 0), 0);
+  const free = sum(nodes, (n) => n.gpus - n.allocated), freeCost = sum(nodes, (n) => n.free_monthly);
+  const unmeasured = Object.entries(d.sources || {}).filter(([c, s]) => !s.source && rows.some((r) => r.cluster === c));
+  const prices = Object.entries(d.prices.by_model).map(([m, p]) => `${m.toUpperCase()} $${p}`).join(", ");
+  draw(view, html`<div class="head"><div><h1>GPUs</h1><p class="muted">A pod holds its GPUs whole, busy or not. Busy is the share of time a kernel ran,
+      from NVIDIA's DCGM exporter; the 24-hour average decides waste (under ${pct(d.thresholds.idle)} idle, under ${pct(d.thresholds.low)} underused).
+      Priced at ${prices ? `${prices}, else ` : ""}$${d.prices.default} per GPU-hour.</p></div>
+      <div class="filters">${filterBox("gpu", "Filter workloads")}</div></div>
+    ${errBanner(d.errors)}
+    ${Object.entries(d.sources || {}).filter(([, s]) => s.error).map(([c, s]) => html`<div class="banner err"><strong>${c}</strong>: <span class="mono">${s.error}</span></div>`)}
+    ${unmeasured.length ? html`<div class="banner">Utilization isn't measured in ${unmeasured.map(([c]) => c).join(", ")}: it needs the DCGM exporter scraped by Prometheus (<code>PROMETHEUS_URL</code>). Cost still shows.</div>` : ""}
+    ${free ? html`<div class="banner err">${plural(free, "GPU")} on GPU nodes ${free === 1 ? "isn't" : "aren't"} allocated to any pod: ${money(freeCost)} a month. Scale the GPU node pool down, or let the cluster autoscaler remove empty GPU nodes.</div>` : ""}
+    <dl class="figures">
+      <div><dt>GPUs in use</dt><dd>${sum(rows, (r) => r.gpus)}${d.nodes ? html`<small> / ${sum(nodes, (n) => n.gpus)} on nodes</small>` : ""}</dd></div>
+      <div><dt>GPU cost / month</dt><dd>${money(sum(rows, (r) => r.monthly))}</dd></div>
+      <div><dt>Idle GPU spend / month</dt><dd>${money(sum(rows, (r) => r.idle_monthly))}</dd></div>
+      <div><dt>Idle or underused</dt><dd>${rows.filter((r) => r.level).length}<small> of ${rows.length} workloads</small></dd></div>
+      ${d.nodes ? html`<div><dt>Unallocated / month</dt><dd>${money(freeCost)}<small> ${plural(free, "GPU")}</small></dd></div>` : ""}
+    </dl>
+    <section><h2>Workloads</h2><div id="gpu-t"></div></section>
+    ${d.nodes ? html`<section><h2>GPU nodes</h2><div id="gpu-n"></div></section>` : ""}`);
+  const t = makeTable($("#gpu-t"), [
+    { id: "name", label: "Workload", sort: (r) => r.name, cell: (r) => html`<span class="name">${r.name}</span><div class="sub">${r.namespace} · ${r.cluster} · ${readyText(r)}</div>` },
+    { id: "gpus", label: "GPUs", sort: (r) => r.gpus, cell: gpuCount },
+    { id: "now", label: "Busy now", cls: "num", sort: (r) => r.util ?? -1, cell: (r) => pct(r.util) },
+    { id: "avg", label: "Busy, 24h avg", cls: "num", sort: (r) => r.util_avg ?? 9, cell: gpuBadge },
+    { id: "mem", label: "GPU memory", cls: "num", opt: true, sort: (r) => r.mem_used ?? -1, cell: gpuMem },
+    { id: "monthly", label: "Per month", cls: "num", sort: (r) => r.monthly, cell: (r) => money(r.monthly) },
+    { id: "idle", label: "Idle / month", cls: "num", sort: (r) => r.idle_monthly ?? -1, cell: (r) => money(r.idle_monthly) },
+    { id: "text", label: "What to do", cls: "wrap", opt: true, cell: (r) => r.text ? html`<span class="muted">${r.text}</span>` : html`<span class="muted">–</span>` },
+  ], { filterKey: "gpu", match: (r) => `${r.name} ${r.namespace} ${r.cluster} ${r.model}`, initialSort: { id: "idle", dir: "desc" },
+    empty: "No workloads in this scope ask for a GPU." });
+  view.addEventListener("refilter", t.render);
+  t.set(rows.map((r) => ({ ...r, href: wlHref(r, "cost") })));
+  if (d.nodes) makeTable($("#gpu-n"), [
+    { id: "name", label: "Node", sort: (n) => n.name, cell: (n) => html`<span class="mono">${n.name}</span><div class="sub">${n.cluster}</div>` },
+    { id: "model", label: "Model", sort: (n) => n.model || "", cell: (n) => n.model || "–" },
+    { id: "alloc", label: "Allocated", cls: "num", sort: (n) => n.allocated / n.gpus, cell: (n) => html`${n.allocated} / ${n.gpus}` },
+    { id: "free", label: "Unallocated / month", cls: "num", sort: (n) => n.free_monthly, cell: (n) => n.free_monthly ? html`<span class="reason-bad">${money(n.free_monthly)}</span>` : "–" },
+  ], { initialSort: { id: "free", dir: "desc" }, empty: "No nodes with GPUs." }).set(nodes);
+  return { refresh: views.gpu, cleanup: () => view.removeEventListener("refilter", t.render) };
 };
 
 views.security = async () => {
@@ -1292,7 +1349,7 @@ const routes = [
   [/^\/cost$/, "cost", "cost"], [/^\/security$/, "security", "security"],
   [/^\/pipelines$/, "pipelines", "pipelines"], [/^\/pipelines\/([^/]+)\/([^/]+)$/, "pipeline", "pipelines"],
   [/^\/traffic$/, "traffic", "traffic"], [/^\/status$/, "status", "status"], [/^\/runbooks$/, "runbooks", "runbooks"], [/^\/runbooks\/([^/]+)$/, "runbook", "runbooks"],
-  [/^\/access$/, "access", "access"],
+  [/^\/access$/, "access", "access"], [/^\/gpu$/, "gpu", "gpu"],
 ];
 let current = {}, timer = null, seq = 0;
 
@@ -1336,6 +1393,7 @@ const COMMANDS = [
   { name: "problems", alias: ["pr", "bad"], hint: "Degraded and down workloads", run: () => go("#/workloads?problems=1") },
   { name: "logs", alias: ["log", "l"], hint: "Open logs for a pod or workload", run: (a) => openLogs(a) },
   { name: "cost", alias: ["$", "spend"], hint: "Cost and rightsizing", run: () => go("#/cost") },
+  { name: "gpu", alias: ["gpus", "nvidia"], hint: "GPU workloads: cost, utilization, idle GPUs", run: () => go("#/gpu") },
   { name: "security", alias: ["sec", "vulns", "cve"], hint: "Vulnerabilities", run: () => go("#/security") },
   { name: "pipelines", alias: ["pipe", "argo", "ci", "deploys"], hint: "Argo CD and GitHub Actions", run: () => go("#/pipelines") },
   { name: "traffic", alias: ["tr", "net", "hubble", "flows"], hint: "Live traffic from Hubble (the rest: a workload)", run: (a) => go(`#/traffic${a ? `?workload=${enc(a)}` : ""}`) },
@@ -1439,7 +1497,7 @@ document.addEventListener("keydown", (e) => {
     state.sel = rows[i].dataset.href;
   };
   const sel = rows.find((r) => r.classList.contains("sel"));
-  const nav = { 0: "#/", 1: "#/workloads", 2: "#/cost", 3: "#/security", 4: "#/pipelines", 5: "#/status", 6: "#/runbooks", 7: "#/traffic", ...(me?.permissions?.includes("access") ? { 8: "#/access" } : {}) };
+  const nav = { 0: "#/", 1: "#/workloads", 2: "#/cost", 3: "#/security", 4: "#/pipelines", 5: "#/status", 6: "#/runbooks", 7: "#/traffic", 8: "#/gpu", ...(me?.permissions?.includes("access") ? { 9: "#/access" } : {}) };
   if (e.key === ":") { e.preventDefault(); input.focus(); }
   else if (e.key === "/") { const f = $(current.filterEl || ".filter", view); if (f) { e.preventDefault(); f.focus(); f.select(); } }
   else if (e.key === "?") $("#help").showModal();

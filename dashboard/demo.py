@@ -35,7 +35,18 @@ CATALOG = [
     ("argocd", "argocd-application-controller", "StatefulSet", 1, "1", 2048, "argocd"),
     ("observability", "splunk-otel-collector-agent", "DaemonSet", 0, "200m", 500, "otel"),
     ("observability", "k8s-health-agent", "Deployment", 3, "50m", 64, "python"),
+    ("ml", "llm-inference", "Deployment", 3, "4", 32768, "python"),
+    ("ml", "embeddings", "Deployment", 2, "2", 8192, "python"),
+    ("ml", "research-notebook", "StatefulSet", 1, "4", 65536, "python"),
 ]
+# GPU workloads: (node type, GPUs per pod, 24h average utilization). The notebook sits idle, embeddings is underused.
+GPU_WORKLOADS = {"llm-inference": ("a100", 1, 0.72), "embeddings": ("t4", 1, 0.23), "research-notebook": ("a100", 1, 0.02)}
+# GPU nodes per cluster: (type, product label, count, GPUs each). prod-us-east-1 has a whole A100 node nobody uses.
+GPU_NODES = {"prod-us-east-1": [("a100", "NVIDIA-A100-SXM4-80GB", 2, 4), ("t4", "Tesla-T4", 1, 4)],
+             "prod-eu-west-1": [("a100", "NVIDIA-A100-SXM4-80GB", 1, 4), ("t4", "Tesla-T4", 1, 4)],
+             "staging": [("a100", "NVIDIA-A100-SXM4-80GB", 1, 4), ("t4", "Tesla-T4", 1, 4)]}
+GPU_MEM_MIB = {"a100": 81920, "t4": 15360}
+GPU_PRICES = "A100=2.93,T4=0.53"  # COST_GPU_HOURLY_BY_MODEL for the demo
 APP_NAMESPACES = {"shop", "data"}
 # workloads with a CPU limit, and how throttled they are: (now, peak) share of CFS periods, CPU-seconds lost per second
 THROTTLED = {"api-gateway": (0.22, 0.38, 0.41), "notifications": (0.04, 0.12, 0.03), "k8s-health-agent": (0.09, 0.27, 0.02),
@@ -148,7 +159,8 @@ def _world(cluster):
                    "name": name, "image": image,
                    "resources": {"requests": {"cpu": cpu, "memory": f"{mem}Mi"},
                                  "limits": {**({"memory": f"{mem}Mi"} if stack in ("java", "python", "go") else {}),
-                                            **({"cpu": cpu} if name in THROTTLED else {})}}}]}}},
+                                            **({"cpu": cpu} if name in THROTTLED else {}),
+                                            **({"nvidia.com/gpu": str(GPU_WORKLOADS[name][1])} if name in GPU_WORKLOADS else {})}}}]}}},
                "status": {"readyReplicas": ready, "replicas": replicas, "availableReplicas": ready}}
         if kind == "DaemonSet":
             obj["status"] = {"desiredNumberScheduled": replicas, "numberReady": ready, "currentNumberScheduled": replicas}
@@ -175,8 +187,8 @@ def _world(cluster):
             w["pods"].append({
                 "metadata": {"name": pname, "namespace": ns, "labels": {**labels, "pod-template-hash": pod_hash},
                              "ownerReferences": [owner], "creationTimestamp": _ts(r.randint(3600, 9 * 86400))},
-                "spec": {"nodeName": f"ip-10-{r.randint(0, 3)}-{r.randint(1, 250)}-{r.randint(1, 250)}.ec2.internal",
-                         "containers": [{"name": name, "image": image}]},
+                "spec": {"nodeName": _gpu_node(cluster, name, i) if name in GPU_WORKLOADS else f"ip-10-{r.randint(0, 3)}-{r.randint(1, 250)}-{r.randint(1, 250)}.ec2.internal",
+                         "containers": [{"name": name, "image": image, **({"resources": {"limits": {"nvidia.com/gpu": str(GPU_WORKLOADS[name][1])}}} if name in GPU_WORKLOADS else {})}]},
                 "status": {"phase": "Running" if broken != "pull" else "Pending", "podIP": f"10.{r.randint(0, 3)}.{r.randint(0, 255)}.{r.randint(2, 254)}",
                            "containerStatuses": [{"name": name, "ready": cs_ready, "restartCount": restarts,
                                                   "state": state, "lastState": last, "image": image}]}})
@@ -192,6 +204,41 @@ def _world(cluster):
             w["apps"].append(_argo_app(cluster, ns, name, image, broken, kind))
     _batch(cluster, w)
     return w
+
+
+def _gpu_nodes(cluster):
+    return [{"metadata": {"name": f"gpu-{t}-{i}.ec2.internal", "labels": {"nvidia.com/gpu.product": product, "nvidia.com/gpu.count": str(per)}},
+             "status": {"allocatable": {"cpu": "48", "memory": "374Gi", "nvidia.com/gpu": str(per)}}}
+            for t, product, n, per in GPU_NODES[cluster] for i in range(n)]
+
+
+def _gpu_node(cluster, name, replica):
+    """Pack GPU pods onto the first nodes of their type, in catalog order, so later nodes stay empty."""
+    t = GPU_WORKLOADS[name][0]
+    before = sum(_replicas(cluster, k, n) for _, w, k, n, *_ in CATALOG if w in GPU_WORKLOADS and GPU_WORKLOADS[w][0] == t
+                 and [c[1] for c in CATALOG].index(w) < [c[1] for c in CATALOG].index(name))
+    per = next(p for tt, _, _, p in GPU_NODES[cluster] if tt == t)
+    return f"gpu-{t}-{(before + replica) // per}.ec2.internal"
+
+
+def dcgm(cluster):
+    """DCGM exporter series in Prometheus's instant-query shape, labelled as a default ServiceMonitor leaves them."""
+    out = {"util": [], "util_avg": [], "mem_used": [], "mem_free": []}
+    for p in _world(cluster)["pods"]:
+        name = (p["metadata"].get("labels") or {}).get("app.kubernetes.io/name")
+        if name not in GPU_WORKLOADS:
+            continue
+        t, _, avg = GPU_WORKLOADS[name]
+        r = random.Random(p["metadata"]["name"])
+        m = {"__name__": "DCGM_FI_DEV_GPU_UTIL", "gpu": "0", "UUID": f"GPU-{_sha(p['metadata']['name'])[:8]}",
+             "modelName": {"a100": "NVIDIA A100-SXM4-80GB", "t4": "Tesla T4"}[t], "Hostname": p["spec"]["nodeName"],
+             "namespace": "gpu-operator", "pod": "nvidia-dcgm-exporter-x7k2p",
+             "exported_namespace": p["metadata"]["namespace"], "exported_pod": p["metadata"]["name"], "exported_container": name}
+        now = min(100, max(0, avg * 100 * random.uniform(0.6, 1.4)))
+        used = GPU_MEM_MIB[t] * (0.08 if avg < 0.1 else r.uniform(0.55, 0.9))
+        for k, v in (("util", now), ("util_avg", avg * 100 * r.uniform(0.9, 1.1)), ("mem_used", used), ("mem_free", GPU_MEM_MIB[t] - used)):
+            out[k].append({"metric": m, "value": [time.time(), str(v)]})
+    return out
 
 
 # (namespace, name, schedule, minutes between runs, cpu, memory Mi)
@@ -372,6 +419,8 @@ def get(cluster, path, **query):
         return {"items": w[path.rsplit("/", 1)[1]]}
     if path == "/api/v1/pods":
         return {"items": w["pods"]}
+    if path == "/api/v1/nodes":
+        return {"items": _gpu_nodes(cluster)}
     if path.startswith("/api/v1/namespaces/") and "/pods/" in path:
         _, ns, _, name = path.rsplit("/", 3)
         return next((p for p in w["pods"] if p["metadata"]["name"] == name and p["metadata"]["namespace"] == ns), {})

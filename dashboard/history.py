@@ -71,13 +71,14 @@ def parse_opencost(data, window):
             if not (ns and kind and name):
                 continue
             hours = a["minutes"] / 60
-            w = workloads.setdefault((ns, kind, name), {"cost": 0.0, "cpu_cost": 0.0, "mem_cost": 0.0, "hours": 0.0,
+            w = workloads.setdefault((ns, kind, name), {"cost": 0.0, "cpu_cost": 0.0, "mem_cost": 0.0, "gpu_cost": 0.0, "hours": 0.0,
                                                         "cpu_core_hours": 0.0, "cpu_used_core_hours": 0.0,
                                                         "mem_gib_hours": 0.0, "mem_used_gib_hours": 0.0,
                                                         "cpu_req_core_hours": 0.0, "mem_req_gib_hours": 0.0})
             w["cost"] += a.get("totalCost", 0)
             w["cpu_cost"] += a.get("cpuCost", 0)
             w["mem_cost"] += a.get("ramCost", 0)
+            w["gpu_cost"] += a.get("gpuCost", 0)
             w["hours"] += hours
             w["cpu_core_hours"] += a.get("cpuCoreHours", 0)
             w["cpu_used_core_hours"] += a.get("cpuCoreUsageAverage", 0) * hours
