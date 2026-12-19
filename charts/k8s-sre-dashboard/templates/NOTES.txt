@@ -17,3 +17,7 @@ Status page: off (set splunk.realm and a Splunk API token to turn it on).
 
 Everyone who can sign in may view{{ if .Values.actions.enabled }} and make changes (unless WRITE_ALLOW says otherwise){{ end }}. Set access.bindings to choose who is admin.
 {{- end }}
+{{- if not .Values.auth.enabled }}
+
+Sign-in is off: anyone who can reach the dashboard can read every pod's logs.{{ if not (.Values.networkPolicy | default dict).enabled }} networkPolicy is off too, so that's any pod in the cluster.{{ end }} Turn on auth.enabled before exposing it.
+{{- end }}

@@ -158,6 +158,13 @@ access:
 #       nginx.ingress.kubernetes.io/auth-signin: https://auth.example.com/oauth2/start?rd=$scheme://$host$escaped_request_uri
 #       nginx.ingress.kubernetes.io/auth-response-headers: X-Auth-Request-User,X-Auth-Request-Email
 #       nginx.ingress.kubernetes.io/proxy-buffering: "off"   # log streaming (server-sent events)
+# -- Who may reach the dashboard (it can read every pod's logs). On: without an ingress nobody in the cluster can
+# (port-forward still works); with one, only ingressNamespace and the peers in from.
+networkPolicy:
+  enabled: true
+  ingressNamespace: ""   # where the ingress controller runs, e.g. ingress-nginx; required with ingress.enabled
+  from: []               # more NetworkPolicy peers, e.g. [{namespaceSelector: {matchLabels: {team: sre}}}]
+
 ingress:
   enabled: false
   className: ""

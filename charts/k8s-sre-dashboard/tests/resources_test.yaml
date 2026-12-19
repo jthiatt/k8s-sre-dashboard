@@ -108,12 +108,14 @@ tests:
     template: templates/ingress.yaml
     set:
       ingress.enabled: true
+      networkPolicy.ingressNamespace: ingress-nginx
     asserts:
       - failedTemplate: {errorPattern: "ingress.hosts needs at least one host"}
   - it: adds an Ingress with the oauth2-proxy annotations
     template: templates/ingress.yaml
     set:
       ingress.enabled: true
+      networkPolicy.ingressNamespace: ingress-nginx
       ingress.className: nginx
       ingress.hosts: [sre.example.com]
       ingress.annotations:
@@ -122,3 +124,30 @@ tests:
       - equal: {path: spec.ingressClassName, value: nginx}
       - equal: {path: "spec.rules[0].host", value: sre.example.com}
       - equal: {path: "metadata.annotations['nginx.ingress.kubernetes.io/auth-url']", value: https://auth.example.com/oauth2/auth}
+  - it: lets nothing in the cluster reach the dashboard without an ingress
+    template: templates/networkpolicy.yaml
+    asserts:
+      - isKind: {of: NetworkPolicy}
+      - equal: {path: spec.policyTypes, value: [Ingress]}
+      - equal: {path: spec.ingress, value: []}
+      - equal: {path: spec.podSelector.matchLabels, value: {app.kubernetes.io/name: k8s-sre-dashboard, app.kubernetes.io/instance: RELEASE-NAME}}
+  - it: lets the ingress controller's namespace in
+    template: templates/networkpolicy.yaml
+    set:
+      ingress: {enabled: true, hosts: [sre.example.com]}
+      networkPolicy.ingressNamespace: ingress-nginx
+    asserts:
+      - equal: {path: "spec.ingress[0].from[0].namespaceSelector.matchLabels", value: {kubernetes.io/metadata.name: ingress-nginx}}
+      - equal: {path: "spec.ingress[0].ports", value: [{port: http}]}
+  - it: asks where the ingress controller runs
+    template: templates/networkpolicy.yaml
+    set:
+      ingress: {enabled: true, hosts: [sre.example.com]}
+    asserts:
+      - failedTemplate: {errorPattern: "set networkPolicy.ingressNamespace"}
+  - it: can be turned off
+    template: templates/networkpolicy.yaml
+    set:
+      networkPolicy.enabled: false
+    asserts:
+      - hasDocuments: {count: 0}
