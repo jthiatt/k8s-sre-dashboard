@@ -114,8 +114,10 @@ ldap:
   # -- Secret with bind-password.
   existingSecret: ""
   userBase: ""           # ou=people,dc=acme,dc=io
-  # -- {user}: who signed in (email or name); {local}: before the @
-  userFilter: "(|(mail={user})(uid={user})(sAMAccountName={local}))"
+  # -- {user}: who signed in (email or name); {local}: before the @, only for sign-ins from domains (AD logons:
+  # add (sAMAccountName={local}) and list your domains, or someone@any-domain would get that account's groups)
+  userFilter: "(|(mail={user})(userPrincipalName={user})(uid={user}))"
+  domains: []            # LDAP_DOMAINS: sign-in domains {local} is trusted for, e.g. [acme.io]
   # -- Empty: the user's memberOf (AD; OpenLDAP's memberof overlay). Else search groups here with groupFilter.
   groupBase: ""
   groupFilter: "(|(member={dn})(uniqueMember={dn})(memberUid={uid}))"
