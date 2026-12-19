@@ -219,7 +219,8 @@ access:
   bindings:
     - {role: admin, groups: [sre-admins]}
     - {role: admin, users: [ana@acme.io]}
-    - {role: developer, groups: [team-shop], namespaces: [shop]}
+    - {role: developer, groups: [team-shop], namespaces: [shop], clusters: [staging*]}
+    - {role: viewer, groups: [team-shop], namespaces: [shop], clusters: [prod-*]}
 ```
 
 **Roles.** Once someone is signed in, `access` decides what they may do. A role is a set of permissions:
@@ -232,14 +233,18 @@ access:
 | `status` | the Status page | no: it's about the whole cluster |
 | `runbooks` | Runbooks | no |
 
-Two roles are built in: `admin` (everything) and `developer` (`view`, `actions`, `status`, `runbooks`). Add your own,
-or redefine `developer`, under `roles`, e.g. `viewer: [view, status, runbooks]`. Bindings give a role to users
-(their email, or their htpasswd name) and to groups (as the IdP names them). A binding with `namespaces` and/or
-`clusters` limits its role to them: a developer bound with `namespaces: [shop]` sees only the shop namespace
-(on every cluster, or on `clusters: [...]`) everywhere in the UI: workloads, logs, cost (cluster totals are their
-namespaces' sum), findings, the Argo CD apps that deploy there, and traffic. They can act only there, and still read
-the cluster-wide Status and Runbooks pages. Chat (`c`) is only for people who may view every namespace, since its
-tools see the whole cluster. Bindings add up, and one without namespaces or clusters applies everywhere.
+Three roles are built in: `admin` (everything), `developer` (`view`, `actions`, `terminal`, `status`, `runbooks`) and
+`viewer` (`view`, `status`, `runbooks`). Add your own, or redefine `developer` and `viewer`, under `roles`, e.g.
+`oncall: [status, runbooks]`. Bindings give a role to users (their email, or their htpasswd name) and to groups (as
+the IdP names them).
+
+A binding with `namespaces` and/or `clusters` (shell-style patterns: `prod-*`) limits its role to them. Bind
+per environment, as above: the shop team develops in `shop` on staging and can only look at it in prod. A developer
+sees only their namespaces everywhere in the UI: workloads, logs, cost (cluster totals are their namespaces' sum),
+findings, the Argo CD apps that deploy there, and traffic. They can act and open shells only where their binding
+allows, and still read the cluster-wide Status and Runbooks pages. Chat (`c`) works too, scoped the same way: its tools
+list only their namespaces and refuse others, and a proposal is checked against their permissions when approved.
+Bindings add up, and one without namespaces or clusters applies everywhere.
 
 Someone signed in with no role sees **No access**, and the denial is audited. Hover over the name in the top bar to
 see your groups, roles, permissions and namespaces.

@@ -76,12 +76,14 @@ def _clusters(cluster):
     return [cluster] if cluster else kube.clusters()
 
 
-def list_workloads(cluster=None, namespace=None, problems_only=False, name_contains=None):
+def list_workloads(cluster=None, namespace=None, problems_only=False, name_contains=None, scope=None):
     out, errors = [], {}
     for c in _clusters(cluster):
         try:
             for w in workloads.workloads(c):
                 if (namespace and w["namespace"] != namespace) or (name_contains and name_contains.lower() not in w["name"].lower()):
+                    continue
+                if not auth.allows(scope, c, w["namespace"]):
                     continue
                 if problems_only and w["health"] in ("healthy", "scaled-down", "suspended"):
                     continue
@@ -94,11 +96,13 @@ def list_workloads(cluster=None, namespace=None, problems_only=False, name_conta
     return {"workloads": _cap(out, 60), "unreachable": errors}
 
 
-def cluster_overview():
+def cluster_overview(scope=None):
     rows = []
     for c in kube.clusters():
+        if not auth.in_cluster(scope, c):
+            continue
         try:
-            ws = workloads.workloads(c)
+            ws = [w for w in workloads.workloads(c) if auth.allows(scope, c, w["namespace"])]
             rows.append({"cluster": c, "workloads": len(ws), **{h: sum(w["health"] == h for w in ws) for h in ("healthy", "degraded", "down")},
                          "restarts": sum(w["restarts"] for w in ws)})
         except Exception as e:
@@ -147,13 +151,15 @@ def traffic(cluster, namespace, workload=None):
             "metrics_5m": [m for m in (hubble.metrics(cluster, namespace) or []) if not workload or workload in (m["from"].split("/")[-1], m["to"].split("/")[-1])]}
 
 
-def recent_changes(cluster=None, hours=24):
+def recent_changes(cluster=None, hours=24, scope=None):
     """Argo CD syncs in the last `hours`, newest first."""
     cutoff = time.time() - float(hours or 24) * 3600
     out = []
     for c in _clusters(cluster):
         try:
             for a in pipelines.apps(c):
+                if scope is not None and not (a["destination"] and auth.allows(scope, c, a["destination"])):
+                    continue
                 for h in a["history"]:
                     ts = pipelines._ts(h["deployed"])
                     if ts and ts.timestamp() >= cutoff:
@@ -252,15 +258,28 @@ def tool_defs(can_act):
     return defs
 
 
-def run_tool(name, args):
-    """-> JSON-able result. Inputs are checked against the schema (eager streaming means the API didn't)."""
+ONE_NAMESPACE = {"describe_workload", "pod_logs", "traffic", "security_findings"}  # tools about one namespace
+LISTS = {"list_workloads", "cluster_overview", "recent_changes"}  # tools that filter to the user's namespaces
+NEEDS = {"status_page": "status", "search_runbooks": "runbooks", "read_runbook": "runbooks"}
+
+
+def run_tool(name, args, ident=None):
+    """-> JSON-able result. Inputs are checked against the schema (eager streaming means the API didn't), and against
+    what ident may see: the model only ever gets answers about the namespaces the engineer could open themselves."""
     if name not in TOOLS:
         return {"error": f"unknown tool {name}"}
     fn, _, schema = TOOLS[name]
     if not isinstance(args, dict) or set(args) - set(schema["properties"]) or set(schema["required"]) - set(args):
         return {"error": f"invalid arguments; expected {sorted(schema['properties'])}, required {schema['required']}"}
+    sc = None
+    if ident is not None:
+        if not auth.can(ident, NEEDS.get(name, "view")):
+            return {"error": f"This engineer doesn't have the {NEEDS.get(name, 'view')} permission."}
+        sc = auth.scope(ident)
+        if name in ONE_NAMESPACE and not auth.allows(sc, args["cluster"], args["namespace"]):
+            return {"error": f"{args['cluster']}/{args['namespace']} is outside the namespaces this engineer may see."}
     try:
-        return fn(**args)
+        return fn(**args, **({"scope": sc} if name in LISTS else {}))
     except Exception as e:
         return {"error": f"{type(e).__name__}: {str(e)[:300]}"}
 
@@ -301,6 +320,17 @@ def client():
     return explain.client()
 
 
+def scope_note(ident):
+    """For an engineer limited to some namespaces: say so, so Claude doesn't go looking elsewhere."""
+    sc = auth.scope(ident) if ident else None
+    if sc is None:
+        return []
+    where = ", ".join(sorted(f"namespace {n} in {'every cluster' if c == '*' else 'cluster ' + c}" for c, n in sc))
+    return [{"type": "text", "text": f"This engineer may only see and change: {where} (shell-style patterns). The tools "
+             "refuse anything else and list only those namespaces. If the cause looks like it's outside them (a shared "
+             "database, the cluster's DNS, a node), say so and suggest who to ask, instead of investigating there."}]
+
+
 def turn(conv, ident, can_act):
     """Run the model until it answers (or proposes and waits). Yields (event, data) for the UI."""
     for _ in range(MAX_STEPS):
@@ -313,7 +343,7 @@ def turn(conv, ident, can_act):
             betas=["server-side-fallback-2026-07-01"], fallbacks="default",
             output_config={"effort": "medium"},
             cache_control={"type": "ephemeral"},  # the growing conversation prefix
-            system=[{"type": "text", "text": SYSTEM}],
+            system=[{"type": "text", "text": SYSTEM}, *scope_note(ident)],
             tools=tool_defs(can_act),
             messages=conv["messages"],
         ) as s:
@@ -352,7 +382,7 @@ def turn(conv, ident, can_act):
                                 "content": "Tool call limit reached for this conversation. Answer with what you have."})
                 continue
             yield ("tool", {"name": b.name, "args": b.input})
-            out = run_tool(b.name, b.input)
+            out = run_tool(b.name, b.input, ident)
             results.append({"type": "tool_result", "tool_use_id": b.id, "is_error": "error" in out if isinstance(out, dict) else False,
                             "content": json.dumps(out, default=str)[:30000]})
         conv["messages"] += [assistant, {"role": "user", "content": results}]

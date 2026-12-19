@@ -91,19 +91,20 @@ auth:
     limits: {memory: 128Mi}
 
 # -- Who may do what once signed in (ACCESS_POLICY). Roles are sets of permissions: view (workloads, logs, cost,
-# security, pipelines, traffic), actions (restart, scale, ...; needs actions.enabled), terminal (needs
-# actions.terminal), status and runbooks. Built in: admin (everything) and developer (view, actions, status,
-# runbooks). Bindings give a role to users (as the proxy names them: email, or the htpasswd name) and groups;
-# namespaces and/or clusters limit it to those (status and runbooks are cluster-wide and stay whole). Signed-in
+# security, pipelines, traffic, chat), actions (restart, scale, ...; needs actions.enabled), terminal (needs
+# actions.terminal), status and runbooks. Built in: admin (everything), developer (view, actions, terminal, status,
+# runbooks) and viewer (view, status, runbooks). Bindings give a role to users (as the proxy names them: email, or
+# the htpasswd name) and groups; namespaces and/or clusters (patterns: prod-*) limit it to those (status and runbooks
+# are cluster-wide and stay whole). Signed-in
 # people without a role see "No access". Empty bindings: everyone signed in may view, WRITE_ALLOW may act.
 access:
   roles: {}
-    # viewer: [view, status, runbooks]
-    # developer: [view, actions, terminal, status, runbooks]   # redefine the built-in one
+    # oncall: [status, runbooks]
+    # developer: [view, actions, status, runbooks]   # redefine a built-in one, e.g. without the terminal
   bindings: []
     # - {role: admin, users: [ana@acme.io], groups: [sre-admins]}
-    # - {role: developer, groups: [team-shop], namespaces: [shop]}
-    # - {role: viewer, groups: [engineering], clusters: [staging]}
+    # - {role: developer, groups: [team-shop], namespaces: [shop], clusters: [staging*]}
+    # - {role: viewer, groups: [team-shop], namespaces: [shop], clusters: [prod-*]}
 
 # -- Without auth.enabled the dashboard has no login and can read every pod's logs: only expose it behind SSO.
 # Example with ingress-nginx and an oauth2-proxy installed separately at auth.example.com:

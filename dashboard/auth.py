@@ -7,24 +7,26 @@ in: anyone who can reach the app directly can set the header themselves.
 What people may do comes from permissions. view (workloads, logs, cost, security, pipelines, traffic), actions (the
 changes in actions.py) and terminal are about namespaced objects; status and runbooks are cluster-wide pages.
   - ACCESS_POLICY (a JSON file of roles and bindings, below) gives each signed-in user the permissions of every role
-    bound to them or to one of their groups; nothing when none is. Built in: admin (everything) and developer (view,
-    actions, status, runbooks). A binding with namespaces (and/or clusters) limits its role's namespaced
-    permissions to those; without either it applies everywhere.
+    bound to them or to one of their groups; nothing when none is. Built in: admin (everything), developer (view,
+    actions, terminal, status, runbooks) and viewer (view, status, runbooks). A binding with namespaces and/or
+    clusters (shell-style patterns: prod-*) limits its role's namespaced permissions to those; without either it
+    applies everywhere. Per environment, e.g. developer on staging-* and viewer on prod-*.
   - Without it: signed-in users may view, and act (and open terminals) when WRITE_ALLOW is unset or lists them or
     one of their groups.
   - AUTH_PROXY off, on a laptop: you, with your kubeconfig's permissions (audited as local:<os user>), are admin.
   - AUTH_PROXY off, in a pod: everyone may view and nobody may act, since every request would act anonymously.
 
-  {"roles": {"viewer": ["view", "status", "runbooks"]},
+  {"roles": {"oncall": ["status", "runbooks"]},
    "bindings": [{"role": "admin", "users": ["ana@acme.io"], "groups": ["sre-admins"]},
-                {"role": "developer", "groups": ["team-shop"], "namespaces": ["shop"]},
-                {"role": "viewer", "groups": ["engineering"], "clusters": ["staging"]}]}
+                {"role": "developer", "groups": ["team-shop"], "namespaces": ["shop"], "clusters": ["staging*"]},
+                {"role": "viewer", "groups": ["team-shop"], "namespaces": ["shop"], "clusters": ["prod-*"]}]}
 """
 import getpass
 import json
 import os
 import sys
 from datetime import datetime, timezone
+from fnmatch import fnmatchcase
 
 env_list = lambda name, default="": [x.strip() for x in os.environ.get(name, default).split(",") if x.strip()]
 
@@ -37,7 +39,8 @@ WRITE_ALLOW = {x.lower() for x in env_list("WRITE_ALLOW")}
 IN_CLUSTER = bool(os.environ.get("KUBERNETES_SERVICE_HOST"))
 PERMISSIONS = ("view", "status", "runbooks", "actions", "terminal")
 CLUSTER_WIDE = {"status", "runbooks"}  # pages about the cluster, not its objects: a binding's namespaces don't limit them
-BUILTIN_ROLES = {"admin": {"*"}, "developer": {"view", "actions", "status", "runbooks"}}
+BUILTIN_ROLES = {"admin": {"*"}, "developer": {"view", "actions", "terminal", "status", "runbooks"},
+                 "viewer": {"view", "status", "runbooks"}}
 
 
 def load_policy(path):
@@ -128,7 +131,12 @@ def scope(ident, permission="view"):
 
 
 def allows(sc, cluster, namespace):
-    return sc is None or any(c in ("*", cluster) and n in ("*", namespace) for c, n in sc)
+    return sc is None or any(fnmatchcase(cluster, c) and fnmatchcase(namespace, n) for c, n in sc)
+
+
+def in_cluster(sc, cluster):
+    """Anything in this cluster is in scope."""
+    return sc is None or any(fnmatchcase(cluster, c) for c, _ in sc)
 
 
 def can(ident, permission, cluster=None, namespace=None):

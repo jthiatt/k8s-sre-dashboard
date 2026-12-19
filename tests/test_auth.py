@@ -169,8 +169,7 @@ def dev(proxy, tmp_path):
 
 def test_a_developer_sees_only_their_namespace(dev):
     me = dev("get", "/api/me").json
-    assert me["roles"] == ["developer"] and me["permissions"] == ["actions", "runbooks", "status", "view"]
-    assert me["scope"] == ["*/shop"] and me["chat"] is False and me["terminal"] is False
+    assert me["roles"] == ["developer"] and me["permissions"] == ALL and me["scope"] == ["*/shop"]
     ws = dev("get", "/api/workloads").json["workloads"]
     assert ws and {w["namespace"] for w in ws} == {"shop"}
     cost = dev("get", "/api/cost").json
@@ -208,25 +207,41 @@ def test_a_developer_acts_only_in_their_namespace(dev, monkeypatch):
     assert r.status_code == 403 and "staging/data" in r.json["message"]
     assert not any("/namespaces/data/" in w[2] for w in demo.WRITES)
     assert dev("post", "/api/actions/restart", json={"cluster": "staging", "namespace": "shop", "kind": "Deployment", "name": "checkout"}).status_code == 200
-    r = dev("post", "/api/terminal", json={"cluster": "staging", "namespace": "shop", "name": "checkout-1"})
-    assert r.status_code == 403 and "terminal permission" in r.json["message"]
-    r = dev("post", "/api/chat", json={"message": "hi"})
-    assert r.status_code in (403, 404)
+    r = dev("post", "/api/terminal", json={"cluster": "staging", "namespace": "data", "name": "postgres-0"})
+    assert r.status_code == 403 and "staging/data" in r.json["message"]
+    assert dev("get", "/api/me").json["terminal"] is True
 
 
-def test_bindings_add_up(proxy, tmp_path):
-    proxy.setattr(auth, "POLICY", policy(tmp_path, {"roles": {"debugger": ["terminal"]}, "bindings": [
-        {"role": "developer", "groups": ["team-shop"], "namespaces": ["shop"]},
-        {"role": "developer", "users": ["dee@acme.io"], "namespaces": ["data"], "clusters": ["staging"]},
-        {"role": "debugger", "users": ["dee@acme.io"], "namespaces": ["shop"], "clusters": ["staging"]}]}))
+def test_bindings_add_up_per_environment(proxy, tmp_path):
+    proxy.setattr(auth, "POLICY", policy(tmp_path, {"bindings": [
+        {"role": "developer", "groups": ["team-shop"], "namespaces": ["shop"], "clusters": ["staging*"]},
+        {"role": "viewer", "groups": ["team-shop"], "namespaces": ["shop"], "clusters": ["prod-*"]},
+        {"role": "developer", "users": ["dee@acme.io"], "namespaces": ["data-*"], "clusters": ["staging"]}]}))
     ident = auth.identity(DEV)
-    assert auth.can(ident, "view", "prod-us-east-1", "shop") and auth.can(ident, "view", "staging", "data")
+    assert auth.can(ident, "actions", "staging", "shop") and auth.can(ident, "terminal", "staging", "shop")
+    assert auth.can(ident, "view", "prod-us-east-1", "shop") and auth.can(ident, "view", "prod-eu-west-1", "shop")
+    assert not auth.can(ident, "actions", "prod-us-east-1", "shop") and not auth.can(ident, "terminal", "prod-eu-west-1", "shop")
+    assert auth.can(ident, "view", "staging", "data-eu") and not auth.can(ident, "view", "prod-us-east-1", "data-eu")
     assert not auth.can(ident, "view", "prod-us-east-1", "data")
-    assert auth.can(ident, "terminal", "staging", "shop") and not auth.can(ident, "terminal", "prod-us-east-1", "shop")
     assert auth.scope(ident, "status") is None  # cluster-wide pages aren't limited by namespaces
     proxy.setattr(auth, "POLICY", policy(tmp_path, {"bindings": [  # everywhere wins over somewhere
         {"role": "developer", "groups": ["team-shop"], "namespaces": ["shop"]}, {"role": "developer", "users": ["dee@acme.io"]}]}))
     assert auth.scope(ident) is None
+
+
+def test_prod_is_read_only_for_a_developer_with_a_viewer_binding(proxy, tmp_path, monkeypatch):
+    from dashboard import actions
+    monkeypatch.setattr(actions, "ENABLED", True)
+    proxy.setattr(auth, "POLICY", policy(tmp_path, {"bindings": [
+        {"role": "developer", "groups": ["team-shop"], "namespaces": ["shop"], "clusters": ["staging"]},
+        {"role": "viewer", "groups": ["team-shop"], "namespaces": ["shop"], "clusters": ["prod-*"]}]}))
+    c = app.test_client()
+    ws = c.get("/api/workloads", headers=DEV).json["workloads"]
+    assert {(w["cluster"], w["namespace"]) for w in ws} == {(x, "shop") for x in ("staging", "prod-us-east-1", "prod-eu-west-1")}
+    body = {"kind": "Deployment", "namespace": "shop", "name": "checkout"}
+    r = c.post("/api/actions/restart", json={**body, "cluster": "prod-us-east-1", "confirm": "checkout"}, headers=DEV)
+    assert r.status_code == 403 and "prod-us-east-1/shop" in r.json["message"]
+    assert c.post("/api/actions/restart", json={**body, "cluster": "staging"}, headers=DEV).status_code == 200
 
 
 def test_a_role_with_only_cluster_pages(proxy, tmp_path):
