@@ -176,6 +176,7 @@ on localhost.
 | `AUTH_USER_HEADERS` / `AUTH_GROUPS_HEADERS` | `X-Forwarded-Email,X-Auth-Request-Email,X-Forwarded-User,X-Auth-Request-User` / `X-Forwarded-Groups,X-Auth-Request-Groups` | first header present wins |
 | `AUTH_SIGN_IN_URL` / `AUTH_SIGN_OUT_URL` | `/oauth2/start` / `/oauth2/sign_out` | where the UI sends you to sign in (`?rd=` is added) and out |
 | `ACCESS_POLICY` | – | JSON file of roles and bindings (see [Sign-in and roles](#sign-in-and-roles)); editable on the Access page if the app can write it |
+| `LDAP_URL` (and `LDAP_*`) | – | look up groups in LDAP; see [Sign-in and roles](#sign-in-and-roles) and `dashboard/ldap.py` |
 | `ACCESS_POLICY_CONFIGMAP` | – | `namespace/name` of a ConfigMap (key `access.json`) holding the policy instead, editable on the Access page; until it loads, nobody signed in has a role |
 | `WRITE_ALLOW` | everyone signed in | without `ACCESS_POLICY`: emails and groups allowed to make changes, comma-separated |
 | `ACTIONS_ENABLED` | off | `true`: restart, scale, delete pod, Argo CD sync and rollback (see [Actions](#actions)) |
@@ -245,20 +246,45 @@ access:
 | `status` | the Status page | no: it's about the whole cluster |
 | `runbooks` | Runbooks | no |
 
-Four roles are built in, from widest to narrowest:
+Five roles are built in, from widest to narrowest:
 
 | Role | Permissions | Usually bound to |
 |---|---|---|
 | `admin` | everything | everywhere (SRE, platform) |
 | `lead` | `view`, `actions`, `terminal`, `status`, `runbooks` | an org: every namespace of every team in it (staff engineers, architects) |
 | `developer` | the same | a team's namespaces |
-| `viewer` | `view`, `status`, `runbooks` | anywhere read-only is enough, e.g. prod |
+| `viewer` | `view`, `status`, `runbooks` | read-only: a team's or an org's namespaces (`teams:`/`orgs:`), or prod |
+| `observer` | `status`, `runbooks` | non-technical people (managers, support, product): the cluster pages, no objects |
 
 `teams` name a team's namespaces and `orgs` name an org's teams, so bindings say `teams: [shop]` or `orgs: [commerce]`
 instead of listing namespaces, and a new namespace only has to be added to its team. Add your own roles, or redefine
 any but `admin`, under `roles`, e.g.
-`oncall: [status, runbooks]`. Bindings give a role to users (their email, or their htpasswd name) and to groups (as
-the IdP names them).
+`oncall: [status, runbooks, view]`. Bindings give a role to users (their email, or their htpasswd name) and to groups (as
+the IdP names them, or from LDAP, below).
+
+**LDAP groups.** If your IdP already reads LDAP (Dex's or Keycloak's LDAP connector), its groups arrive with sign-in
+and bindings can use them as they are. Otherwise (basic auth, GitHub, Google), the dashboard can look up each user's
+groups in LDAP itself, and add them to the ones sign-in sent:
+
+```yaml
+ldap:
+  enabled: true
+  url: ldaps://ldap.acme.io
+  bindDN: cn=sre-dashboard,ou=services,dc=acme,dc=io   # read-only service account
+  existingSecret: sre-ldap                            # key bind-password
+  userBase: ou=people,dc=acme,dc=io                   # found by mail, uid or sAMAccountName
+  # groupBase: ou=groups,dc=acme,dc=io                # without memberOf: search groups that list the user
+access:
+  teams: {engineering: [eng-api, eng-web]}
+  bindings:
+    - {role: developer, groups: [ENG_DEVS], teams: [engineering]}
+    - {role: observer, groups: [FINANCE, SUPPORT]}
+```
+
+A group is known by its `cn`. Answers are cached for 5 minutes (`ldap.cacheSeconds`). If LDAP stops answering, a
+user's last answer is used for up to an hour and then none, so access only ever narrows; the Access page shows the
+error. Check access and the hover on your name show which groups came from LDAP. `ldap.caConfigMap` names a
+ConfigMap with `ca.crt` for a private CA, and `ldap.startTLS` upgrades `ldap://`.
 
 A binding with `namespaces`, `teams`, `orgs` and/or `clusters` (shell-style patterns: `prod-*`) limits its role to
 them. Bind

@@ -317,3 +317,27 @@ def test_team_patterns_and_per_environment_leads(proxy, tmp_path):
 def test_team_and_org_mistakes_stop_the_app(tmp_path, bad, message):
     with pytest.raises(ValueError, match=message):
         policy(tmp_path, bad)
+
+
+def test_an_observer_sees_only_cluster_pages(proxy, tmp_path):
+    proxy.setattr(auth, "POLICY", policy(tmp_path, {"bindings": [{"role": "observer", "groups": ["finance"]}]}))
+    c, who = app.test_client(), {"X-Forwarded-Email": "fin@acme.io", "X-Forwarded-Groups": "finance"}
+    me = c.get("/api/me", headers=who).json
+    assert me["roles"] == ["observer"] and me["permissions"] == ["runbooks", "status"] and me["chat"] is False
+    assert c.get("/api/status", headers=who).status_code == 200 and c.get("/api/runbooks", headers=who).status_code == 200
+    for path in ("/api/workloads", "/api/cost", "/api/clusters", "/api/vulns", "/api/pipelines", "/api/logs/staging/shop/x"):
+        assert c.get(path, headers=who).status_code == 403, path
+
+
+def test_a_viewer_bound_to_an_org_reads_its_namespaces_only(proxy, tmp_path, monkeypatch):
+    from dashboard import actions, terminal
+    monkeypatch.setattr(actions, "ENABLED", True)
+    monkeypatch.setattr(terminal, "ENABLED", True)
+    proxy.setattr(auth, "POLICY", policy(tmp_path, {**ORG, "bindings": [{"role": "viewer", "groups": ["pm"], "orgs": ["commerce"]}]}))
+    c, who = app.test_client(), {"X-Forwarded-Email": "pat@acme.io", "X-Forwarded-Groups": "pm"}
+    me = c.get("/api/me", headers=who).json
+    assert me["permissions"] == ["runbooks", "status", "view"] and me["scope"] == ["*/data", "*/shop"] and me["terminal"] is False
+    assert {w["namespace"] for w in c.get("/api/workloads", headers=who).json["workloads"]} == {"shop", "data"}
+    body = {"cluster": "staging", "namespace": "shop", "kind": "Deployment", "name": "checkout"}
+    assert c.post("/api/actions/restart", json=body, headers=who).status_code == 403
+    assert c.post("/api/terminal", json={**body, "name": "checkout-1"}, headers=who).status_code == 403

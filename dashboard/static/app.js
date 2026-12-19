@@ -674,16 +674,18 @@ views.access = async () => {
   const draw_ = () => {
     draw(view, html`
     <div class="head"><div><h1>Access</h1>
-      <p class="muted">Who may do what. Stored in ${page.source || "nowhere (no ACCESS_POLICY)"}${ro ? " · read-only here" : ""}.</p></div>
+      <p class="muted">Who may do what. Stored in ${page.source || "nowhere (no ACCESS_POLICY)"}${ro ? " · read-only here" : ""}.
+        ${page.ldap.enabled ? html`Groups also come from LDAP (<span class="mono">${page.ldap.url}</span>).` : ""}</p></div>
       <div class="filters">${ro ? "" : html`<span class="muted" id="ac-dirty">${dirty ? "Unsaved changes" : ""}</span>
         <button class="btn" type="button" id="ac-reset"${dirty ? "" : raw(" disabled")}>Discard</button>
         <button class="btn primary" type="button" id="ac-save"${dirty ? "" : raw(" disabled")}>Save</button>`}</div></div>
     ${page.error ? html`<div class="banner err"><strong>The stored policy has a problem; the last good one is in use.</strong> <span class="mono">${page.error}</span></div>` : ""}
+    ${page.ldap.error ? html`<div class="banner err"><strong>LDAP isn't answering; recent groups are reused for up to an hour.</strong> <span class="mono">${page.ldap.error}</span></div>` : ""}
     ${ro ? html`<div class="banner">This policy can't be changed from here${page.source ? html` (<span class="mono">${page.source}</span> isn't writable)` : ""}. With the Helm chart, set <span class="mono">access.editable: true</span> to keep it in a ConfigMap admins edit here.</div>` : ""}
     <div id="ac-err"></div>
 
     <section class="panel"><h2>Bindings</h2>
-      <p class="sub">Give a role to users and groups, optionally limited to teams, orgs, namespaces and clusters (comma-separated; patterns like <span class="mono">prod-*</span> work). No limit means everywhere.</p>
+      <p class="sub">Give a role to users and groups (from sign-in${page.ldap.enabled ? " or LDAP" : ""}), optionally limited to teams, orgs, namespaces and clusters (comma-separated; patterns like <span class="mono">prod-*</span> work). No limit means everywhere.</p>
       <table class="access"><thead><tr><th>Role</th><th>Users</th><th>Groups</th><th>Teams</th><th>Orgs</th><th>Namespaces</th><th>Clusters</th><th></th></tr></thead><tbody>
       ${d.bindings.map((b, i) => html`<tr>
         <td><select class="filter" data-path="bindings.${i}.role"${ro ? raw(" disabled") : ""}>${roleNames().map((r) => html`<option${r === b.role ? raw(" selected") : ""}>${r}</option>`)}</select></td>
@@ -731,6 +733,7 @@ views.access = async () => {
     const x = await r.json();
     draw($("#ac-result"), r.ok ? html`<dl class="kv">
       <dt>Roles</dt><dd>${x.roles.length ? csv(x.roles) : html`<span class="badge HIGH">none: sees "No access"</span>`}</dd>
+      ${x.ldap_groups?.length ? html`<dt>LDAP groups</dt><dd>${csv(x.ldap_groups)}</dd>` : ""}
       ${x.orgs.length ? html`<dt>Orgs</dt><dd>${csv(x.orgs)}</dd>` : ""}${x.teams.length ? html`<dt>Teams</dt><dd>${csv(x.teams)}</dd>` : ""}
       ${Object.entries(x.where).map(([p, w]) => html`<dt>${p}</dt><dd>${whereText(w)}</dd>`)}</dl>` : html`<div class="banner err">${x.error}</div>`);
   };
@@ -1618,7 +1621,7 @@ meReady.then((me) => {
   if (!me?.user) return;
   const el = $("#user");
   el.textContent = me.user.replace(/^local:/, "");
-  el.title = `${me.local ? "Local session (your kubeconfig)" : `Signed in as ${me.user}`}${me.groups.length ? `\nGroups: ${me.groups.join(", ")}` : ""}`
+  el.title = `${me.local ? "Local session (your kubeconfig)" : `Signed in as ${me.user}`}${me.groups.length ? `\nGroups: ${me.groups.map((x) => me.ldap_groups?.includes(x) ? `${x} (LDAP)` : x).join(", ")}` : ""}`
     + `${me.roles.length ? `\nRoles: ${me.roles.join(", ")}` : ""}`
     + `${me.orgs?.length ? `\nOrgs: ${me.orgs.join(", ")}` : ""}${me.teams?.length ? `\nTeams: ${me.teams.join(", ")}` : ""}`
     + `\nMay: ${me.permissions.join(", ") || "nothing"}`

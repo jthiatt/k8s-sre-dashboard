@@ -9,7 +9,7 @@ from urllib.parse import urlparse
 
 from flask import stream_with_context, Flask, Response, abort, g, jsonify, render_template, request
 
-from dashboard import access, actions, auth, chat, explain, gitops, hubble, resources, history, logs, misconfig, cost, kube, pipelines, runbooks, status, terminal, throttling, vulns, workloads
+from dashboard import access, actions, auth, chat, ldap, explain, gitops, hubble, resources, history, logs, misconfig, cost, kube, pipelines, runbooks, status, terminal, throttling, vulns, workloads
 
 app = Flask(__name__)
 pool = ThreadPoolExecutor(max_workers=16)
@@ -266,7 +266,7 @@ def _access_page():
     namespaces = sorted({w["namespace"] for c in kube.clusters() for w in _safe(workloads.workloads, c)})
     users = [{**u, "last": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(u["last"])),
               **effective({"user": u["user"], "groups": u["groups"], "local": False})} for u in access.seen_users()]
-    return {**access.status(), "policy": policy, "builtin_roles": {k: sorted(v) for k, v in auth.BUILTIN_ROLES.items()},
+    return {**access.status(), "ldap": ldap.status(), "policy": policy, "builtin_roles": {k: sorted(v) for k, v in auth.BUILTIN_ROLES.items()},
             "permissions": list(auth.PERMISSIONS), "cluster_wide": sorted(auth.CLUSTER_WIDE),
             "clusters": kube.clusters(), "namespaces": namespaces, "users": users}
 
@@ -328,11 +328,13 @@ def api_access_check():
     groups = b.get("groups") or []
     if isinstance(groups, str):
         groups = [x.strip() for x in groups.split(",") if x.strip()]
+    from_ldap = ldap.groups(b["user"].strip())  # as at sign-in
+    groups = [*groups, *(x for x in from_ldap if x not in groups)]
     try:
         policy = auth.parse(b["policy"]) if b.get("policy") is not None else auth.POLICY
     except ValueError as e:
         return jsonify({"error": str(e)}), 400
-    return jsonify(effective({"user": b["user"].strip(), "groups": groups, "local": False}, policy))
+    return jsonify({**effective({"user": b["user"].strip(), "groups": groups, "local": False}, policy), "ldap_groups": from_ldap})
 
 
 @app.get("/healthz")
