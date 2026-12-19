@@ -176,11 +176,19 @@ actions:
   # deployments and jobs to the write ClusterRole. Needs enabled. Who may create where follows the actions permission.
   createWorkloads: false
   # -- Building from a Git repo in New workload (needs createWorkloads). The repo's Dockerfile needs a `test` stage
-  # that runs its unit tests. Builds run as Jobs in the workload's namespace and push to registry.
+  # that runs its unit tests. Builds run as Jobs (in namespace, or else the workload's) and push to registry.
   build:
+    # -- BUILD_NAMESPACE: run every build here (create it, labelled pod-security.kubernetes.io/enforce: privileged).
+    # The repo's code then never shares a namespace with a team's Secrets or service accounts, and the chart adds a
+    # NetworkPolicy: nothing may connect in, and builds reach only public addresses (Git, registries), DNS and egressTo.
+    namespace: ""
+    # -- More NetworkPolicy peers builds may reach. An in-cluster registry is matched by its pods, not its Service IP:
+    # [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: registry}}, podSelector: {matchLabels: {app: registry}}}]
+    egressTo: []
+    runtimeClass: ""    # BUILD_RUNTIME_CLASS: e.g. gvisor or kata, to sandbox the unconfined build pods
     registry: ""        # BUILD_REGISTRY, e.g. ghcr.io/acme/builds; empty: image only
     pullRegistry: ""    # BUILD_PULL_REGISTRY, if nodes pull from a different address
-    pushSecret: ""      # BUILD_PUSH_SECRET: a dockerconfigjson Secret in each namespace builds run in
+    pushSecret: ""      # BUILD_PUSH_SECRET: a dockerconfigjson Secret in the namespace(s) builds run in
     insecure: false     # BUILD_INSECURE_REGISTRY: plain-HTTP registry
 
 # -- Cluster-wide read-only access (pods, logs, events, workloads, metrics, Trivy reports, Argo CD apps).

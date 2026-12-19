@@ -314,7 +314,7 @@ the free GPUs of each model, and warnings (more GPUs than are free, more than on
 
 For GitHub repos the dashboard checks these as you type and refuses a repo that fails them. For other Git hosts the
 build checks them. The build is a Job in the same namespace (`build-<name>-<id>`, with its logs on the Workloads
-page). It clones the branch, builds the `test` stage with rootless [Podman](https://podman.io)
+page), or in `BUILD_NAMESPACE` when that's set. It clones the branch, builds the `test` stage with rootless [Podman](https://podman.io)
 so the tests run, and stops there if any fail. Only then does it build the image and push it to
 `BUILD_REGISTRY/<namespace>/<name>:<id>`. When the build succeeds, the dashboard creates your Deployment or Job with
 that image (it checks every 15 seconds; a build that finished more than 10 minutes ago is left alone, so deleting
@@ -325,7 +325,9 @@ the workload sticks). [sre-dashboard-demo-app](https://github.com/jthiatt/sre-da
 |---|---|
 | `BUILD_REGISTRY` | where builds push (`ghcr.io/acme/builds`); unset turns Git builds off |
 | `BUILD_PULL_REGISTRY` | where nodes pull the same images from, if that differs |
-| `BUILD_PUSH_SECRET` | a `kubernetes.io/dockerconfigjson` Secret, in each namespace builds run in, for pushing |
+| `BUILD_PUSH_SECRET` | a `kubernetes.io/dockerconfigjson` Secret, in the namespace(s) builds run in, for pushing |
+| `BUILD_NAMESPACE` | run every build in this one namespace (chart: `actions.build.namespace`). **Recommended**: a build runs the repo's own code (its tests) in a pod that needs Pod Security `privileged`, so keep it away from your teams' namespaces. The chart adds a NetworkPolicy there: nothing may connect in, and builds may reach only DNS, public addresses (Git hosts, registries) and `actions.build.egressTo` (an in-cluster registry, matched by its pods' labels: NetworkPolicy never sees a Service IP) — not the API server, cluster services or cloud metadata |
+| `BUILD_RUNTIME_CLASS` | a RuntimeClass for build pods, e.g. `gvisor` or `kata`, to sandbox them (chart: `actions.build.runtimeClass`) |
 | `BUILD_INSECURE_REGISTRY` | `true` for a plain-HTTP registry |
 | `BUILD_SIGNING_KEY` | signs the workload each build Job carries; the dashboard deploys only build Jobs it signed, shaped like the ones New workload makes. The chart generates it. Unset: a key per process, so a build still running across a restart isn't deployed |
 | `BUILD_IMAGE`, `BUILD_GIT_IMAGE` | Podman (`quay.io/podman/stable:v6.2.1`, run as its `podman` user) and git |

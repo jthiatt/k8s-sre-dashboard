@@ -214,3 +214,9 @@ tests:
       existingSecret: s
     asserts:
       - contains: {path: "spec.template.spec.containers[0].env", content: {name: ARGOCD_TOKEN, valueFrom: {secretKeyRef: {name: s, key: argocd-token, optional: true}}}}
+  - it: passes the build namespace and runtime class
+    set:
+      actions: {enabled: true, createWorkloads: true, build: {namespace: builds, runtimeClass: gvisor}}
+    asserts:
+      - contains: {path: "spec.template.spec.containers[0].env", content: {name: BUILD_NAMESPACE, value: builds}}
+      - contains: {path: "spec.template.spec.containers[0].env", content: {name: BUILD_RUNTIME_CLASS, value: gvisor}}

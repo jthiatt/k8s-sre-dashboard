@@ -261,3 +261,21 @@ def test_what_new_workload_builds_passes_the_check(monkeypatch, kind):
                             command=["python", "train.py"], max_hours=4, repo="https://github.com/acme/train")
     writes, audits = _reconcile_one(monkeypatch, posted[0])
     assert writes == [builds.PATHS[kind].format("ml")] and audits[0]["result"] == "ok", audits
+
+
+def test_builds_can_run_in_their_own_namespace(monkeypatch):
+    """BUILD_NAMESPACE: the repo's code runs away from the team's namespace; the workload still lands there (#109)."""
+    monkeypatch.setattr(builds, "NAMESPACE", "builds")
+    monkeypatch.setattr(builds, "RUNTIME_CLASS", "gvisor")
+    wl = built_workload("ml")
+    j = builds.job("ml", "web", "261219120000", "https://github.com/acme/web", "main", None, wl, "dee")
+    md, pod = j["metadata"], j["spec"]["template"]["spec"]
+    assert md["namespace"] == "builds" and md["labels"]["sre-dashboard/for-namespace"] == "ml" and len(md["name"]) <= 63
+    assert pod["runtimeClassName"] == "gvisor" and pod["enableServiceLinks"] is False
+    assert "/ml/web:" in next(e["value"] for e in pod["containers"][0]["env"] if e["name"] == "DEST")
+    writes, audits = _reconcile_one(monkeypatch, j)
+    assert writes == ["/apis/apps/v1/namespaces/ml/deployments"] and audits[0]["result"] == "ok"
+    # a build Job in a team's namespace still deploys only there, whatever its workload says
+    other = _job_for(built_workload("payments"))
+    writes, audits = _reconcile_one(monkeypatch, other)
+    assert writes == [] and audits[0]["result"] == "refused"
