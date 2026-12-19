@@ -159,6 +159,8 @@ views.overview = async () => {
   }, {})).sort((a, b) => b.vulns.risk - a.vulns.risk);
   const sum = (k) => cs.reduce((a, c) => a + c[k], 0);
   const hot = ws.filter(throttled).sort((a, b) => b.throttle.peak - a.throttle.peak), measured = ws.some((w) => w.throttle != null);
+  const gpuWs = ws.filter((w) => w.gpu_usage), wasted = gpuWs.filter((w) => w.gpu_usage.level).sort((a, b) => b.gpu_usage.idle_monthly - a.gpu_usage.idle_monthly);
+  const emptyNodes = cs.flatMap((c) => (c.gpu_nodes || []).filter((n) => n.allocated < n.gpus).map((n) => ({ ...n, cluster: c.name }))).sort((a, b) => b.free_monthly - a.free_monthly);
   draw(view, html`
     <div class="head"><div><h1>${problems.length ? `${plural(problems.length, "workload")} need${problems.length === 1 ? "s" : ""} attention` : "All workloads healthy"}</h1>
       <p class="muted">${plural(cs.length, "cluster")} · ${plural(ws.length, "workload")} · ${plural(sum("pods"), "pod")}</p></div></div>
@@ -193,6 +195,15 @@ views.overview = async () => {
           ${hot.length > 8 ? html`<p><a href="#/workloads?throttled=1">All ${hot.length} throttled workloads</a></p>` : ""}`
           : html`<p class="muted">${measured ? "No workload is paused in 5% or more of its CPU periods." : "Not measured: throttling needs Prometheus with cAdvisor metrics (PROMETHEUS_URL)."}</p>`}
       </section>
+      ${gpuWs.length || emptyNodes.length ? html`<section class="panel" id="idle-gpus"><h2>Idle GPUs</h2>
+        ${wasted.length || emptyNodes.length ? html`<ul class="attention">
+          ${wasted.slice(0, 6).map((w) => html`<li><span class="badge ${GPU_LEVEL[w.gpu_usage.level][0]}">${pct(w.gpu_usage.util_avg)}</span>
+            <span class="what"><a class="name" href="${wlHref(w, "cost")}">${w.name}</a><span class="sub"> ${w.cluster}/${w.namespace} · ${w.gpu} × ${w.gpu_usage.model || "GPU"} · ${money(w.gpu_usage.idle_monthly)}/month idle</span></span></li>`)}
+          ${emptyNodes.slice(0, 4).map((n) => html`<li><span class="badge CRITICAL">${n.gpus - n.allocated} free</span>
+            <span class="what"><span class="mono">${n.name}</span><span class="sub"> ${n.cluster} · ${n.allocated} of ${n.gpus} ${n.model || "GPUs"} held · ${money(n.free_monthly)}/month unallocated</span></span></li>`)}</ul>
+          <p><a href="#/gpu">All GPUs</a></p>`
+          : html`<p class="muted">${gpuWs.some((w) => w.gpu_usage.util_avg != null) ? "Every GPU averaged 40% busy or more over 24 hours." : "Not measured: GPU utilization needs the DCGM exporter in Prometheus (PROMETHEUS_URL)."} <a href="#/gpu">All GPUs</a></p>`}
+      </section>` : ""}
     </div>
     <section><h2>Clusters</h2><div id="clusters"></div></section>`);
   makeTable($("#clusters"), [
