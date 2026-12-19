@@ -16,6 +16,8 @@ MAX_MEMORY = workloads.qty(os.environ.get("MAX_MEMORY", "64Gi"))
 CREATE = os.environ.get("CREATE_WORKLOADS_ENABLED", "").lower() in ("1", "true", "yes")
 MAX_GPUS = int(os.environ.get("MAX_GPUS", "8"))  # per created workload, all replicas together
 MAX_JOB_HOURS = int(os.environ.get("MAX_JOB_HOURS", "72"))
+# Registries images may come from (prefixes: ghcr.io/acme, registry.internal:5000). Empty: any (#112)
+ALLOWED_REGISTRIES = [r.strip().rstrip("/") for r in os.environ.get("ALLOWED_IMAGE_REGISTRIES", "").split(",") if r.strip()]
 PLURAL = {"Deployment": "deployments", "StatefulSet": "statefulsets", "DaemonSet": "daemonsets"}
 
 
@@ -112,9 +114,20 @@ def argo_rollback(cluster, namespace, name, user, history_id=None, **_):
 IMAGE = re.compile(r"^[a-z0-9]([a-z0-9._/:-]*[a-z0-9])?(:[\w][\w.-]{0,127})?(@sha256:[a-f0-9]{64})?$", re.I)
 
 
+def full_name(image):
+    """nginx:1.27 -> docker.io/library/nginx:1.27, acme/app -> docker.io/acme/app; others as they are."""
+    first = image.split("/", 1)[0]
+    if "/" in image and ("." in first or ":" in first or first == "localhost"):
+        return image
+    return f"docker.io/{image if '/' in image else 'library/' + image}"
+
+
 def _image(image):
     if not isinstance(image, str) or not IMAGE.match(image) or len(image) > 255:
         raise Refused("Give an image like nginx:1.27-alpine or ghcr.io/acme/app:1.4.2")
+    allowed = [*ALLOWED_REGISTRIES, *([builds.PULL] if ALLOWED_REGISTRIES and builds.PULL else [])]  # builds always pass
+    if allowed and not any(full_name(image).startswith(full_name(r) + "/") or image.startswith(r + "/") for r in allowed):
+        raise Refused(f"Images here come from {', '.join(ALLOWED_REGISTRIES)} only (ALLOWED_IMAGE_REGISTRIES)")
 
 
 def _container(w, name):

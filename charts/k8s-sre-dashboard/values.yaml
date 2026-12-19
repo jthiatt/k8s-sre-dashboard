@@ -175,6 +175,9 @@ actions:
   # -- Also let people create Deployments and Jobs from the GPUs page (CREATE_WORKLOADS_ENABLED), and add create on
   # deployments and jobs to the write ClusterRole. Needs enabled. Who may create where follows the actions permission.
   createWorkloads: false
+  # -- Registry prefixes images set or created from the dashboard may come from (ALLOWED_IMAGE_REGISTRIES), e.g.
+  # [ghcr.io/acme, registry.internal:5000]. Empty: any.
+  allowedImageRegistries: []
   # -- Building from a Git repo in New workload (needs createWorkloads). The repo's Dockerfile needs a `test` stage
   # that runs its unit tests. Builds run as Jobs in the workload's namespace and push to registry.
   build:
