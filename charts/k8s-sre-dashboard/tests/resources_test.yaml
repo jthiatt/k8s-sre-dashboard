@@ -151,3 +151,27 @@ tests:
       actions: {enabled: true, createWorkloads: true}
     asserts:
       - hasDocuments: {count: 0}
+  - it: runs Redis, reachable only from the dashboard, for more than one replica
+    template: templates/redis.yaml
+    set:
+      redis.enabled: true
+    asserts:
+      - hasDocuments: {count: 4}
+      - isKind: {of: Secret}
+        documentIndex: 0
+      - equal: {path: "spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem", value: true}
+        documentIndex: 1
+      - equal: {path: "spec.ingress[0].from[0].podSelector.matchLabels", value: {app.kubernetes.io/name: k8s-sre-dashboard, app.kubernetes.io/instance: RELEASE-NAME}}
+        documentIndex: 3
+  - it: adds a PodDisruptionBudget only with more than one replica
+    template: templates/pdb.yaml
+    set:
+      replicaCount: 2
+      redis.enabled: true
+    asserts:
+      - isKind: {of: PodDisruptionBudget}
+      - equal: {path: spec.minAvailable, value: 1}
+  - it: needs no PodDisruptionBudget for one replica
+    template: templates/pdb.yaml
+    asserts:
+      - hasDocuments: {count: 0}

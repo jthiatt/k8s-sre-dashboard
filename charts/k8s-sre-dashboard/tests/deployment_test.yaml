@@ -220,3 +220,25 @@ tests:
     asserts:
       - contains: {path: "spec.template.spec.containers[0].env", content: {name: BUILD_NAMESPACE, value: builds}}
       - contains: {path: "spec.template.spec.containers[0].env", content: {name: BUILD_RUNTIME_CLASS, value: gvisor}}
+  - it: rolls updates one replica at a time
+    asserts:
+      - equal: {path: spec.strategy, value: {type: RollingUpdate, rollingUpdate: {maxSurge: 1, maxUnavailable: 0}}}
+      - equal: {path: spec.replicas, value: 1}
+  - it: refuses more than one replica without Redis
+    set:
+      replicaCount: 2
+    asserts:
+      - failedTemplate: {errorPattern: "replicaCount > 1 needs Redis"}
+  - it: points replicas at the bundled Redis
+    set:
+      replicaCount: 3
+      redis.enabled: true
+    asserts:
+      - equal: {path: spec.replicas, value: 3}
+      - contains: {path: "spec.template.spec.containers[0].env", content: {name: REDIS_URL, value: "redis://:$(REDIS_PASSWORD)@RELEASE-NAME-k8s-sre-dashboard-redis:6379/0"}}
+  - it: or at your own
+    set:
+      replicaCount: 2
+      redis.existingSecret: my-redis
+    asserts:
+      - contains: {path: "spec.template.spec.containers[0].env", content: {name: REDIS_URL, valueFrom: {secretKeyRef: {name: my-redis, key: url}}}}

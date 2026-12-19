@@ -10,7 +10,7 @@ import secrets
 import threading
 import time
 
-from dashboard import actions, auth, kube
+from dashboard import actions, auth, kube, store
 
 ENABLED = os.environ.get("TERMINAL_ENABLED", "").lower() in ("1", "true", "yes")
 MAX_SESSIONS = int(os.environ.get("TERMINAL_MAX_SESSIONS", "10"))  # each holds a server thread while it's open
@@ -21,6 +21,20 @@ NO_SHELL = (" The image may have no shell (distroless). Try an ephemeral debug c
             "kubectl debug -it {pod} -n {ns} --image=busybox --target={container}")
 
 _sessions, _lock = {}, threading.Lock()
+_listening = threading.Lock()
+
+
+# With Redis (#118), keystrokes and resizes may reach any replica: they're published, and the replica holding the
+# shell (the one streaming its output) applies them.
+def _remote_input(channel, m):
+    s = _sessions.get(channel.split(":", 1)[1])
+    if s and s["ws"]:
+        _apply(s, m.get("data"), m.get("cols"), m.get("rows"))
+
+
+def _listen():
+    if store.enabled() and _listening.acquire(blocking=False):
+        store.subscribe("term:*", _remote_input)
 
 
 def open_session(ident, b):
@@ -57,6 +71,9 @@ def open_session(ident, b):
         with _lock:
             _sessions.pop(sid, None)
         return refuse("error", 502, f"Couldn't start a shell: {type(e).__name__}: {e}"[:400])
+    if store.enabled():
+        _listen()
+        store.put(f"terminal:{sid}", {"user": s["user"]}, 86400)
     auth.audit(ident, "exec", cluster, namespace, "Pod", pod, container=container, message="opened a terminal")
     return s, None
 
@@ -90,16 +107,31 @@ def _ended(s, status, tail):
 
 
 def find(ident, sid):
-    """The session, only for the user who opened it."""
+    """The session, only for the user who opened it. With Redis, one open on another replica: {"id", "user", "remote"}."""
     s = _sessions.get(sid)
+    if not s and store.enabled() and isinstance(sid, str) and len(sid) <= 64:
+        meta = store.get(f"terminal:{sid}")
+        s = meta and {"id": sid, "user": meta["user"], "remote": True}
     return s if s and ident and s["user"] == ident["user"] else None
 
 
 def write(s, data):
-    s["ws"].write_channel(0, data.encode())
+    if s.get("remote"):
+        store.publish(f"term:{s['id']}", {"data": data})
+    else:
+        _apply(s, data, None, None)
 
 
 def resize(s, cols, rows):
+    if s.get("remote"):
+        store.publish(f"term:{s['id']}", {"cols": cols, "rows": rows})
+    else:
+        _apply(s, None, cols, rows)
+
+
+def _apply(s, data, cols, rows):
+    if isinstance(data, str):
+        s["ws"].write_channel(0, data.encode())
     if all(isinstance(v, int) and 0 < v <= 1000 for v in (cols, rows)):
         s["ws"].write_channel(4, json.dumps({"Width": cols, "Height": rows}))
 
@@ -108,6 +140,11 @@ def close(s):
     with _lock:
         if _sessions.pop(s["id"], None) is None:
             return
+    if store.enabled():
+        try:
+            store.drop(f"terminal:{s['id']}")
+        except Exception:
+            pass
     try:
         s["ws"].close()
     finally:

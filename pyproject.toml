@@ -11,10 +11,12 @@ dependencies = [
     "ldap3>=2.9.1",
     "markdown-it-py>=4.3.0",
     "protobuf>=7.37.0",
+    "redis>=6",
 ]
 
 [dependency-groups]
 dev = [
+    "fakeredis>=2.41.0",
     "pytest>=9.2.0",
     "pytest-cov>=7.1.0",
     "pytest-playwright>=0.10.0",
