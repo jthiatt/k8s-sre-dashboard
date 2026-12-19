@@ -241,3 +241,20 @@ def test_runbooks_from_several_dirs_later_wins(tmp_path, monkeypatch):
     assert sorted(r["title"] for r in runbooks.search("")) == ["Nodes", "Our DNS"]
     assert runbooks.get("dns")["title"] == "Our DNS" and runbooks.get("nodes")["title"] == "Nodes"
     assert runbooks.get("../x") is None and runbooks.get("nope") is None
+
+
+def test_log_endpoints_take_only_kubernetes_names_and_a_bounded_tail(monkeypatch):
+    """Names go into API paths; tail mustn't pull a whole log into memory (#114)."""
+    from dashboard import app as appmod, kube
+    seen = []
+    monkeypatch.setattr(kube, "log_lines", lambda c, ns, pod, container=None, tail=500, **kw: seen.append((pod, container, tail)) or iter(["x"]))
+    c = appmod.app.test_client()
+    for path in ("/api/logs/prod-us-east-1/shop/..", "/api/logs/prod-us-east-1/shop/a%3Fb", "/api/logs/nope/shop/web-1",
+                 "/api/logs/prod-us-east-1/shop/web-1?container=a%3Fb", "/api/logs/prod-us-east-1/shop/Bad/web",
+                 "/api/logs/prod-us-east-1/../Deployment/web"):
+        assert c.get(path).status_code == 404, path
+    assert c.get("/api/logs/prod-us-east-1/shop/web-1?tail=lots").status_code == 400
+    c.get("/api/logs/prod-us-east-1/shop/web-1?tail=100000000").get_data()
+    assert seen == [("web-1", None, appmod.MAX_TAIL)]
+    from dashboard import chat
+    assert "error" in chat.pod_logs("prod-us-east-1", "shop", "..")
