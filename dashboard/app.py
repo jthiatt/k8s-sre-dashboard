@@ -54,6 +54,23 @@ def enriched(cluster):
     return rows
 
 
+# Script only from this app (no inline script: an injected <script> or onerror can't run), no framing (a page
+# elsewhere can't trick a click on Restart), images only from here (a model answer can't send data out in an image
+# URL). Inline style attributes stay: the UI and xterm set them. Fonts: Google Fonts, as index.html loads them.
+CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+       "font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self'; object-src 'none'; "
+       "base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
+SECURITY_HEADERS = {"Content-Security-Policy": CSP, "X-Frame-Options": "DENY", "X-Content-Type-Options": "nosniff",
+                    "Referrer-Policy": "same-origin"}
+
+
+@app.after_request
+def security_headers(resp):
+    for k, v in SECURITY_HEADERS.items():
+        resp.headers.setdefault(k, v)
+    return resp
+
+
 @app.before_request
 def who():
     access.refresh()

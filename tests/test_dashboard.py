@@ -241,3 +241,15 @@ def test_runbooks_from_several_dirs_later_wins(tmp_path, monkeypatch):
     assert sorted(r["title"] for r in runbooks.search("")) == ["Nodes", "Our DNS"]
     assert runbooks.get("dns")["title"] == "Our DNS" and runbooks.get("nodes")["title"] == "Nodes"
     assert runbooks.get("../x") is None and runbooks.get("nope") is None
+
+
+def test_every_response_has_security_headers():
+    """No framing (clickjacking a Restart), script only from the app, images only from here (#105)."""
+    from dashboard.app import app
+    c = app.test_client()
+    for path in ("/", "/api/me", "/healthz", "/static/app.js", "/api/nope"):
+        h = c.get(path).headers
+        assert h["X-Frame-Options"] == "DENY" and h["X-Content-Type-Options"] == "nosniff", path
+        assert h["Referrer-Policy"] == "same-origin", path
+        csp = dict(d.strip().split(" ", 1) for d in h["Content-Security-Policy"].split(";"))
+        assert csp["frame-ancestors"] == "'none'" and csp["script-src"] == "'self'" and csp["img-src"] == "'self' data:", path
