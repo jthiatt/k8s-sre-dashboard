@@ -84,3 +84,12 @@ def test_only_one_replica_deploys_a_build(shared, monkeypatch):
     first, _ = _reconcile_one(monkeypatch, _job_for(built_workload()))
     second, _ = _reconcile_one(monkeypatch, _job_for(built_workload()))  # another replica: its own empty _done
     assert len(first) == 1 and second == []
+
+
+def test_recent_changes_are_shared_and_capped(shared, monkeypatch):
+    from dashboard import auth
+    monkeypatch.setattr(auth, "RECENT_MAX", 2)
+    for name in ("a", "b", "c"):
+        auth.audit({"user": "ana"}, "restart", "prod", "shop", "Deployment", name)
+    assert [c["name"] for c in auth.recent()] == ["c", "b"] and shared.llen("sre:audit") == 2
+    assert all(e["name"] not in ("a", "b", "c") for e in auth._recent)  # kept in Redis, not here
