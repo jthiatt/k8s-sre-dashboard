@@ -35,6 +35,7 @@ One replica with a read-only ClusterRole (no Secrets), non-root and a read-only 
 | `runbooks.files` | your runbooks as `name.md: <markdown>`; a built-in with the same name is replaced |
 | `runbooks.existingConfigMap` | or a ConfigMap of `*.md` files |
 | `runbooks.gitSync.enabled`, `.repo`, `.subPath` | or keep a runbook repo synced by a git-sync sidecar |
+| `actions.namespaces`, `actions.argocdNamespace` | where the dashboard's service account may change things: RoleBindings in just those namespaces (plus patching Applications in `argocd`) instead of everywhere. Empty: everywhere, kube-system and the dashboard's own namespace included. Actions in other namespaces then fail with the API's 403, whatever the policy says |
 | `networkPolicy.enabled`, `.ingressNamespace`, `.from` | on: only the ingress controller's namespace (required with an ingress) and the peers in `from` may reach the dashboard; without an ingress, nothing in the cluster (port-forward still works). Egress stays open |
 | `ingress.enabled` | off by default; [`values.yaml`](../charts/k8s-sre-dashboard/values.yaml) has an oauth2-proxy example. Don't expose it without SSO |
 

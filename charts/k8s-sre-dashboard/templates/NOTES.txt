@@ -21,3 +21,7 @@ Everyone who can sign in may view{{ if .Values.actions.writeAllow }}; {{ join ",
 
 Sign-in is off: anyone who can reach the dashboard can read every pod's logs.{{ if not (.Values.networkPolicy | default dict).enabled }} networkPolicy is off too, so that's any pod in the cluster.{{ end }} Turn on auth.enabled before exposing it.
 {{- end }}
+{{- if and .Values.actions.enabled .Values.rbac.create (not .Values.actions.namespaces) }}
+
+Actions may change workloads in every namespace, kube-system included. Set actions.namespaces to the ones your teams own.
+{{- end }}

@@ -190,6 +190,12 @@ actions:
   # -- Also let people create Deployments and Jobs from the GPUs page (CREATE_WORKLOADS_ENABLED), and add create on
   # deployments and jobs to the write ClusterRole. Needs enabled. Who may create where follows the actions permission.
   createWorkloads: false
+  # -- Namespaces the dashboard may change. Set: the write rules are bound there only (RoleBindings), so a
+  # compromised dashboard can't touch kube-system, itself or anything unlisted; actions elsewhere fail with the API's
+  # 403. Empty: everywhere (a ClusterRoleBinding), as before.
+  namespaces: []
+  # -- With namespaces set: where Argo CD's Applications live, for sync, rollback and refresh ("" for none)
+  argocdNamespace: argocd
   # -- Registry prefixes images set or created from the dashboard may come from (ALLOWED_IMAGE_REGISTRIES), e.g.
   # [ghcr.io/acme, registry.internal:5000]. Empty: any.
   allowedImageRegistries: []
