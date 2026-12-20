@@ -252,6 +252,10 @@ Every change someone tries, allowed or denied, and every refused sign-in, is a J
  "cluster": "prod-us-east-1", "namespace": "shop", "kind": "Deployment", "name": "checkout", "result": "ok"}
 ```
 
+Each change to an object is also a Kubernetes Event on it (`reason: SreDashboardRestart`, `sre-dashboard: ana@acme.io
+restart`; a Warning when denied or failed), so it shows on the object's Events tab here and in `kubectl get events` (not `kubectl describe`, which matches by UID). Events
+expire (an hour by default), so ship the stdout lines for a lasting record. `AUDIT_EVENTS=false` turns them off.
+
 **Your own proxy instead.** If an ingress `auth-url`, Google IAP or another proxy already signs people in, set
 `AUTH_PROXY=true` and the dashboard takes the user from its headers (`AUTH_USER_HEADERS`, `AUTH_GROUPS_HEADERS`).
 Only do this when the proxy is the only way in: anyone who can reach the pod directly can send those headers. Limit

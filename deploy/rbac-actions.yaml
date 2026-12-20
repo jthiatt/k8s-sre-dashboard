@@ -15,6 +15,9 @@ rules:
   - apiGroups: [""]    # delete pod
     resources: [pods]
     verbs: [delete]
+  - apiGroups: [""]    # each change is also an Event on the object it changed
+    resources: [events]
+    verbs: [create]
   - apiGroups: [autoscaling]  # create, change or remove a HorizontalPodAutoscaler
     resources: [horizontalpodautoscalers]
     verbs: [create, patch, delete]

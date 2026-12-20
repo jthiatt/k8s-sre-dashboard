@@ -30,6 +30,7 @@ import getpass
 import json
 import os
 import sys
+import threading
 from datetime import datetime, timezone
 from fnmatch import fnmatchcase
 
@@ -223,4 +224,34 @@ def audit(ident, action, cluster, namespace, kind, name, result="ok", **detail):
              "user": (ident or {}).get("user"), "groups": (ident or {}).get("groups", []), "action": action,
              "cluster": cluster, "namespace": namespace, "kind": kind, "name": name, "result": result, **detail}
     print(json.dumps(entry), file=sys.stdout, flush=True)
+    if AUDIT_EVENTS and cluster and namespace and kind and name and result not in ("proposed",):
+        threading.Thread(target=_event, args=(entry,), daemon=True).start()
     return entry
+
+
+# Also record each change as a Kubernetes Event on the object (#117): it shows on the object's Events tab and in
+# kubectl get events, and outlives the pod's stdout. Events expire (the API server keeps them ~1h by default), so ship
+# the stdout lines for a lasting record.
+AUDIT_EVENTS = os.environ.get("AUDIT_EVENTS", "true").lower() not in ("0", "false", "no")
+API_VERSION = {"Deployment": "apps/v1", "StatefulSet": "apps/v1", "DaemonSet": "apps/v1", "Job": "batch/v1", "CronJob": "batch/v1",
+               "Pod": "v1", "Application": "argoproj.io/v1alpha1", "HorizontalPodAutoscaler": "autoscaling/v2",
+               "VerticalPodAutoscaler": "autoscaling.k8s.io/v1"}
+
+
+def _event(e):
+    from dashboard import kube
+    if kube.DEMO:
+        return
+    ok = e["result"] == "ok"
+    words = ["sre-dashboard:", e["user"] or "someone", e["action"]] + ([] if ok else [f"({e['result']})"])
+    if e.get("message"):
+        words.append(f"- {e['message']}")
+    try:
+        kube.write(e["cluster"], "POST", f"/api/v1/namespaces/{e['namespace']}/events", {
+            "metadata": {"generateName": f"{e['name'][:200]}.sre-dashboard-", "namespace": e["namespace"]},
+            "involvedObject": {"kind": e["kind"], "name": e["name"], "namespace": e["namespace"], "apiVersion": API_VERSION.get(e["kind"], "")},
+            "reason": "SreDashboard" + "".join(w.title() for w in e["action"].split("-")), "type": "Normal" if ok else "Warning",
+            "message": " ".join(words)[:1000], "source": {"component": "sre-dashboard"}, "reportingComponent": "sre-dashboard",
+            "firstTimestamp": e["ts"], "lastTimestamp": e["ts"], "count": 1})
+    except Exception as err:  # best effort: the stdout line is the record
+        print(json.dumps({"audit_event_failed": str(err)[:200], "action": e["action"], "name": e["name"]}), file=sys.stderr, flush=True)
