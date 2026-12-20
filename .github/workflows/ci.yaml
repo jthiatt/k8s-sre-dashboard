@@ -100,7 +100,7 @@ jobs:
           --set github.token=x --set splunk.realm=us1 --set splunk.apiToken=y
           --set-string 'runbooks.files.ours\.md=# Ours'
           --set runbooks.gitSync.enabled=true --set runbooks.gitSync.repo=https://github.com/acme/runbooks
-          --set ingress.enabled=true --set 'ingress.hosts[0]=sre.example.com'
+          --set ingress.enabled=true --set 'ingress.hosts[0]=sre.example.com' --set networkPolicy.ingressNamespace=ingress-nginx
           --set actions.enabled=true --set actions.terminal=true
           --set auth.enabled=true --set auth.provider=htpasswd --set auth.existingSecret=s --set 'auth.htpasswdGroups[0]=sre'
           --set 'access.bindings[0].role=admin' --set 'access.bindings[0].groups[0]=sre' --set access.editable=true > /dev/null
