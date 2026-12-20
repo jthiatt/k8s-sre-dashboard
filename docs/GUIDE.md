@@ -655,7 +655,9 @@ hour or two. The newest 2 minutes are left out because APM data arrives late. Or
 `service.request.count` metrics aren't supported yet.
 
 The error budget is what the target allows to go wrong: with a 99.5% success-rate target and 1,000,000 requests in 28
-days, 5,000 may fail. The page shows how much of that is left, in requests or minutes, or how far it's overspent. A
+days, 5,000 may fail. For availability and latency it's minutes of the whole window: a 99.9% target allows about 10
+minutes in 7 days and 40 in 28, however many minutes had traffic, so a new or quiet service isn't breached by its
+first bad minute. The page shows how much is left, in requests or minutes, or how far it's overspent. A
 workload is *at risk* when either window has under a quarter of its budget left, and *budget spent* when either is
 overspent.
 

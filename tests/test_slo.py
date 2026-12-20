@@ -56,9 +56,15 @@ def test_error_budget_math():
     ok = s["success-rate"]["28d"]  # 50 failures allowed, 30 happened: 20 left, 40% of the budget
     assert (ok["sli"], ok["allowed"], ok["left"], ok["unit"]) == (0.997, pytest.approx(50), pytest.approx(20), "requests")
     assert ok["budget_left"] == pytest.approx(0.4)
-    av = s["availability"]["28d"]  # 2 points allowed, 4 down: overspent; 5-minute points count 5 minutes each
-    assert av["budget_left"] == pytest.approx(-1) and av["bad"] == 20 and av["left"] == pytest.approx(-10) and av["unit"] == "minutes"
-    assert s["latency"]["28d"]["budget_left"] == pytest.approx(-0.5)
+    # minutes: the budget is the target's share of the whole window (99.9% of 28 days: 40.32 minutes), not of the
+    # 2,000 points with traffic; 5-minute points count 5 minutes each
+    av = s["availability"]["28d"]  # 4 points down = 20 minutes of 40.32
+    assert av["allowed"] == pytest.approx(40.32) and av["bad"] == 20 and av["left"] == pytest.approx(20.32) and av["unit"] == "minutes"
+    assert av["budget_left"] == pytest.approx(1 - 20 / 40.32) and av["sli"] == pytest.approx(0.998)
+    assert s["latency"]["28d"]["budget_left"] == pytest.approx(1 - 150 / 403.2)  # 99%: 403.2 minutes, 150 slow
+    # a new service: 10 minutes of traffic, one down. Over 7 days (99.9%: 10.08 minutes) that's 1 of 10.08, not breached
+    new = slo.evaluate({"7d": {"requests": 100, "errors": 10, "minutes": 10, "down": 1, "slow": 0}}, tg)["availability"]["7d"]
+    assert new["sli"] == pytest.approx(0.9) and new["budget_left"] == pytest.approx(1 - 1 / 10.08)
     assert slo.evaluate({"7d": {"requests": 0, "errors": 0, "minutes": 0, "down": 0, "slow": 0}}, tg)["latency"]["7d"]["sli"] is None
 
 

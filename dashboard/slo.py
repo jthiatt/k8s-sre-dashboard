@@ -8,7 +8,9 @@ SLIs, from APM's service.request histogram (one per service, split by sf_error):
   success rate   requests without an error / all requests
   availability   minutes up / minutes with traffic; a minute is down when >= SLO_DOWN_ERROR_RATE of its requests failed
   latency        minutes whose pXX stayed at or under the threshold / minutes with traffic
-Minutes without traffic don't count either way. Per-minute data from one SignalFlow job per service, folded into
+Minutes without traffic don't count either way. Error budgets: for success rate, (1 - target) of the requests; for
+availability and latency, (1 - target) of the whole window (99.9% of 28 days: 40 minutes), so a new or quiet service
+isn't breached by its first bad minute. Per-minute data from one SignalFlow job per service, folded into
 hourly totals here: 7 and 28 days roll by the hour.
 """
 import json
@@ -104,27 +106,27 @@ def targets(annotations):
     return out
 
 
-def _budget(good, total, target, unit, minutes_per_point=1.0):
+def _budget(good, total, target, unit, minutes_per_point=1.0, window_minutes=None):
     """One SLI over one window: the SLI, and the error budget: the bad events the target allows, how many happened,
-    and the share of the budget left (below 0 when it's overspent)."""
+    and the share of the budget left (below 0 when it's overspent). Requests: the target's share of the requests.
+    Minutes: the target's share of the whole window, not just the minutes with traffic."""
     if not total:
         return {"sli": None, "total": 0, "unit": unit}
-    allowed_frac = 1 - target / 100
-    bad = total - good
-    allowed = allowed_frac * total
     scale = minutes_per_point if unit == "minutes" else 1.0
-    return {"sli": good / total, "total": total * scale, "bad": bad * scale, "allowed": allowed * scale,
-            "left": allowed * scale - bad * scale, "budget_left": 1 - bad / allowed, "unit": unit}
+    bad = (total - good) * scale
+    allowed = (1 - target / 100) * (window_minutes if unit == "minutes" else total)
+    return {"sli": good / total, "total": total * scale, "bad": bad, "allowed": allowed,
+            "left": allowed - bad, "budget_left": 1 - bad / allowed, "unit": unit}
 
 
 def evaluate(counts, tg):
     """counts: {window: {"requests", "errors", "minutes", "down", "slow", "resolution_ms"}} -> per SLO and window."""
     out = {}
     for w, c in counts.items():
-        mpp = (c.get("resolution_ms") or 60000) / 60000
+        mpp, wm = (c.get("resolution_ms") or 60000) / 60000, WINDOWS[w] / 60
         out.setdefault("success-rate", {})[w] = _budget(c["requests"] - c["errors"], c["requests"], tg["success-rate"]["value"], "requests")
-        out.setdefault("availability", {})[w] = _budget(c["minutes"] - c["down"], c["minutes"], tg["availability"]["value"], "minutes", mpp)
-        out.setdefault("latency", {})[w] = _budget(c["minutes"] - c["slow"], c["minutes"], tg["latency"]["value"], "minutes", mpp)
+        out.setdefault("availability", {})[w] = _budget(c["minutes"] - c["down"], c["minutes"], tg["availability"]["value"], "minutes", mpp, wm)
+        out.setdefault("latency", {})[w] = _budget(c["minutes"] - c["slow"], c["minutes"], tg["latency"]["value"], "minutes", mpp, wm)
     return out
 
 
