@@ -307,3 +307,43 @@ def test_a_runbook_cannot_run_script_in_the_dashboard(tmp_path, monkeypatch):
     html = runbooks.get("evil")["html"]
     assert "<img" not in html and "<script" not in html and "href=\"javascript" not in html
     assert "&lt;img src=x" in html and "&lt;script&gt;" in html and "&lt;ns&gt;" in html
+
+
+def test_concurrent_cache_misses_fetch_once_and_failures_are_shared(monkeypatch):
+    """After an API outage every waiting request parsed the whole cluster at once and the dashboard was OOM-killed
+    (#140): one fetch per key, the rest share it; a failure is handed out briefly instead of retried by everyone."""
+    import threading
+    import time
+    from dashboard import kube
+    calls, gate = [], threading.Event()
+
+    def slow():
+        calls.append(1)
+        gate.wait(5)
+        return {"items": len(calls)}
+    out = []
+    ts = [threading.Thread(target=lambda: out.append(kube.cached(("t", "ok"), 60, slow))) for _ in range(20)]
+    for t in ts:
+        t.start()
+    time.sleep(0.2)
+    gate.set()
+    for t in ts:
+        t.join(5)
+    assert len(calls) == 1 and out == [{"items": 1}] * 20
+
+    fails = []
+
+    def down():
+        fails.append(1)
+        raise ConnectionError("unreachable")
+    for _ in range(3):
+        with pytest.raises(ConnectionError):
+            kube.cached(("t", "down"), 60, down)
+    assert len(fails) == 1  # within FAIL_SECONDS: the same error, no new call
+    monkeypatch.setattr(kube, "FAIL_SECONDS", 0)
+    kube._cache.pop(("t", "down"))
+    with pytest.raises(ConnectionError):
+        kube.cached(("t", "down"), 60, down)
+    with pytest.raises(ConnectionError):
+        kube.cached(("t", "down"), 60, down)
+    assert len(fails) == 3  # once it has expired, it tries again
