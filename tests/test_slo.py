@@ -93,7 +93,7 @@ def test_signalflow_reads_the_stream(monkeypatch):
                    ("data", {"data": [{"tsId": "req", "value": 10.0}, {"tsId": "err", "value": 1.0}, {"tsId": "lat", "value": 2e8}], "logicalTimestampMs": 60000}),
                    ("data", {"data": [{"tsId": "req", "value": 4.0}, {"tsId": "lat", "value": None}], "logicalTimestampMs": 120000}))
     monkeypatch.setattr(slo.urllib.request, "urlopen", urlopen)
-    got = slo.signalflow("checkout", None, "p99", 0, 180000)
+    got = dict(slo.signalflow("checkout", None, "p99", 0, 180000))
     assert got == {60000: {"req": 10.0, "err": 1.0, "lat": 2e8}, 120000: {"req": 4.0}}
     assert sent["url"] == slo.STREAM + "?start=0&stop=180000&resolution=60000&immediate=true"
     assert "checkout" in sent["body"] and sent["token"] == slo.status.TOKEN
@@ -104,7 +104,7 @@ def test_coarse_data_is_refused(monkeypatch):
     monkeypatch.setattr(slo.urllib.request, "urlopen", lambda req, timeout: sse(
         ("message", {"message": {"messageCode": "JOB_RUNNING_RESOLUTION", "contents": {"resolutionMs": 3600000}}})))
     with pytest.raises(RuntimeError, match="1-minute"):
-        slo.signalflow("x", None, "p99", 0, 1)
+        list(slo.signalflow("x", None, "p99", 0, 1))
 
 
 def test_minutes_fold_into_hours_and_refreshes_read_only_whats_new(monkeypatch):
@@ -115,15 +115,15 @@ def test_minutes_fold_into_hours_and_refreshes_read_only_whats_new(monkeypatch):
         reads.append((start, stop))
         # every minute 100 requests; one bad minute (60% failed) 2 hours ago, one slow minute (900 ms) just now
         return {t: {"req": 100, "err": 60 if t == now - 2 * H else 0, "lat": 9e8 if t == now - 5 * M else 1e8}
-                for t in range(start // M * M, stop, M)}
+                for t in range(start // M * M, stop + M, M)}.items()  # Splunk includes stop
     monkeypatch.setattr(slo, "signalflow", fake)
     monkeypatch.setattr(slo, "_series", {})
-    w = slo.refresh("svc", None, "p99", 500, now_ms=now)
+    w = slo.refresh("svc", None, "p99", 500, now_ms=now + slo.LAG + 59_999)  # reads up to LAG before now
     assert reads == [(now - 28 * 24 * H, now)]
     assert w["1h"] == {"requests": 6000, "errors": 0, "minutes": 60, "down": 0, "slow": 1, "resolution_ms": M}
     assert w["7d"]["down"] == 1 and w["7d"]["errors"] == 60 and w["28d"]["minutes"] == 28 * 24 * 60
     assert len(slo._series[("svc", None, "p99", 500)]["hours"]) <= 28 * 24 + 1  # hours kept, not 40,000 minutes
-    w2 = slo.refresh("svc", None, "p99", 500, now_ms=now + 10 * M)
+    w2 = slo.refresh("svc", None, "p99", 500, now_ms=now + 10 * M + slo.LAG)
     assert reads[1] == (1000 * H - H, now + 10 * M)  # from the start of the previous hour
     assert 28 * 24 * 60 <= w2["28d"]["minutes"] <= 28 * 24 * 60 + 60 and w2["1h"]["slow"] == 1  # rolls by the hour; nothing counted twice
     assert w2["7d"]["down"] == 1 and w2["7d"]["errors"] == 60
@@ -132,7 +132,7 @@ def test_minutes_fold_into_hours_and_refreshes_read_only_whats_new(monkeypatch):
 def test_signalflow_error_is_raised(monkeypatch):
     monkeypatch.setattr(slo.urllib.request, "urlopen", lambda req, timeout: sse(("error", {"error": 400, "message": "bad program"})))
     with pytest.raises(RuntimeError, match="bad program"):
-        slo.signalflow("x", None, "p99", 0, 1)
+        list(slo.signalflow("x", None, "p99", 0, 1))
 
 
 @pytest.fixture
@@ -151,7 +151,7 @@ def test_for_workload_failures_stay_per_workload(live, monkeypatch):
     monkeypatch.setattr(slo, "_series", {})
     monkeypatch.setattr(slo, "signalflow", lambda *a: (_ for _ in ()).throw(TimeoutError("slow")))
     assert slo.for_workload(W)["error"] == "Splunk: TimeoutError: slow"
-    monkeypatch.setattr(slo, "signalflow", lambda *a: {})
+    monkeypatch.setattr(slo, "signalflow", lambda *a: iter(()))
     kube._cache.clear()
     assert slo.for_workload(W)["state"] == "no-data" and "No APM data" in slo.for_workload(W)["error"]
     bad = {**W, "apm": {"service": "a'); data('x", "environment": None, "source": "annotation"}}
@@ -180,3 +180,21 @@ def test_slos_only_show_namespaces_you_may_view(monkeypatch):
     c = app.test_client()
     assert c.get("/api/slos", headers=h).get_json()["workloads"] == []
     assert c.get("/api/slos/prod-us-east-1/shop/Deployment/checkout", headers=h).status_code == 403
+
+
+def test_a_failed_read_changes_nothing_and_reads_are_limited(monkeypatch):
+    """A stream that breaks halfway leaves the hours as they were; at most 4 Splunk jobs run at once."""
+    H, M = slo.HOUR, slo.MINUTE
+    now = 1000 * H
+    monkeypatch.setattr(slo, "_series", {})
+    monkeypatch.setattr(slo, "signalflow", lambda svc, env, pct, start, stop: ((t, {"req": 1}) for t in range(start, stop, M)))
+    before = slo.refresh("svc", None, "p99", 500, now_ms=now + slo.LAG)
+
+    def broken(svc, env, pct, start, stop):
+        yield start, {"req": 1000}
+        raise TimeoutError("cut off")
+    monkeypatch.setattr(slo, "signalflow", broken)
+    with pytest.raises(TimeoutError):
+        slo.refresh("svc", None, "p99", 500, now_ms=now + 5 * M + slo.LAG)
+    assert slo.windows(slo._series[("svc", None, "p99", 500)], now) == before
+    assert slo._reads._initial_value == 4
