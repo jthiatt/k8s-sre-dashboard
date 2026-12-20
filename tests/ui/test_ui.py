@@ -765,6 +765,10 @@ def test_admins_edit_access_and_check_a_user(page, base_url, monkeypatch, tmp_pa
     page.locator("#ac-save").click()
     expect(page.locator("#toast")).to_contain_text("Access saved")
     assert _json.loads(f.read_text())["bindings"][1] == {"role": "developer", "groups": ["team-shop"], "teams": ["shop"]}
+    page.reload()  # the save is audited, and shows under Recent changes (#117)
+    recent = page.locator("section.panel", has_text="Recent changes")
+    expect(recent.locator("tbody tr").first).to_contain_text("access-update")
+    expect(recent.locator("tbody tr").first).to_contain_text("ana@acme.io")
     page.get_by_role("button", name="Add binding").click()
     page.fill("[data-path='bindings.2.groups']", "x")
     page.fill("[data-path='bindings.2.orgs']", "nope")

@@ -26,6 +26,7 @@ changes in actions.py) and terminal are about namespaced objects; status and run
                 {"role": "developer", "groups": ["team-shop"], "teams": ["shop"], "clusters": ["staging*"]},
                 {"role": "viewer", "groups": ["team-shop"], "namespaces": ["shop"], "clusters": ["prod-*"]}]}
 """
+import collections
 import getpass
 import json
 import os
@@ -34,7 +35,7 @@ import threading
 from datetime import datetime, timezone
 from fnmatch import fnmatchcase
 
-from dashboard import ldap
+from dashboard import ldap, store
 
 env_list = lambda name, default="": [x.strip() for x in os.environ.get(name, default).split(",") if x.strip()]
 
@@ -224,9 +225,38 @@ def audit(ident, action, cluster, namespace, kind, name, result="ok", **detail):
              "user": (ident or {}).get("user"), "groups": (ident or {}).get("groups", []), "action": action,
              "cluster": cluster, "namespace": namespace, "kind": kind, "name": name, "result": result, **detail}
     print(json.dumps(entry), file=sys.stdout, flush=True)
+    _remember(entry)
     if AUDIT_EVENTS and cluster and namespace and kind and name and result not in ("proposed",):
         threading.Thread(target=_event, args=(entry,), daemon=True).start()
     return entry
+
+
+# The latest entries, for admins on the Access page (#117): shared through Redis when it's set, so every replica shows
+# the same list; otherwise this process's since it started. stdout stays the record to keep.
+RECENT_MAX = 500
+_recent = collections.deque(maxlen=RECENT_MAX)
+
+
+def _remember(entry):
+    if store.enabled():
+        try:
+            r = store.redis()
+            r.lpush(store.P + "audit", json.dumps(entry, default=str))
+            r.ltrim(store.P + "audit", 0, RECENT_MAX - 1)
+            return
+        except Exception:
+            pass  # Redis away: keep it here instead
+    _recent.appendleft(entry)
+
+
+def recent(n=200):
+    """The latest audit entries, newest first."""
+    if store.enabled():
+        try:
+            return [json.loads(x) for x in store.redis().lrange(store.P + "audit", 0, n - 1)]
+        except Exception:
+            pass
+    return list(_recent)[:n]
 
 
 # Also record each change as a Kubernetes Event on the object (#117): it shows on the object's Events tab and in

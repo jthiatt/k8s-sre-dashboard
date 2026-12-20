@@ -960,6 +960,13 @@ views.access = async () => {
             <td>${u.roles.length ? csv(u.roles) : html`<span class="badge HIGH">no access</span>`}</td><td class="sub">${u.permissions.length ? whereText(u.where.view) : "–"}</td>
             <td class="sub">${since(u.last)}</td><td><button class="btn" type="button" data-try="${JSON.stringify({ user: u.user, groups: csv(u.groups) })}">Check</button></td></tr>`)}
           </tbody></table>` : html`<p class="muted">Nobody yet.</p>`}</section>
+      <section class="panel"><h2>Recent changes</h2><p class="sub">Every change tried here, allowed or not, newest first (the last ${page.changes.length}). Your log pipeline keeps the full record.</p>
+        ${page.changes.length ? html`<table class="access"><thead><tr><th>When</th><th>Who</th><th>What</th><th>On</th><th>Result</th></tr></thead><tbody>
+          ${page.changes.map((c) => html`<tr><td class="sub" title="${c.ts}">${since(c.ts)} ago</td><td>${c.user || "–"}</td>
+            <td>${c.action}${c.via ? html`<div class="sub">via ${c.via}</div>` : ""}</td>
+            <td class="mono">${c.cluster ? [c.cluster, c.namespace, c.kind, c.name].filter(Boolean).join("/") : (c.name || "–")}</td>
+            <td><span class="badge ${c.result === "ok" ? "LOW" : c.result === "denied" || c.result === "refused" ? "HIGH" : "MEDIUM"}">${c.result}</span>${c.message ? html`<div class="sub">${String(c.message).slice(0, 200)}</div>` : ""}</td></tr>`)}
+          </tbody></table>` : html`<p class="muted">No changes yet.</p>`}</section>
     </div>`);
   };
   const touch = () => { if (!dirty) { dirty = true; for (const id of ["ac-save", "ac-reset"]) $(`#${id}`)?.removeAttribute("disabled"); const t = $("#ac-dirty"); if (t) t.textContent = "Unsaved changes"; } };

@@ -353,7 +353,7 @@ def _access_page():
               **effective({"user": u["user"], "groups": u["groups"], "local": False})} for u in access.seen_users()]
     return {**access.status(), "ldap": ldap.status(), "policy": policy, "builtin_roles": {k: sorted(v) for k, v in auth.BUILTIN_ROLES.items()},
             "permissions": list(auth.PERMISSIONS), "cluster_wide": sorted(auth.CLUSTER_WIDE),
-            "clusters": kube.clusters(), "namespaces": namespaces, "users": users}
+            "clusters": kube.clusters(), "namespaces": namespaces, "users": users, "changes": auth.recent()}
 
 
 def _safe(fn, *a):

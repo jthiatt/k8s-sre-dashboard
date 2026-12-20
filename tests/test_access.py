@@ -147,3 +147,13 @@ def test_seen_users_are_capped(monkeypatch):
         access.seen({"user": f"u{i}", "groups": [], "local": False})
     access.seen({"user": "local:me", "groups": [], "local": True})
     assert [u["user"] for u in access.seen_users()] == ["u4", "u3", "u2"]
+
+
+def test_admins_see_recent_changes(store, monkeypatch):
+    """Who changed what, without leaving the dashboard (#117): newest first, denials too, admins only."""
+    monkeypatch.setattr(auth, "_recent", __import__("collections").deque(maxlen=3))
+    for i in range(4):
+        auth.audit({"user": "dee@acme.io"}, "scale", "staging", "shop", "Deployment", f"web{i}", result="ok" if i < 3 else "denied")
+    changes = store.get("/api/access", headers=ANA).json["changes"]
+    assert [(c["name"], c["result"]) for c in changes] == [("web3", "denied"), ("web2", "ok"), ("web1", "ok")]  # capped
+    assert store.get("/api/access", headers=DEE).status_code == 403
