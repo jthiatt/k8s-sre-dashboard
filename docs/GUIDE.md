@@ -648,8 +648,11 @@ its target, with the error budget left over rolling 7 and 28 days. A workload's 
 | Latency | minutes whose p99 (or p90, p50) stayed at or under the threshold ÷ minutes with traffic |
 
 Minutes without traffic don't count either way. The numbers come from APM's `service.request` histogram (counts split
-by `sf_error`; latency percentiles from requests without an error), and Splunk computes the windows in one SignalFlow
-job per service, cached for 5 minutes. Orgs still on APM's older `service.request.count` metrics aren't supported yet.
+by `sf_error`; latency percentiles from requests without an error), read per minute in one SignalFlow job per service.
+The dashboard folds the minutes into hourly totals, so the 7- and 28-day windows roll by the hour. The first read covers
+28 days (about 9 seconds per service, at most 4 services at once); after that, every 2 minutes it reads only the last
+hour or two. The newest 2 minutes are left out because APM data arrives late. Orgs still on APM's older
+`service.request.count` metrics aren't supported yet.
 
 The error budget is what the target allows to go wrong: with a 99.5% success-rate target and 1,000,000 requests in 28
 days, 5,000 may fail. The page shows how much of that is left, in requests or minutes, or how far it's overspent. A

@@ -14,6 +14,7 @@ hourly totals here: 7 and 28 days roll by the hour.
 import json
 import os
 import re
+import threading
 import time
 import urllib.request
 
@@ -166,29 +167,37 @@ def _events(resp):
 
 
 def signalflow(svc, env, pct, start_ms, stop_ms):
-    """Per-minute series from start to stop -> {minute_ms: {"req", "err", "lat"}}. A plain range keeps 1-minute
-    resolution even over 28 days; rolling windows in SignalFlow (over='28d') would make Splunk coarsen the job."""
+    """Per-minute series from start to stop, yielded as they stream in: (minute_ms, {"req", "err", "lat"}), so a
+    28-day read never holds its 40,000 minutes at once. A plain range keeps 1-minute resolution even over 28 days;
+    rolling windows in SignalFlow (over='28d') would make Splunk coarsen the job."""
     qs = f"?start={start_ms}&stop={stop_ms}&resolution=60000&immediate=true"
     req = urllib.request.Request(STREAM + qs, data=program(svc, env, pct).encode(), method="POST",
                                  headers={"X-SF-Token": status.TOKEN, "Content-Type": "text/plain"})
-    labels, out = {}, {}
+    labels, t, point = {}, None, {}
     with urllib.request.urlopen(req, timeout=120) as r:
         for ev, d in _events(r):
             if ev == "metadata":
                 labels[d["tsId"]] = d.get("properties", {}).get("sf_streamLabel")
             elif ev == "data":
+                if d["logicalTimestampMs"] != t:  # timestamps arrive in order; the last one is complete
+                    if point:
+                        yield t, point
+                    t, point = d["logicalTimestampMs"], {}
                 for p in d.get("data", []):
                     if p.get("value") is not None and labels.get(p["tsId"]):
-                        out.setdefault(d["logicalTimestampMs"], {})[labels[p["tsId"]]] = p["value"]
+                        point[labels[p["tsId"]]] = p["value"]
             elif ev == "message" and d.get("message", {}).get("messageCode") == "JOB_RUNNING_RESOLUTION":
                 if d["message"].get("contents", {}).get("resolutionMs", 60000) != 60000:
                     raise RuntimeError("Splunk didn't give 1-minute data")
             elif ev == "error":
                 raise RuntimeError(f"SignalFlow: {json.dumps(d)[:300]}")
-    return out
+    if point:
+        yield t, point
 
 
 MINUTE, HOUR = 60_000, 3_600_000
+LAG = 2 * MINUTE  # APM metrics land a minute or two late: the newest minutes would be incomplete
+_reads = threading.BoundedSemaphore(4)  # Splunk jobs at once: a cold start reads 28 days per service
 _series = {}  # (svc, env, pct, ms) -> {"hours": {hour_ms: [req, err, minutes, down, slow]}, "minutes": {...}, "upto": ms}
 
 
@@ -204,20 +213,24 @@ def refresh(svc, env, pct, ms, now_ms=None):
     """Fetch what's new and fold it into hourly totals; keep per-minute detail for the last two hours (the 1h window).
     The first call reads 28 days; later ones re-read from the start of the previous hour, so late data counts."""
     key = (svc, env, pct, ms)
-    now = (now_ms or int(time.time() * 1000)) // MINUTE * MINUTE
+    now = (now_ms or int(time.time() * 1000)) // MINUTE * MINUTE - LAG
     st = _series.get(key) or {"hours": {}, "minutes": {}, "upto": None}
     start = now - WINDOWS["28d"] * 1000 if st["upto"] is None else st["upto"] // HOUR * HOUR - HOUR
-    points = signalflow(svc, env, pct, start, now)
-    for h in range(start // HOUR * HOUR, now + 1, HOUR):
-        st["hours"].pop(h, None)  # rebuilt from the points just read
+    hours = {}  # the hours from start on, rebuilt from the points read; st changes only once the read succeeds
     minutes = {t: m for t, m in st["minutes"].items() if t < start}
-    for t, p in points.items():
-        minutes[t] = m = _minute(p, ms)
-        hour = st["hours"].setdefault(t // HOUR * HOUR, [0, 0, 0, 0, 0])
-        for i, v in enumerate(m):
-            hour[i] += v
+    with _reads:
+        for t, p in signalflow(svc, env, pct, start, now):
+            if t >= now:  # Splunk includes a point at stop; the range is [start, stop)
+                continue
+            m = _minute(p, ms)
+            if t >= now - 2 * HOUR:
+                minutes[t] = m
+            hour = hours.setdefault(t // HOUR * HOUR, [0, 0, 0, 0, 0])
+            for i, v in enumerate(m):
+                hour[i] += v
+    keep = now - WINDOWS["28d"] * 1000 - HOUR
+    st["hours"] = {h: v for h, v in st["hours"].items() if keep <= h < start // HOUR * HOUR} | hours
     st["minutes"] = {t: m for t, m in minutes.items() if t >= now - 2 * HOUR}
-    st["hours"] = {h: v for h, v in st["hours"].items() if h >= now - WINDOWS["28d"] * 1000 - HOUR}
     st["upto"] = now
     _series[key] = st
     return windows(st, now)
