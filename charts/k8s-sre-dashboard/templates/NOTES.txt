@@ -15,5 +15,5 @@ Status page: off (set splunk.realm and a Splunk API token to turn it on).
 {{- end }}
 {{- if and .Values.auth.enabled (not .Values.access.bindings) }}
 
-Everyone who can sign in may view{{ if .Values.actions.enabled }} and make changes (unless WRITE_ALLOW says otherwise){{ end }}. Set access.bindings to choose who is admin.
+Everyone who can sign in may view{{ if .Values.actions.writeAllow }}; {{ join ", " .Values.actions.writeAllow }} may also make changes{{ end }}. Set access.bindings to choose who is admin.
 {{- end }}
