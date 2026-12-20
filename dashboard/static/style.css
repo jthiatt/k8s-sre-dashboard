@@ -462,3 +462,21 @@ dl.kv dt { color: var(--muted); }
 dl.kv dd { margin: 0; }
 .btn:disabled { opacity: .45; cursor: default; pointer-events: none; }
 ul.checks { list-style: none; padding: 0; margin: .5rem 0; } ul.checks li { margin: .2rem 0; }
+
+/* SLOs (#143): error budget bars */
+.slo-cell { display: flex; flex-direction: column; gap: 4px; min-width: 11rem; }
+.budget { display: flex; flex-direction: column; gap: 2px; margin: 3px 0; }
+.budget .bar { height: 5px; border-radius: 3px; background: var(--nodata); position: relative; overflow: hidden; max-width: 14rem; }
+.budget .bar i { position: absolute; inset: 0 auto 0 0; border-radius: 3px; background: var(--up); }
+.budget.low .bar i { background: var(--warn); }
+.budget.spent .bar { background: color-mix(in srgb, var(--down) 45%, var(--nodata)); }
+.budget .lbl { font-size: .78rem; color: var(--muted); font-family: var(--mono); }
+.budget.spent .lbl { color: var(--down); }
+.slo-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(17rem, 1fr)); gap: 1rem; margin: 1rem 0; }
+.slo-card { border: 1px solid var(--rule); border-radius: 8px; padding: .9rem 1rem; background: var(--surface); }
+.slo-card h3 { margin: 0 0 .2rem; }
+.slo-card .figures { margin: .6rem 0; }
+.slo-card .figures > div { flex-basis: 5rem; padding: .5rem .7rem; }
+.slo-card .figures dd { font-size: 1.1rem; }
+.slo-help { margin: 1rem 0; color: var(--muted); }
+.slo-help pre { background: var(--surface); border: 1px solid var(--rule); border-radius: 6px; padding: .6rem .8rem; overflow-x: auto; }

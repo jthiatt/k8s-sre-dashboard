@@ -4,6 +4,7 @@ import os
 import re
 from datetime import datetime, timezone
 
+from dashboard import slo
 from dashboard.kube import cached, items
 
 CACHE_SECONDS = int(os.environ.get("WORKLOAD_CACHE_SECONDS", "15"))
@@ -210,6 +211,8 @@ def build(cluster, objs, pods, metrics, argo_apps=None):
                            for c in tmpl.get("containers", [])],
             "age": age_seconds(md.get("creationTimestamp")),
             "labels": labels,
+            "annotations": {k: v for k, v in (md.get("annotations") or {}).items() if k.startswith(slo.PREFIX)},
+            "apm": slo.service(md, tmpl_owner.get("template") or {}),
             "argo_app": argo_app(md, argo_apps),
             "restarts": sum(p["restarts"] for p in wpods),
             "cpu": sum(p["cpu"] for p in wpods), "memory": sum(p["memory"] for p in wpods),

@@ -90,6 +90,7 @@ so each replica reads the API server, GitHub and Splunk on its own, and so do th
 | CPU throttling | `PROMETHEUS_URL` scraping the kubelet's cAdvisor metrics | "–", and an estimate on the Resources tab |
 | Traffic | Cilium with Hubble Relay, `HUBBLE_RELAY_URL`; Hubble metrics in `PROMETHEUS_URL` for 5-minute rates | the section says how to configure it; edge details without 5-minute numbers |
 | Status | `SPLUNK_REALM`, `SPLUNK_API_TOKEN` (API, read) and the k8s-health agents | a setup note |
+| SLOs | `SPLUNK_REALM`, `SPLUNK_API_TOKEN` (API, read), and workloads sending traces to Splunk APM | a setup note |
 
 ### Configuration
 
@@ -111,7 +112,9 @@ so each replica reads the API server, GitHub and Splunk on its own, and so do th
 | `HISTORY_CACHE_SECONDS` | `600` | how long OpenCost/Prometheus results are reused |
 | `ARGOCD_URL`, `ARGOCD_TOKEN` | – | Argo CD's API and a read-only token, for diffs on an app's page (same per-cluster form as `PROMETHEUS_URL`) |
 | `GITHUB_TOKEN` | – | read access to Actions on your repos; without it, public repos only at 60 requests/hour |
-| `SPLUNK_REALM`, `SPLUNK_API_TOKEN` | – | turns on Status; the other k8s-health status variables (`DETECTOR_MATCH`, `HISTORY_DAYS`, …) work too |
+| `SPLUNK_REALM`, `SPLUNK_API_TOKEN` | – | turns on Status and SLOs; the other k8s-health status variables (`DETECTOR_MATCH`, `HISTORY_DAYS`, …) work too |
+| `SLO_AVAILABILITY`, `SLO_SUCCESS_RATE`, `SLO_LATENCY`, `SLO_LATENCY_THRESHOLD` | `99.9`, `99.5`, `99`, `p99 500ms` | SLO targets for workloads without their own annotations (see [SLOs](#slos)) |
+| `SLO_DOWN_ERROR_RATE` | `0.05` | a minute counts as down for availability when at least this share of its requests failed |
 | `LOG_MAX_STREAMS` | `20` | most containers one merged log follows at once (one thread each) |
 | `AUTH_PROXY` | off | `true`: trust the auth proxy's user header; requests without it get 401 |
 | `AUTH_USER_HEADERS` / `AUTH_GROUPS_HEADERS` | `X-Forwarded-*` or `X-Auth-Request-*` (Email, User, Groups), one family per request | the headers your proxy sets **and strips from the client's request**; first present wins. With the defaults, a request carrying both families is refused (one came from the client). Set them to exactly your proxy's headers; the chart does |
@@ -632,6 +635,47 @@ An Argo CD Application's CI repo is its `sre-dashboard/ci-repo: owner/repo` anno
 In GitOps the source is usually a config repo, so set the annotation to the **app** repo. A run is marked
 **deployed** when its commit is the synced revision, or its short SHA appears in a deployed image tag
 (tag images with the commit SHA and this just works).
+
+### SLOs
+
+The SLOs page (`o`, or `:slos`) covers workloads instrumented with Splunk Observability APM: three SLIs, each against
+its target, with the error budget left over rolling 7 and 28 days. A workload's SLOs tab adds the last hour.
+
+| SLI | Good ÷ total |
+|---|---|
+| Success rate | requests without an error ÷ all requests |
+| Availability | minutes up ÷ minutes with traffic. A minute is down when at least 5% of its requests failed (`SLO_DOWN_ERROR_RATE`) |
+| Latency | minutes whose p99 (or p90, p50) stayed at or under the threshold ÷ minutes with traffic |
+
+Minutes without traffic don't count either way. The numbers come from APM's `service.request` histogram (counts split
+by `sf_error`; latency percentiles from requests without an error), and Splunk computes the windows in one SignalFlow
+job per service, cached for 5 minutes. Orgs still on APM's older `service.request.count` metrics aren't supported yet.
+
+The error budget is what the target allows to go wrong: with a 99.5% success-rate target and 1,000,000 requests in 28
+days, 5,000 may fail. The page shows how much of that is left, in requests or minutes, or how far it's overspent. A
+workload is *at risk* when either window has under a quarter of its budget left, and *budget spent* when either is
+overspent.
+
+**Which workloads.** The APM service name comes from, first match: the `slo.sre-dashboard/service` annotation,
+`OTEL_SERVICE_NAME` or `service.name` in `OTEL_RESOURCE_ATTRIBUTES` on a container, or an OpenTelemetry operator
+`instrumentation.opentelemetry.io/inject-*` annotation (the service is then named after the workload).
+`deployment.environment` in `OTEL_RESOURCE_ATTRIBUTES`, or `slo.sre-dashboard/environment`, picks one APM environment;
+otherwise all of them count.
+
+**Targets belong to the team that owns the workload.** They're annotations in its manifest, so they're reviewed and
+versioned with the workload, and Argo CD deploys them:
+
+```yaml
+metadata:
+  annotations:
+    slo.sre-dashboard/availability: "99.9"
+    slo.sre-dashboard/success-rate: "99.5"
+    slo.sre-dashboard/latency: "99"                 # % of minutes under the threshold
+    slo.sre-dashboard/latency-threshold: "p99 300ms" # p50, p90 or p99; ms or s
+```
+
+Targets are percentages from 50 to under 100 (100% leaves no budget). Missing ones use the chart's `slo.*` defaults
+and are marked "default" on the page; a value that doesn't parse is ignored, with the reason shown on the workload.
 
 ### How cost is estimated
 

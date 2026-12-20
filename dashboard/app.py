@@ -9,7 +9,7 @@ from urllib.parse import urlparse
 
 from flask import stream_with_context, Flask, Response, abort, g, jsonify, render_template, request
 
-from dashboard import access, actions, argocd, auth, builds, chat, ldap, explain, gitops, gpu, hubble, resources, history, logs, misconfig, cost, kube, pipelines, runbooks, status, terminal, throttling, vulns, workloads
+from dashboard import access, actions, argocd, auth, builds, chat, cost, explain, gitops, gpu, history, hubble, kube, ldap, logs, misconfig, pipelines, resources, runbooks, slo, status, terminal, throttling, vulns, workloads
 
 app = Flask(__name__)
 pool = ThreadPoolExecutor(max_workers=16)
@@ -461,6 +461,29 @@ def api_clusters():
 def api_workloads():
     rows, errors = per_cluster(enriched, request.args.get("cluster"))
     return jsonify({"workloads": visible(rows), "errors": errors})
+
+
+def _slo_row(w):
+    return {**{k: w[k] for k in ("cluster", "namespace", "kind", "name", "health")}, "slo": slo.for_workload(w)}
+
+
+@app.get("/api/slos")
+def api_slos():
+    """Every APM-instrumented workload this user may view, with its SLOs (#143). Splunk is asked once per service
+    per CACHE_SECONDS, in parallel."""
+    rows, errors = per_cluster(lambda c: [w for w in workloads.workloads(c) if w.get("apm")], request.args.get("cluster"))
+    rows = list(pool.map(_slo_row, visible(rows)))
+    return jsonify({"workloads": rows, "errors": errors, "configured": slo.configured(), "windows": list(slo.WINDOWS),
+                    "defaults": slo.DEFAULTS, "down_error_rate": slo.DOWN_ERROR_RATE})
+
+
+@app.get("/api/slos/<cluster>/<namespace>/<kind>/<name>")
+def api_workload_slo(cluster, namespace, kind, name):
+    need("view", cluster, namespace)
+    w = workloads.find(cluster, namespace, kind, name)
+    if not w or not w.get("apm"):
+        abort(404)
+    return jsonify(_slo_row(w))
 
 
 @app.get("/api/workloads/<cluster>/<namespace>/<kind>/<name>")

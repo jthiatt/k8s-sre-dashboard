@@ -778,3 +778,20 @@ def test_admins_edit_access_and_check_a_user(page, base_url, monkeypatch, tmp_pa
     page.goto(base_url + "/#/workloads")
     page.reload()
     expect(page.locator(".rail a[data-nav=access]")).to_be_hidden()
+
+
+def test_slo_page_shows_budgets_worst_first_and_the_workload_tab(page, base_url, errors):
+    """SLOs for APM-instrumented workloads (#143): the spent budget first, then the workload's own SLO tab."""
+    go(page, base_url, "/slos")
+    first = page.locator("#slo-t tbody tr").first
+    expect(first).to_contain_text("checkout")
+    expect(first).to_contain_text("Budget spent")
+    expect(first.locator(".budget.spent").first).to_contain_text("over budget")
+    expect(page.locator("#slo-t")).to_contain_text("1 bad annotation")
+    expect(page.locator("#slo-t")).not_to_contain_text("search")  # not instrumented
+    first.click()
+    expect(page.locator("#tab .slo-card")).to_have_count(3)
+    expect(page.locator("#tab")).to_contain_text("Target 99% of minutes with p99 ≤ 800ms")
+    expect(page.locator("#tab")).to_contain_text("from OTEL_SERVICE_NAME")
+    page.keyboard.press("o")
+    expect(page).to_have_url(re.compile("#/slos$"))
