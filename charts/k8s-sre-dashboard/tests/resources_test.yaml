@@ -149,6 +149,8 @@ tests:
     template: templates/networkpolicy.yaml
     set:
       networkPolicy.enabled: false
+    asserts:
+      - hasDocuments: {count: 0}
   - it: generates a build signing key only when creating workloads is on
     template: templates/build-secret.yaml
     asserts:
