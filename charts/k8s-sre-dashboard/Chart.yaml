@@ -2,8 +2,8 @@ apiVersion: v2
 name: k8s-sre-dashboard
 description: A k9s-style SRE dashboard for a Kubernetes cluster's workloads, cost, vulnerabilities, pipelines, status, runbooks and logs.
 type: application
-version: 0.2.1
-appVersion: "0.2.1"
+version: 0.3.0
+appVersion: "0.3.0"
 home: https://github.com/jthiatt/k8s-sre-dashboard
 sources:
   - https://github.com/jthiatt/k8s-sre-dashboard
