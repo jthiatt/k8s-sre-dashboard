@@ -36,6 +36,7 @@ One replica with a read-only ClusterRole (no Secrets), non-root and a read-only 
 | `runbooks.existingConfigMap` | or a ConfigMap of `*.md` files |
 | `runbooks.gitSync.enabled`, `.repo`, `.subPath` | or keep a runbook repo synced by a git-sync sidecar |
 | `actions.namespaces`, `actions.argocdNamespace` | where the dashboard's service account may change things: RoleBindings in just those namespaces (plus patching Applications in `argocd`) instead of everywhere. Empty: everywhere, kube-system and the dashboard's own namespace included. Actions in other namespaces then fail with the API's 403, whatever the policy says |
+| `networkPolicy.enabled`, `.ingressNamespace`, `.from` | on: only the ingress controller's namespace (required with an ingress) and the peers in `from` may reach the dashboard; without an ingress, nothing in the cluster (port-forward still works). Egress stays open |
 | `ingress.enabled` | off by default; [`values.yaml`](../charts/k8s-sre-dashboard/values.yaml) has an oauth2-proxy example. Don't expose it without SSO |
 
 See [`values.yaml`](../charts/k8s-sre-dashboard/values.yaml) for the rest. The chart shows the cluster it runs in;
@@ -83,17 +84,19 @@ on localhost.
 | `SPLUNK_REALM`, `SPLUNK_API_TOKEN` | – | turns on Status; the other k8s-health status variables (`DETECTOR_MATCH`, `HISTORY_DAYS`, …) work too |
 | `LOG_MAX_STREAMS` | `20` | most containers one merged log follows at once (one thread each) |
 | `AUTH_PROXY` | off | `true`: trust the auth proxy's user header; requests without it get 401 |
-| `AUTH_USER_HEADERS` / `AUTH_GROUPS_HEADERS` | `X-Forwarded-Email,X-Auth-Request-Email,X-Forwarded-User,X-Auth-Request-User` / `X-Forwarded-Groups,X-Auth-Request-Groups` | first header present wins |
+| `AUTH_USER_HEADERS` / `AUTH_GROUPS_HEADERS` | `X-Forwarded-*` or `X-Auth-Request-*` (Email, User, Groups), one family per request | the headers your proxy sets **and strips from the client's request**; first present wins. With the defaults, a request carrying both families is refused (one came from the client). Set them to exactly your proxy's headers; the chart does |
 | `AUTH_SIGN_IN_URL` / `AUTH_SIGN_OUT_URL` | `/oauth2/start` / `/oauth2/sign_out` | where the UI sends you to sign in (`?rd=` is added) and out |
 | `ACCESS_POLICY` | – | JSON file of roles and bindings (see [Sign-in and roles](#sign-in-and-roles)); editable on the Access page if the app can write it |
 | `LDAP_URL` (and `LDAP_*`) | – | look up groups in LDAP; see [Sign-in and roles](#sign-in-and-roles) and `dashboard/ldap.py` |
 | `ACCESS_POLICY_CONFIGMAP` | – | `namespace/name` of a ConfigMap (key `access.json`) holding the policy instead, editable on the Access page; until it loads, nobody signed in has a role |
-| `WRITE_ALLOW` | everyone signed in | without `ACCESS_POLICY`: emails and groups allowed to make changes, comma-separated |
+| `WRITE_ALLOW` | nobody | without `ACCESS_POLICY`: emails and groups allowed to make changes and open terminals, comma-separated (the chart's `actions.writeAllow`) |
 | `ACTIONS_ENABLED` | off | `true`: restart, scale, delete pod, Argo CD sync and rollback (see [Actions](#actions)) |
 | `TERMINAL_ENABLED` | off | `true` (with `ACTIONS_ENABLED`): shells in running pods (see [Terminal](#terminal)) |
 | `TERMINAL_MAX_SESSIONS` | `10` | terminals open at once (each holds a server thread) |
 | `PROD_CONTEXT_PATTERN` | `prod` | regex; on matching clusters an action needs the object's name typed |
 | `MAX_REPLICAS` | `100` | the most a scale action may set |
+| `MAX_STREAMS`, `MAX_STREAMS_PER_USER` | `40`, `8` | live views open at once (log follows, traffic, terminals, chat, Explain), in all and per user; each holds one of the 64 server threads, so the rest stay free for everything else. Past either: 429 |
+| `ALLOWED_IMAGE_REGISTRIES` | any | comma-separated registry prefixes (`ghcr.io/acme,registry.internal:5000`) that Update image, fix pull requests, New workload and chat proposals may use; Docker Hub short names count as `docker.io/library/...`; images built from Git always pass (chart: `actions.allowedImageRegistries`) |
 | `ANTHROPIC_API_KEY` | – | turns on **Explain this** (see [Explain with Claude](#explain-with-claude)) |
 | `EXPLAIN_MODEL` / `EXPLAIN_LOG_LINES` | `claude-opus-5-5` / `120` | model, and log lines per container sent |
 | `CHAT_MAX_TOOL_CALLS` / `CHAT_MAX_TOKENS` | `40` / `600000` | per-conversation limits for the troubleshooting chat |
@@ -182,7 +185,8 @@ ldap:
   url: ldaps://ldap.acme.io
   bindDN: cn=sre-dashboard,ou=services,dc=acme,dc=io   # read-only service account
   existingSecret: sre-ldap                            # key bind-password
-  userBase: ou=people,dc=acme,dc=io                   # found by mail, uid or sAMAccountName
+  userBase: ou=people,dc=acme,dc=io                   # found by mail, userPrincipalName or uid
+  # AD logon names: userFilter: "(|(mail={user})(sAMAccountName={local}))" with domains: [acme.io]
   # groupBase: ou=groups,dc=acme,dc=io                # without memberOf: search groups that list the user
 access:
   teams: {engineering: [eng-api, eng-web]}
@@ -190,6 +194,9 @@ access:
     - {role: developer, groups: [ENG_DEVS], teams: [engineering]}
     - {role: observer, groups: [FINANCE, SUPPORT]}
 ```
+
+`{local}` (the part before `@`) ignores the domain, so it's used only for sign-ins from `ldap.domains`
+(`LDAP_DOMAINS`) and names without one: otherwise `ana@gmail.com` would get the directory's `ana`'s groups.
 
 A group is known by its `cn`. Answers are cached for 5 minutes (`ldap.cacheSeconds`). If LDAP stops answering, a
 user's last answer is used for up to an hour and then none, so access only ever narrows; the Access page shows the
@@ -230,8 +237,10 @@ access:
 - Without `editable`, the page shows the policy from the values read-only. Outside the chart, point
   `ACCESS_POLICY` at a file the app can write, or `ACCESS_POLICY_CONFIGMAP` at a ConfigMap.
 
-Without `access.bindings`, everyone signed in may view and, if `WRITE_ALLOW` is unset or lists them or one of
-their groups, act. Without sign-in on a laptop, you are admin with your kubeconfig's permissions (audited as
+Without `access.bindings`, everyone signed in may view, and only the people and groups in `WRITE_ALLOW` (the
+chart's `actions.writeAllow`) may act or open terminals. The chart refuses `actions.enabled` with sign-in and no
+bindings, `access.editable` or `actions.writeAllow`, and refuses a `github`, `google` or `gitlab` provider that admits
+any account (`auth.emailDomains: ["*"]` with no `--github-org`-style restriction in `auth.extraArgs`). Without sign-in on a laptop, you are admin with your kubeconfig's permissions (audited as
 `local:<user>`). Without sign-in in a pod, everyone may view and nobody may act. Outside the chart, set
 `ACCESS_POLICY` to a JSON file shaped like `access`; a mistake in it (an unknown role or permission) stops the app
 at start.
@@ -315,7 +324,7 @@ the free GPUs of each model, and warnings (more GPUs than are free, more than on
 
 For GitHub repos the dashboard checks these as you type and refuses a repo that fails them. For other Git hosts the
 build checks them. The build is a Job in the same namespace (`build-<name>-<id>`, with its logs on the Workloads
-page). It clones the branch, builds the `test` stage with rootless [Podman](https://podman.io)
+page), or in `BUILD_NAMESPACE` when that's set. It clones the branch, builds the `test` stage with rootless [Podman](https://podman.io)
 so the tests run, and stops there if any fail. Only then does it build the image and push it to
 `BUILD_REGISTRY/<namespace>/<name>:<id>`. When the build succeeds, the dashboard creates your Deployment or Job with
 that image (it checks every 15 seconds; a build that finished more than 10 minutes ago is left alone, so deleting
@@ -326,8 +335,11 @@ the workload sticks). [sre-dashboard-demo-app](https://github.com/jthiatt/sre-da
 |---|---|
 | `BUILD_REGISTRY` | where builds push (`ghcr.io/acme/builds`); unset turns Git builds off |
 | `BUILD_PULL_REGISTRY` | where nodes pull the same images from, if that differs |
-| `BUILD_PUSH_SECRET` | a `kubernetes.io/dockerconfigjson` Secret, in each namespace builds run in, for pushing |
+| `BUILD_PUSH_SECRET` | a `kubernetes.io/dockerconfigjson` Secret, in the namespace(s) builds run in, for pushing |
+| `BUILD_NAMESPACE` | run every build in this one namespace (chart: `actions.build.namespace`). **Recommended**: a build runs the repo's own code (its tests) in a pod that needs Pod Security `privileged`, so keep it away from your teams' namespaces. The chart adds a NetworkPolicy there: nothing may connect in, and builds may reach only DNS, public addresses (Git hosts, registries) and `actions.build.egressTo` (an in-cluster registry, matched by its pods' labels: NetworkPolicy never sees a Service IP) — not the API server, cluster services or cloud metadata |
+| `BUILD_RUNTIME_CLASS` | a RuntimeClass for build pods, e.g. `gvisor` or `kata`, to sandbox them (chart: `actions.build.runtimeClass`) |
 | `BUILD_INSECURE_REGISTRY` | `true` for a plain-HTTP registry |
+| `BUILD_SIGNING_KEY` | signs the workload each build Job carries; the dashboard deploys only build Jobs it signed, shaped like the ones New workload makes. The chart generates it. Unset: a key per process, so a build still running across a restart isn't deployed |
 | `BUILD_IMAGE`, `BUILD_GIT_IMAGE` | Podman (`quay.io/podman/stable:v6.2.1`, run as its `podman` user) and git |
 | `BUILD_TIMEOUT_MINUTES` | `60` |
 

@@ -108,12 +108,14 @@ tests:
     template: templates/ingress.yaml
     set:
       ingress.enabled: true
+      networkPolicy.ingressNamespace: ingress-nginx
     asserts:
       - failedTemplate: {errorPattern: "ingress.hosts needs at least one host"}
   - it: adds an Ingress with the oauth2-proxy annotations
     template: templates/ingress.yaml
     set:
       ingress.enabled: true
+      networkPolicy.ingressNamespace: ingress-nginx
       ingress.className: nginx
       ingress.hosts: [sre.example.com]
       ingress.annotations:
@@ -152,3 +154,59 @@ tests:
         documentIndex: 5
       - equal: {path: metadata.namespace, value: argocd}
         documentIndex: 6
+  - it: lets nothing in the cluster reach the dashboard without an ingress
+    template: templates/networkpolicy.yaml
+    asserts:
+      - isKind: {of: NetworkPolicy}
+      - equal: {path: spec.policyTypes, value: [Ingress]}
+      - equal: {path: spec.ingress, value: []}
+      - equal: {path: spec.podSelector.matchLabels, value: {app.kubernetes.io/name: k8s-sre-dashboard, app.kubernetes.io/instance: RELEASE-NAME}}
+  - it: lets the ingress controller's namespace in
+    template: templates/networkpolicy.yaml
+    set:
+      ingress: {enabled: true, hosts: [sre.example.com]}
+      networkPolicy.ingressNamespace: ingress-nginx
+    asserts:
+      - equal: {path: "spec.ingress[0].from[0].namespaceSelector.matchLabels", value: {kubernetes.io/metadata.name: ingress-nginx}}
+      - equal: {path: "spec.ingress[0].ports", value: [{port: http}]}
+  - it: asks where the ingress controller runs
+    template: templates/networkpolicy.yaml
+    set:
+      ingress: {enabled: true, hosts: [sre.example.com]}
+    asserts:
+      - failedTemplate: {errorPattern: "set networkPolicy.ingressNamespace"}
+  - it: can be turned off
+    template: templates/networkpolicy.yaml
+    set:
+      networkPolicy.enabled: false
+    asserts:
+      - hasDocuments: {count: 0}
+  - it: generates a build signing key only when creating workloads is on
+    template: templates/build-secret.yaml
+    asserts:
+      - hasDocuments: {count: 0}
+  - it: generates the build signing key
+    template: templates/build-secret.yaml
+    set:
+      actions.enabled: true
+      actions.createWorkloads: true
+    asserts:
+      - isKind: {of: Secret}
+      - equal: {path: metadata.name, value: RELEASE-NAME-k8s-sre-dashboard-build}
+      - matchRegex: {path: "data.signing-key", pattern: "^[A-Za-z0-9+/=]{64}$"}
+  - it: fences builds off in their own namespace
+    template: templates/build-networkpolicy.yaml
+    set:
+      actions: {enabled: true, createWorkloads: true, build: {namespace: builds, egressTo: [{podSelector: {matchLabels: {app: registry}}}]}}
+    asserts:
+      - isKind: {of: NetworkPolicy}
+      - equal: {path: metadata.namespace, value: builds}
+      - equal: {path: spec.ingress, value: []}
+      - contains: {path: "spec.egress[1].to[0].ipBlock.except", content: 169.254.0.0/16}
+      - equal: {path: "spec.egress[2].to", value: [{podSelector: {matchLabels: {app: registry}}}]}
+  - it: adds no build policy without a build namespace
+    template: templates/build-networkpolicy.yaml
+    set:
+      actions: {enabled: true, createWorkloads: true}
+    asserts:
+      - hasDocuments: {count: 0}
