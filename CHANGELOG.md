@@ -6,7 +6,7 @@
 
 - **SLOs** for workloads instrumented with Splunk APM (#143): availability, latency and success rate against targets
   the owning team sets with `slo.sre-dashboard/*` annotations, the SLI now and over 7 and 28 days, and the error
-  budget left in each window. A new SLOs page, worst budget first, and an SLOs tab on each instrumented workload.
+  budget left in each window (for availability and latency, a share of the whole window, #147). A new SLOs page, worst budget first, and an SLOs tab on each instrumented workload.
   Defaults in the chart's `slo.*` values.
 
 ## 0.2.1
