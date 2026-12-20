@@ -79,6 +79,8 @@ def dev(monkeypatch, tmp_path):
             variant("spill", resources=[*only_shop["resources"], {"kind": "Service", "namespace": "data", "name": "db"}]),
             variant("remote", {"destination": {"namespace": "shop", "server": "https://prod.example:6443"}})]
     monkeypatch.setattr(pipelines, "apps", lambda c: apps)
+    real_get = kube.get
+    monkeypatch.setattr(kube, "get", lambda c, path, **q: {} if "/appprojects/" in path else real_get(c, path, **q))  # no sync windows
     writes = []
     monkeypatch.setattr(kube, "write", lambda c, m, path, body=None, patch="merge": writes.append((path, body)) or {})
     monkeypatch.setattr(kube, "items", lambda c, path, **q: [
@@ -148,3 +150,29 @@ def test_demo_shows_a_drifted_app():
     assert pg["sync"] == "OutOfSync" and pg["conditions"] and any(r["prune"] for r in pg["resources"])
     ds = argocd.diffs("prod-us-east-1", pg)
     assert {d["change"] for d in ds} == {"changed", "removed"} and "+" in ds[0]["diff"]
+
+
+def test_sync_windows_are_honoured(dev, monkeypatch):
+    """Patching the Application's operation gets past Argo CD's sync windows: check them first (#110)."""
+    c, writes, _ = dev
+    admin = {"X-Forwarded-Email": "ana@acme.io", "X-Forwarded-Groups": "sre"}
+    body = {"cluster": "staging", "namespace": "argocd", "name": "web"}
+    sync = lambda: c.post("/api/actions/argo-sync", json=body, headers=admin)
+    n = len(writes)
+    # with Argo CD's API: it decides
+    monkeypatch.setattr(argocd, "api_configured", lambda cluster: True)
+    verdict = {"canSync": False, "activeWindows": [{"kind": "deny", "schedule": "0 22 * * *", "duration": "8h"}]}
+    monkeypatch.setattr(argocd, "sync_windows", lambda cluster, app: verdict)
+    r = sync()
+    assert r.status_code == 409 and "sync window doesn't allow syncing web now (deny 0 22 * * * for 8h)" in r.json["message"]
+    verdict.update(canSync=True, activeWindows=[{"kind": "deny", "schedule": "0 22 * * *", "duration": "8h", "manualSync": True}])
+    assert sync().status_code == 200  # a deny window that allows manual syncs
+    monkeypatch.setattr(argocd, "sync_windows", lambda cluster, app: (_ for _ in ()).throw(OSError("unreachable")))
+    assert sync().status_code == 409  # can't tell: don't sync
+    # without it: a project with windows is left to Argo CD
+    monkeypatch.setattr(argocd, "api_configured", lambda cluster: False)
+    monkeypatch.setattr(kube, "get", lambda cl, path, **q: {"spec": {"syncWindows": [{"kind": "allow"}]}} if path.endswith("/appprojects/shop") else {})
+    r = sync()
+    assert r.status_code == 409 and "ARGOCD_URL" in r.json["message"]
+    assert c.post("/api/actions/argo-refresh", json=body, headers=admin).status_code == 200  # refresh changes nothing
+    assert len(writes) == n + 2  # the allowed sync and the refresh
