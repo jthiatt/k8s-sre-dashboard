@@ -48,13 +48,17 @@ image, so on a laptop running it with `uv` is simpler.
 **It can read every pod's logs**, so turn on [sign-in](#sign-in-and-roles) (the chart's `auth.enabled`) or keep it
 on localhost.
 
+**Upgrade with your values file** (`-f my-values.yaml`), not `--reuse-values`: that reuses the last release's values
+and skips the chart's new defaults, so settings that are on by default in a newer chart, such as `networkPolicy`,
+stay off. With Helm 3.14 or later, `--reset-then-reuse-values` also picks them up.
+
 ### More than one replica
 
 One replica means an upgrade or a node drain takes the dashboard down for a moment, and ends open terminals and chats.
 For more, give it Redis:
 
 ```sh
-helm upgrade sre charts/k8s-sre-dashboard --reuse-values --set replicaCount=2 --set redis.enabled=true
+helm upgrade sre charts/k8s-sre-dashboard -f my-values.yaml --set replicaCount=2 --set redis.enabled=true
 ```
 
 `redis.enabled` runs a small Redis next to it: a generated password, no persistence, reachable only from the dashboard.
