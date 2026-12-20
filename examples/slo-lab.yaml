@@ -1,5 +1,8 @@
 # The demo app (github.com/jthiatt/sre-dashboard-demo-app) sending traces to Splunk APM, with its team's SLO targets,
-# and a load generator that spends some of the error budget: about 1% of orders fail and 3% take 900 ms.
+# and a load generator that spends the error budgets slowly, about 400 loops (800 requests) a minute:
+#   success rate  1 order in 250 fails (0.2% of requests); target 99.5%
+#   latency       a burst of 20 slow orders (900 ms) every ~40,000 loops (~100 min) makes that minute's p99 slow
+#   availability  a burst of 60 failed orders every ~100,000 loops (~4 h) makes that minute down
 #
 #   minikube image build -t sre-dashboard-demo-app:lab https://github.com/jthiatt/sre-dashboard-demo-app.git
 #   kubectl apply -f examples/slo-lab.yaml
@@ -65,7 +68,9 @@ spec:
               i=0
               while true; do
                 i=$((i + 1))
-                if [ $((i % 100)) -eq 0 ]; then q="fail=1"; elif [ $((i % 33)) -eq 0 ]; then q="ms=900"; else q="ms=$((i % 40))"; fi
+                if [ $((i % 100000)) -lt 60 ] || [ $((i % 250)) -eq 0 ]; then q="fail=1"
+                elif [ $((i % 40000)) -lt 20 ]; then q="ms=900"
+                else q="ms=$((i % 40))"; fi
                 curl -s -o /dev/null -m 5 "http://demo-app/order?$q"
                 curl -s -o /dev/null -m 5 "http://demo-app/?name=lab"
                 sleep 0.1

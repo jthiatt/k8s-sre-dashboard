@@ -68,12 +68,12 @@ def test_state_is_the_worst_budget(lefts, want):
     assert slo.state(slos) == want
 
 
-def test_program_quotes_names_and_covers_every_window():
-    p = slo.program('we"ird', "prod", "p90", 250)
+def test_program_quotes_names_and_reads_the_histogram():
+    p = slo.program('we"ird', "prod", "p90")
     assert "filter('sf_service', \"we\\\"ird\")" in p and "filter('sf_environment', \"prod\")" in p
-    assert "service.request.duration.ns.p90" in p and ".above(250000000," in p
-    assert all(f"publish('{k} {w}')" in p for k in ("requests", "errors", "minutes", "down", "slow") for w in slo.WINDOWS)
-    assert "sf_environment" not in slo.program("web", None, "p99", 300)
+    assert p.count("histogram('service.request'") == 3 and ".percentile(90)" in p and "over=" not in p
+    assert all(f"publish('{k}')" in p for k in ("req", "err", "lat"))
+    assert "sf_environment" not in slo.program("web", None, "p99")
 
 
 def sse(*events):
@@ -84,26 +84,55 @@ def sse(*events):
 
 def test_signalflow_reads_the_stream(monkeypatch):
     sent = {}
-    labels = {f"t{i}": f"{k} {w}" for i, (k, w) in enumerate((k, w) for k in ("requests", "errors", "minutes", "down", "slow") for w in slo.WINDOWS)}
 
     def urlopen(req, timeout):
         sent.update(url=req.full_url, body=req.data.decode(), token=req.headers.get("X-sf-token"))
         return sse(("control-message", {"event": "STREAM_START"}),
-                   ("message", {"message": {"messageCode": "JOB_RUNNING_RESOLUTION", "contents": {"resolutionMs": 300000}}}),
-                   *[("metadata", {"tsId": t, "properties": {"sf_streamLabel": lbl}}) for t, lbl in labels.items()],
-                   ("data", {"data": [{"tsId": "t0", "value": 1.0}], "logicalTimestampMs": 1}),  # an older point
-                   ("data", {"data": [{"tsId": t, "value": 7.0} for t in labels] + [{"tsId": "t1", "value": None}], "logicalTimestampMs": 2}))
+                   ("message", {"message": {"messageCode": "JOB_RUNNING_RESOLUTION", "contents": {"resolutionMs": 60000}}}),
+                   *[("metadata", {"tsId": t, "properties": {"sf_streamLabel": t}}) for t in ("req", "err", "lat")],
+                   ("data", {"data": [{"tsId": "req", "value": 10.0}, {"tsId": "err", "value": 1.0}, {"tsId": "lat", "value": 2e8}], "logicalTimestampMs": 60000}),
+                   ("data", {"data": [{"tsId": "req", "value": 4.0}, {"tsId": "lat", "value": None}], "logicalTimestampMs": 120000}))
     monkeypatch.setattr(slo.urllib.request, "urlopen", urlopen)
-    got = slo.signalflow("checkout", None, "p99", 300, now=1_000_000)
-    assert got["7d"] == {"requests": 7.0, "errors": 7.0, "minutes": 7.0, "down": 7.0, "slow": 7.0, "resolution_ms": 300000}
-    assert sent["url"].startswith(slo.STREAM + "?start=999700000&stop=1000000000&resolution=60000")
+    got = slo.signalflow("checkout", None, "p99", 0, 180000)
+    assert got == {60000: {"req": 10.0, "err": 1.0, "lat": 2e8}, 120000: {"req": 4.0}}
+    assert sent["url"] == slo.STREAM + "?start=0&stop=180000&resolution=60000&immediate=true"
     assert "checkout" in sent["body"] and sent["token"] == slo.status.TOKEN
+
+
+def test_coarse_data_is_refused(monkeypatch):
+    """Minutes are the unit of availability and latency: data at another resolution would silently change them."""
+    monkeypatch.setattr(slo.urllib.request, "urlopen", lambda req, timeout: sse(
+        ("message", {"message": {"messageCode": "JOB_RUNNING_RESOLUTION", "contents": {"resolutionMs": 3600000}}})))
+    with pytest.raises(RuntimeError, match="1-minute"):
+        slo.signalflow("x", None, "p99", 0, 1)
+
+
+def test_minutes_fold_into_hours_and_refreshes_read_only_whats_new(monkeypatch):
+    H, M = slo.HOUR, slo.MINUTE
+    now = 1000 * H + 30 * M
+    reads = []
+    def fake(svc, env, pct, start, stop):
+        reads.append((start, stop))
+        # every minute 100 requests; one bad minute (60% failed) 2 hours ago, one slow minute (900 ms) just now
+        return {t: {"req": 100, "err": 60 if t == now - 2 * H else 0, "lat": 9e8 if t == now - 5 * M else 1e8}
+                for t in range(start // M * M, stop, M)}
+    monkeypatch.setattr(slo, "signalflow", fake)
+    monkeypatch.setattr(slo, "_series", {})
+    w = slo.refresh("svc", None, "p99", 500, now_ms=now)
+    assert reads == [(now - 28 * 24 * H, now)]
+    assert w["1h"] == {"requests": 6000, "errors": 0, "minutes": 60, "down": 0, "slow": 1, "resolution_ms": M}
+    assert w["7d"]["down"] == 1 and w["7d"]["errors"] == 60 and w["28d"]["minutes"] == 28 * 24 * 60
+    assert len(slo._series[("svc", None, "p99", 500)]["hours"]) <= 28 * 24 + 1  # hours kept, not 40,000 minutes
+    w2 = slo.refresh("svc", None, "p99", 500, now_ms=now + 10 * M)
+    assert reads[1] == (1000 * H - H, now + 10 * M)  # from the start of the previous hour
+    assert 28 * 24 * 60 <= w2["28d"]["minutes"] <= 28 * 24 * 60 + 60 and w2["1h"]["slow"] == 1  # rolls by the hour; nothing counted twice
+    assert w2["7d"]["down"] == 1 and w2["7d"]["errors"] == 60
 
 
 def test_signalflow_error_is_raised(monkeypatch):
     monkeypatch.setattr(slo.urllib.request, "urlopen", lambda req, timeout: sse(("error", {"error": 400, "message": "bad program"})))
     with pytest.raises(RuntimeError, match="bad program"):
-        slo.signalflow("x", None, "p99", 300)
+        slo.signalflow("x", None, "p99", 0, 1)
 
 
 @pytest.fixture
@@ -119,10 +148,10 @@ W = {"apm": {"service": "checkout", "environment": None, "source": "annotation"}
 
 def test_for_workload_failures_stay_per_workload(live, monkeypatch):
     assert slo.for_workload({"apm": None}) is None
+    monkeypatch.setattr(slo, "_series", {})
     monkeypatch.setattr(slo, "signalflow", lambda *a: (_ for _ in ()).throw(TimeoutError("slow")))
     assert slo.for_workload(W)["error"] == "Splunk: TimeoutError: slow"
-    empty = {w: {"requests": 0, "errors": 0, "minutes": 0, "down": 0, "slow": 0, "resolution_ms": 60000} for w in slo.WINDOWS}
-    monkeypatch.setattr(slo, "signalflow", lambda *a: empty)
+    monkeypatch.setattr(slo, "signalflow", lambda *a: {})
     kube._cache.clear()
     assert slo.for_workload(W)["state"] == "no-data" and "No APM data" in slo.for_workload(W)["error"]
     bad = {**W, "apm": {"service": "a'); data('x", "environment": None, "source": "annotation"}}

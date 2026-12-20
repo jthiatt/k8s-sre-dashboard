@@ -647,9 +647,9 @@ its target, with the error budget left over rolling 7 and 28 days. A workload's 
 | Availability | minutes up ÷ minutes with traffic. A minute is down when at least 5% of its requests failed (`SLO_DOWN_ERROR_RATE`) |
 | Latency | minutes whose p99 (or p90, p50) stayed at or under the threshold ÷ minutes with traffic |
 
-Minutes without traffic don't count either way. The numbers come from APM's service metrics (`service.request.count`
-split by `sf_error`, and `service.request.duration.ns.p*` for requests without an error), and Splunk computes the
-windows in one SignalFlow job per service, cached for 5 minutes.
+Minutes without traffic don't count either way. The numbers come from APM's `service.request` histogram (counts split
+by `sf_error`; latency percentiles from requests without an error), and Splunk computes the windows in one SignalFlow
+job per service, cached for 5 minutes. Orgs still on APM's older `service.request.count` metrics aren't supported yet.
 
 The error budget is what the target allows to go wrong: with a 99.5% success-rate target and 1,000,000 requests in 28
 days, 5,000 may fail. The page shows how much of that is left, in requests or minutes, or how far it's overspent. A

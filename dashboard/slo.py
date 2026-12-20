@@ -4,11 +4,12 @@ over the last hour and rolling 7 and 28 days, with the error budget left in each
 Which workloads: those with an APM service name (service()). Targets: annotations on the workload, so the team that
 owns it sets them in its own manifests (targets()); missing ones use the cluster defaults (SLO_* below).
 
-SLIs, from APM's service metrics:
+SLIs, from APM's service.request histogram (one per service, split by sf_error):
   success rate   requests without an error / all requests
   availability   minutes up / minutes with traffic; a minute is down when >= SLO_DOWN_ERROR_RATE of its requests failed
   latency        minutes whose pXX stayed at or under the threshold / minutes with traffic
-Minutes without traffic don't count either way. Splunk computes the windows (one SignalFlow job per service).
+Minutes without traffic don't count either way. Per-minute data from one SignalFlow job per service, folded into
+hourly totals here: 7 and 28 days roll by the hour.
 """
 import json
 import os
@@ -27,7 +28,7 @@ DEFAULTS = {"availability": os.environ.get("SLO_AVAILABILITY", "99.9"),
             "latency": os.environ.get("SLO_LATENCY", "99"),
             "latency-threshold": os.environ.get("SLO_LATENCY_THRESHOLD", "p99 500ms")}
 DOWN_ERROR_RATE = float(os.environ.get("SLO_DOWN_ERROR_RATE", "0.05"))
-CACHE_SECONDS = 300
+CACHE_SECONDS = 120  # after the first 28-day read, a refresh reads only the last hour or two
 STREAM = f"https://stream.{status.REALM}.signalfx.com/v2/signalflow/execute"
 SERVICE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")  # what goes into the SignalFlow program, quoted
 PERCENTILES = ("p50", "p90", "p99")
@@ -135,23 +136,16 @@ def state(slos):
     return "breached" if worst < 0 else "at-risk" if worst < 0.25 else "ok"
 
 
-def program(svc, env, pct, ms):
-    """The SignalFlow program: per window, request and error totals, and counts of points (minutes, unless Splunk
-    picks a coarser resolution for the job) with traffic, down, and slow."""
+def program(svc, env, pct):
+    """The SignalFlow program: per minute, requests, failed requests, and the latency percentile (ns) of the rest."""
     q = json.dumps  # a JSON string is a valid SignalFlow string literal; names are also checked against SERVICE
     f = f"filter('sf_service', {q(svc)})" + (f" and filter('sf_environment', {q(env)})" if env else "")
-    lines = [f"f = {f}",
-             "req = data('service.request.count', filter=f, rollup='sum').sum()",
-             "err = data('service.request.count', filter=f and filter('sf_error', 'true'), rollup='sum').sum()",
-             f"lat = data('service.request.duration.ns.{pct}', filter=f and filter('sf_error', 'false'), rollup='max').max()",
-             "rate = err / req"]
-    for w in WINDOWS:
-        lines += [f"req.sum(over='{w}').publish('requests {w}')",
-                  f"err.sum(over='{w}').publish('errors {w}')",
-                  f"req.above(0, inclusive=False).count(over='{w}').publish('minutes {w}')",
-                  f"rate.above({DOWN_ERROR_RATE}, inclusive=True).count(over='{w}').publish('down {w}')",
-                  f"lat.above({ms * 1e6:.0f}, inclusive=False).count(over='{w}').publish('slow {w}')"]
-    return "\n".join(lines)
+    # ponytail: APM's histogram MetricSets (service.request), Splunk's default now; orgs still on the older
+    # service.request.count / duration.ns.pXX metrics find nothing. Add those if one turns up.
+    return "\n".join([f"f = {f}",
+                      "histogram('service.request', filter=f).count().publish('req')",
+                      "histogram('service.request', filter=f and filter('sf_error', 'true')).count().publish('err')",
+                      f"histogram('service.request', filter=f and filter('sf_error', 'false')).percentile({pct[1:]}).publish('lat')"])
 
 
 def _events(resp):
@@ -171,33 +165,79 @@ def _events(resp):
         yield ev, json.loads("\n".join(data))
 
 
-def signalflow(svc, env, pct, ms, now=None):
-    """Run the program over the last few points and keep each published stream's latest value."""
-    now = int((now or time.time()) * 1000)
-    qs = f"?start={now - 5 * 60000}&stop={now}&resolution=60000&immediate=true"
-    req = urllib.request.Request(STREAM + qs, data=program(svc, env, pct, ms).encode(), method="POST",
+def signalflow(svc, env, pct, start_ms, stop_ms):
+    """Per-minute series from start to stop -> {minute_ms: {"req", "err", "lat"}}. A plain range keeps 1-minute
+    resolution even over 28 days; rolling windows in SignalFlow (over='28d') would make Splunk coarsen the job."""
+    qs = f"?start={start_ms}&stop={stop_ms}&resolution=60000&immediate=true"
+    req = urllib.request.Request(STREAM + qs, data=program(svc, env, pct).encode(), method="POST",
                                  headers={"X-SF-Token": status.TOKEN, "Content-Type": "text/plain"})
-    labels, latest, resolution = {}, {}, 60000
-    with urllib.request.urlopen(req, timeout=60) as r:
+    labels, out = {}, {}
+    with urllib.request.urlopen(req, timeout=120) as r:
         for ev, d in _events(r):
             if ev == "metadata":
                 labels[d["tsId"]] = d.get("properties", {}).get("sf_streamLabel")
             elif ev == "data":
                 for p in d.get("data", []):
                     if p.get("value") is not None and labels.get(p["tsId"]):
-                        latest[labels[p["tsId"]]] = p["value"]
+                        out.setdefault(d["logicalTimestampMs"], {})[labels[p["tsId"]]] = p["value"]
             elif ev == "message" and d.get("message", {}).get("messageCode") == "JOB_RUNNING_RESOLUTION":
-                resolution = d["message"].get("contents", {}).get("resolutionMs", resolution)
+                if d["message"].get("contents", {}).get("resolutionMs", 60000) != 60000:
+                    raise RuntimeError("Splunk didn't give 1-minute data")
             elif ev == "error":
                 raise RuntimeError(f"SignalFlow: {json.dumps(d)[:300]}")
-    return {w: {k: latest.get(f"{k} {w}", 0) for k in ("requests", "errors", "minutes", "down", "slow")} | {"resolution_ms": resolution}
-            for w in WINDOWS}
+    return out
+
+
+MINUTE, HOUR = 60_000, 3_600_000
+_series = {}  # (svc, env, pct, ms) -> {"hours": {hour_ms: [req, err, minutes, down, slow]}, "minutes": {...}, "upto": ms}
+
+
+def _minute(p, ms):
+    """One minute's point -> [requests, errors, had traffic, down, slow]."""
+    req, err, lat = p.get("req") or 0, p.get("err") or 0, p.get("lat")
+    if req <= 0:
+        return [0, 0, 0, 0, 0]
+    return [req, err, 1, int(err / req >= DOWN_ERROR_RATE), int(lat is not None and lat > ms * 1e6)]
+
+
+def refresh(svc, env, pct, ms, now_ms=None):
+    """Fetch what's new and fold it into hourly totals; keep per-minute detail for the last two hours (the 1h window).
+    The first call reads 28 days; later ones re-read from the start of the previous hour, so late data counts."""
+    key = (svc, env, pct, ms)
+    now = (now_ms or int(time.time() * 1000)) // MINUTE * MINUTE
+    st = _series.get(key) or {"hours": {}, "minutes": {}, "upto": None}
+    start = now - WINDOWS["28d"] * 1000 if st["upto"] is None else st["upto"] // HOUR * HOUR - HOUR
+    points = signalflow(svc, env, pct, start, now)
+    for h in range(start // HOUR * HOUR, now + 1, HOUR):
+        st["hours"].pop(h, None)  # rebuilt from the points just read
+    minutes = {t: m for t, m in st["minutes"].items() if t < start}
+    for t, p in points.items():
+        minutes[t] = m = _minute(p, ms)
+        hour = st["hours"].setdefault(t // HOUR * HOUR, [0, 0, 0, 0, 0])
+        for i, v in enumerate(m):
+            hour[i] += v
+    st["minutes"] = {t: m for t, m in minutes.items() if t >= now - 2 * HOUR}
+    st["hours"] = {h: v for h, v in st["hours"].items() if h >= now - WINDOWS["28d"] * 1000 - HOUR}
+    st["upto"] = now
+    _series[key] = st
+    return windows(st, now)
+
+
+def windows(st, now):
+    """Hourly and recent per-minute totals -> per window: requests, errors, minutes with traffic, down, slow."""
+    def total(rows):
+        t = [sum(col) for col in zip(*rows)] or [0, 0, 0, 0, 0]
+        return dict(zip(("requests", "errors", "minutes", "down", "slow"), t)) | {"resolution_ms": MINUTE}
+    out = {"1h": total([m for t, m in st["minutes"].items() if t >= now - HOUR])}
+    for w in ("7d", "28d"):  # rolling by the hour
+        out[w] = total([v for h, v in st["hours"].items() if h > now - WINDOWS[w] * 1000 - HOUR])
+    return out
 
 
 def counts(svc, env, pct, ms):
     if DEMO:
         return demo.apm(svc, env, pct, ms)
-    return cached(("slo", svc, env, pct, ms), CACHE_SECONDS, lambda: signalflow(svc, env, pct, ms))
+    return cached(("slo", svc, env, pct, ms), CACHE_SECONDS, lambda: refresh(svc, env, pct, ms))
 
 
 def for_workload(w):
