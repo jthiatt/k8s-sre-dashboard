@@ -5,6 +5,7 @@ Clusters are kubeconfig contexts (all of them, or KUBE_CONTEXTS=a,b), or `in-clu
 import json
 import os
 import re
+import threading
 import time
 
 from dashboard import demo
@@ -148,11 +149,29 @@ def exec_ws(cluster, namespace, pod, container, command):
 
 
 _cache = {}
+_fetching, _fetching_lock = {}, threading.Lock()
+FAIL_SECONDS = 5  # how long a failed fetch's error is handed out before trying again
 
 
 def cached(key, ttl, fn):
+    """fn()'s result, kept ttl seconds. One fetch per key at a time: other requests wait for it and share its result
+    or its error (#140). Without this, while the API server hung, every request piled up on its own fetch, and when it
+    answered they all parsed the whole cluster at once: one copy per request, enough to OOM-kill the dashboard.
+    A failure is kept FAIL_SECONDS, so an outage answers at once instead of every request waiting out a timeout."""
     # ponytail: per-process cache; run one gunicorn worker (threads are fine) so clusters are polled once per ttl.
+    def fresh(hit):
+        return hit and time.time() < hit[0]
     hit = _cache.get(key)
-    if not hit or time.time() - hit[0] > ttl:
-        hit = _cache[key] = (time.time(), fn())
+    if not fresh(hit):
+        with _fetching_lock:
+            lock = _fetching.setdefault(key, threading.Lock())
+        with lock:
+            hit = _cache.get(key)
+            if not fresh(hit):  # nobody fetched it while we waited
+                try:
+                    hit = _cache[key] = (time.time() + ttl, fn(), None)
+                except Exception as e:
+                    hit = _cache[key] = (time.time() + FAIL_SECONDS, None, e)
+    if hit[2] is not None:
+        raise hit[2]
     return hit[1]
