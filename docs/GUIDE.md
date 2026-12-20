@@ -48,6 +48,32 @@ image, so on a laptop running it with `uv` is simpler.
 **It can read every pod's logs**, so turn on [sign-in](#sign-in-and-roles) (the chart's `auth.enabled`) or keep it
 on localhost.
 
+### More than one replica
+
+One replica means an upgrade or a node drain takes the dashboard down for a moment, and ends open terminals and chats.
+For more, give it Redis:
+
+```sh
+helm upgrade sre charts/k8s-sre-dashboard --reuse-values --set replicaCount=2 --set redis.enabled=true
+```
+
+`redis.enabled` runs a small Redis next to it: a generated password, no persistence, reachable only from the dashboard.
+Or point `redis.existingSecret` at a Secret whose `url` key is your own (`redis://:password@host:6379/0`; `rediss://`
+for TLS). The chart refuses `replicaCount` above 1 without one. With Redis (`REDIS_URL`), any replica serves any
+request:
+
+| Shared through Redis | |
+|---|---|
+| Chat conversations | the history, proposals and the "still answering" lock; kept 4 hours after the last message |
+| Terminals | the shell stays on the replica that opened it; keystrokes and resizes sent to another reach it over pub/sub |
+| Sign-ins | the list on the Access page |
+| Explain answers | so a second replica doesn't ask Claude again (a day) |
+| Builds | one replica creates each built workload |
+
+Updates roll one pod at a time, and a PodDisruptionBudget keeps one up during drains. A terminal or chat answer
+streaming from the pod being replaced still ends: reopen it (a chat keeps its history). API caches stay per replica,
+so each replica reads the API server, GitHub and Splunk on its own, and so do the stream and terminal limits.
+
 ### What each section needs
 
 | Section | Needs | If it's missing |

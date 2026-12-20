@@ -70,6 +70,18 @@ runbooks:
 # variables (DETECTOR_MATCH, HISTORY_DAYS).
 extraEnv: []
 
+# -- More than one needs Redis (below): chat, terminals, sign-ins, Claude's answers and build deploys are shared
+# there, so any replica serves any request. With more than one, a PodDisruptionBudget keeps one up during drains.
+replicaCount: 1
+
+redis:
+  # -- Run a small Redis with the dashboard (password generated, no persistence, reachable only from the dashboard)
+  enabled: false
+  # -- Or your own: a Secret with key `url` (redis://:password@host:6379/0, rediss:// for TLS)
+  existingSecret: ""
+  image: redis:8.2-alpine
+  resources: {requests: {cpu: 50m, memory: 64Mi}, limits: {memory: 256Mi}}
+
 service:
   type: ClusterIP
   port: 80

@@ -1,0 +1,12 @@
+{{- if gt (int .Values.replicaCount) 1 }}
+# Drains and upgrades take replicas one at a time, so the dashboard stays up
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "sre.fullname" . }}
+  labels: {{- include "sre.labels" . | nindent 4 }}
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels: {{- include "sre.selectorLabels" . | nindent 6 }}
+{{- end }}

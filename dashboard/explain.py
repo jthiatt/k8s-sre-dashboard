@@ -12,7 +12,7 @@ import threading
 
 from markdown_it import MarkdownIt
 
-from dashboard import kube, pipelines, runbooks, workloads
+from dashboard import kube, pipelines, runbooks, store, workloads
 
 ENABLED = bool(os.environ.get("ANTHROPIC_API_KEY"))
 MODEL = os.environ.get("EXPLAIN_MODEL", "claude-opus-5-5")
@@ -122,6 +122,8 @@ def stream(snap):
     key = cache_key(snap)
     with _lock:
         hit = _answers.get(key)
+    if not hit and store.enabled():  # another replica may have asked already
+        hit = store.get(f"answer:{store.digest(key)}")
     if hit:
         yield ("text", hit["text"])
         yield ("done", {"html": render_md(hit["text"]), "cached": True, "model": hit["model"]})
@@ -145,5 +147,7 @@ def stream(snap):
     text = "".join(parts)
     with _lock:
         _answers[key] = {"text": text, "model": final.model}
+    if store.enabled():
+        store.put(f"answer:{store.digest(key)}", _answers[key], 86400)
     yield ("done", {"html": render_md(text), "cached": False, "model": final.model,
                     "truncated": final.stop_reason == "max_tokens"})

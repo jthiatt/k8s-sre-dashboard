@@ -11,7 +11,7 @@ import threading
 import time
 import uuid
 
-from dashboard import actions, auth, explain, hubble, kube, resources, misconfig, pipelines, runbooks, status, vulns, workloads
+from dashboard import actions, auth, explain, hubble, kube, resources, misconfig, pipelines, runbooks, status, store, vulns, workloads
 
 MODEL = os.environ.get("CHAT_MODEL", explain.MODEL)
 MAX_TOOL_CALLS = int(os.environ.get("CHAT_MAX_TOOL_CALLS", "40"))  # per conversation
@@ -296,6 +296,16 @@ _convs, _lock = {}, threading.Lock()
 
 
 def conversation(cid, user, create=False):
+    """This user's conversation cid (or a new one with create) -> dict, with "busy" to hold while changing it."""
+    if store.enabled():  # any replica may get the next message: keep it in Redis, saved when each answer ends
+        c = store.get(f"conv:{cid}") if isinstance(cid, str) and 0 < len(cid) <= 64 else None
+        if not (c and c["user"] == user):
+            if not create:
+                return None
+            c = {"id": uuid.uuid4().hex[:12], "user": user, "messages": [], "proposals": {}, "tool_calls": 0, "tokens": 0}
+            save(c)
+        c["busy"] = store.Lock(f"conv:{c['id']}:busy", 900)
+        return c
     with _lock:
         for k in [k for k, c in _convs.items() if time.time() - c["touched"] > IDLE_SECONDS]:
             del _convs[k]
@@ -309,6 +319,24 @@ def conversation(cid, user, create=False):
             _convs[c["id"]] = c
             return c
     return None
+
+
+def save(conv):
+    """After a turn (the caller holds conv["busy"]): with Redis, write it back for the next request, wherever it lands."""
+    if store.enabled():
+        store.put(f"conv:{conv['id']}", {k: v for k, v in conv.items() if k != "busy"}, IDLE_SECONDS)
+
+
+def clear(cid, user):
+    if store.enabled():
+        c = store.get(f"conv:{cid}") if isinstance(cid, str) and 0 < len(cid) <= 64 else None
+        if c and c["user"] == user:
+            store.drop(f"conv:{cid}")
+        return
+    with _lock:
+        c = _convs.get(cid)
+        if c and c["user"] == user:
+            del _convs[cid]
 
 
 def context_note(ctx):

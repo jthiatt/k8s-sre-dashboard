@@ -40,7 +40,7 @@ import threading
 import time
 from datetime import datetime, timezone
 
-from dashboard import auth, kube, pipelines
+from dashboard import auth, kube, pipelines, store
 
 REGISTRY = (os.environ.get("BUILD_REGISTRY") or "").rstrip("/")
 PULL = (os.environ.get("BUILD_PULL_REGISTRY") or REGISTRY).rstrip("/")
@@ -211,6 +211,8 @@ def reconcile(cluster, now=None):
         ann = md.get("annotations") or {}
         raw, by = ann.get(WORKLOAD) or "", ann.get(BY) or ""
         _done.add(key)
+        if store.enabled() and not store.claim(f"build:{store.digest(key)}", DEPLOY_WITHIN * 2):
+            continue  # another replica has it
         if not hmac.compare_digest(ann.get(SIGNATURE) or "", sign(md["namespace"], md["name"], raw, by)):
             auth.audit({"user": None}, "create-workload", cluster, md["namespace"], "Job", md["name"], result="refused", via="build",
                        message="build Job not signed by this dashboard (made elsewhere, edited, or signed with another key): not deploying")

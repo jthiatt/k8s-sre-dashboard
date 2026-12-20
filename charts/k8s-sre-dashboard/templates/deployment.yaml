@@ -6,6 +6,8 @@
 {{- if and $ldap.enabled (not $ldap.url) }}{{ fail "ldap.url is required when ldap.enabled is true" }}{{ end }}
 {{- if and $auth.enabled (not $auth.existingSecret) }}{{ fail "auth.existingSecret (cookie-secret, client-secret, htpasswd) is required when auth.enabled is true" }}{{ end }}
 {{- if and $auth.enabled (eq $auth.provider "oidc") (not $auth.oidcIssuerUrl) }}{{ fail "auth.oidcIssuerUrl is required with auth.provider oidc" }}{{ end }}
+{{- $redis := .Values.redis | default dict }}
+{{- if and (gt (int .Values.replicaCount) 1) (not $redis.enabled) (not $redis.existingSecret) }}{{ fail "replicaCount > 1 needs Redis for the state replicas share: redis.enabled or redis.existingSecret" }}{{ end }}
 {{- $public := has $auth.provider (list "github" "google" "gitlab") }}
 {{- $restricted := false }}{{- range $auth.extraArgs }}{{- if regexMatch "^--(github-org|github-team|github-user|gitlab-group|google-group)=" . }}{{- $restricted = true }}{{- end }}{{- end }}
 {{- if and $auth.enabled $public (has "*" ($auth.emailDomains | default (list "*"))) (not $restricted) }}{{ fail (printf "auth.provider %s with auth.emailDomains \"*\" lets anyone with an account sign in: set auth.emailDomains, or restrict it in auth.extraArgs (--github-org=..., --gitlab-group=..., --google-group=...)" $auth.provider) }}{{ end }}
@@ -17,10 +19,10 @@ metadata:
   name: {{ include "sre.fullname" . }}
   labels: {{- include "sre.labels" . | nindent 4 }}
 spec:
-  # One replica: API responses are cached in-process (one gunicorn worker), so more replicas multiply the
-  # load on the API server and the GitHub/Splunk rate limits.
-  replicas: 1
-  strategy: {type: Recreate}
+  # More than one shares chat, terminals, sign-ins and build deploys through Redis. API caches stay per replica, so
+  # each replica reads the API server (and GitHub, Splunk) on its own.
+  replicas: {{ .Values.replicaCount }}
+  strategy: {type: RollingUpdate, rollingUpdate: {maxSurge: 1, maxUnavailable: 0}}
   selector:
     matchLabels: {{- include "sre.selectorLabels" . | nindent 6 }}
   template:
@@ -55,6 +57,14 @@ spec:
             - {name: http, containerPort: 8080}
           {{- end }}
           env:
+            {{- if $redis.enabled }}
+            - name: REDIS_PASSWORD
+              valueFrom: {secretKeyRef: {name: {{ include "sre.fullname" . }}-redis, key: password}}
+            - {name: REDIS_URL, value: "redis://:$(REDIS_PASSWORD)@{{ include "sre.fullname" . }}-redis:6379/0"}
+            {{- else if $redis.existingSecret }}
+            - name: REDIS_URL
+              valueFrom: {secretKeyRef: {name: {{ $redis.existingSecret }}, key: url}}
+            {{- end }}
             {{- if $auth.enabled }}
             # only the oauth2-proxy sidecar can reach it, so the user headers it sets can be trusted
             - {name: GUNICORN_CMD_ARGS, value: "--bind 127.0.0.1:8080"}

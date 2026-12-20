@@ -206,7 +206,10 @@ def _chat_sse(conv, can_act):
         slot()
         if held[0]:
             held[0] = False
-            conv["busy"].release()
+            try:
+                chat.save(conv)
+            finally:
+                conv["busy"].release()
 
     def gen():
         try:
@@ -279,10 +282,7 @@ def api_chat_decide(cid, pid):
 def api_chat_clear(cid):
     if cross_site():
         abort(403)
-    with chat._lock:
-        c = chat._convs.get(cid)
-        if c and c["user"] == g.identity.get("user"):
-            del chat._convs[cid]
+    chat.clear(cid, g.identity.get("user"))
     return "", 204
 
 

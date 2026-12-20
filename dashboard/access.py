@@ -16,7 +16,7 @@ import tempfile
 import threading
 import time
 
-from dashboard import auth, kube
+from dashboard import auth, kube, store
 
 RELOAD_SECONDS = 15
 KEY = "access.json"
@@ -136,6 +136,14 @@ def seen(ident):
     if not ident or not ident.get("user") or ident.get("local"):
         return
     key = ident["user"].lower()
+    if store.enabled():  # shared, so admins see everyone, whichever replica served them
+        r, now = store.redis(), time.time()
+        r.zadd(store.P + "seen", {key: now})
+        r.hset(store.P + "seen:who", key, json.dumps({"user": ident["user"], "groups": ident["groups"], "last": now}))
+        if old := r.zrange(store.P + "seen", 0, -SEEN_MAX - 1):
+            r.zrem(store.P + "seen", *old)
+            r.hdel(store.P + "seen:who", *old)
+        return
     _seen.pop(key, None)  # re-insert: dict order is recency, so equal timestamps can't reorder it
     _seen[key] = {"user": ident["user"], "groups": ident["groups"], "last": time.time()}
     if len(_seen) > SEEN_MAX:
@@ -143,4 +151,8 @@ def seen(ident):
 
 
 def seen_users():
+    if store.enabled():
+        r = store.redis()
+        keys = r.zrevrange(store.P + "seen", 0, SEEN_MAX - 1)
+        return [json.loads(v) for v in (r.hmget(store.P + "seen:who", keys) if keys else []) if v]
     return list(reversed(_seen.values()))
