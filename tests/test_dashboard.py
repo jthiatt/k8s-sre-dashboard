@@ -241,3 +241,69 @@ def test_runbooks_from_several_dirs_later_wins(tmp_path, monkeypatch):
     assert sorted(r["title"] for r in runbooks.search("")) == ["Nodes", "Our DNS"]
     assert runbooks.get("dns")["title"] == "Our DNS" and runbooks.get("nodes")["title"] == "Nodes"
     assert runbooks.get("../x") is None and runbooks.get("nope") is None
+
+
+def test_live_views_are_capped_and_freed_when_closed(monkeypatch):
+    """Open streams each hold a server thread: cap them so a few tabs can't stop the dashboard (#113)."""
+    from dashboard import app as m
+    monkeypatch.setattr(m, "MAX_STREAMS_PER_USER", 2)
+    monkeypatch.setattr(m, "MAX_STREAMS", 3)
+    monkeypatch.setattr(m, "_streams", {})
+    c = m.app.test_client()
+    url = "/api/logs/prod-us-east-1/shop/Deployment/checkout"
+    open_ = [c.get(url, buffered=False) for _ in range(2)]
+    assert [r.status_code for r in open_] == [200, 200]
+    r = c.get(url, buffered=False)
+    assert r.status_code == 429 and "close one" in r.json["error"]
+    open_[0].close()  # the tab went away: its slot comes back
+    again = c.get(url, buffered=False)
+    assert again.status_code == 200
+    monkeypatch.setattr(m, "MAX_STREAMS_PER_USER", 10)
+    open_.append(c.get(url, buffered=False))  # 3 open: the whole dashboard's cap
+    r = c.get(url, buffered=False)
+    assert r.status_code == 429 and "try again" in r.json["error"]
+    for x in (*open_, again):
+        x.close()
+    assert m._streams == {}
+    done = c.get(url + "?follow=0")  # a stream read to its end gives its slot back too
+    assert done.status_code == 200 and done.get_data() and m._streams == {}
+
+
+def test_log_endpoints_take_only_kubernetes_names_and_a_bounded_tail(monkeypatch):
+    """Names go into API paths; tail mustn't pull a whole log into memory (#114)."""
+    from dashboard import app as appmod, kube
+    seen = []
+    monkeypatch.setattr(kube, "log_lines", lambda c, ns, pod, container=None, tail=500, **kw: seen.append((pod, container, tail)) or iter(["x"]))
+    c = appmod.app.test_client()
+    for path in ("/api/logs/prod-us-east-1/shop/..", "/api/logs/prod-us-east-1/shop/a%3Fb", "/api/logs/nope/shop/web-1",
+                 "/api/logs/prod-us-east-1/shop/web-1?container=a%3Fb", "/api/logs/prod-us-east-1/shop/Bad/web",
+                 "/api/logs/prod-us-east-1/../Deployment/web"):
+        assert c.get(path).status_code == 404, path
+    assert c.get("/api/logs/prod-us-east-1/shop/web-1?tail=lots").status_code == 400
+    c.get("/api/logs/prod-us-east-1/shop/web-1?tail=100000000").get_data()
+    assert seen == [("web-1", None, appmod.MAX_TAIL)]
+    from dashboard import chat
+    assert "error" in chat.pod_logs("prod-us-east-1", "shop", "..")
+
+
+def test_every_response_has_security_headers():
+    """No framing (clickjacking a Restart), script only from the app, images only from here (#105)."""
+    from dashboard.app import app
+    c = app.test_client()
+    for path in ("/", "/api/me", "/healthz", "/static/app.js", "/api/nope"):
+        h = c.get(path).headers
+        assert h["X-Frame-Options"] == "DENY" and h["X-Content-Type-Options"] == "nosniff", path
+        assert h["Referrer-Policy"] == "same-origin", path
+        csp = dict(d.strip().split(" ", 1) for d in h["Content-Security-Policy"].split(";"))
+        assert csp["frame-ancestors"] == "'none'" and csp["script-src"] == "'self'" and csp["img-src"] == "'self' data:", path
+
+
+def test_a_runbook_cannot_run_script_in_the_dashboard(tmp_path, monkeypatch):
+    """Runbooks come from repos, ConfigMaps and Helm values: their HTML must show as text, never run (#103)."""
+    from dashboard import runbooks
+    (tmp_path / "evil.md").write_text('# Evil\n\n<img src=x onerror="alert(1)">\n\n<script>alert(2)</script>\n\n'
+                                      '[click](javascript:alert(3)) and `kubectl -n <ns> get pods` | a | b |\n')
+    monkeypatch.setattr(runbooks, "RUNBOOKS_DIRS", [tmp_path])
+    html = runbooks.get("evil")["html"]
+    assert "<img" not in html and "<script" not in html and "href=\"javascript" not in html
+    assert "&lt;img src=x" in html and "&lt;script&gt;" in html and "&lt;ns&gt;" in html

@@ -34,6 +34,9 @@ def parse_app(cluster, app):
         "value_files": (sources[0].get("helm") or {}).get("valueFiles") or [],
         "target_revision": sources[0].get("targetRevision", "HEAD"),
         "destination": (spec.get("destination") or {}).get("namespace"),
+        # deploys to another cluster than the one it lives in (destination.server / name)
+        "remote": (spec.get("destination") or {}).get("server", "https://kubernetes.default.svc") != "https://kubernetes.default.svc"
+                  or (spec.get("destination") or {}).get("name", "in-cluster") != "in-cluster",
         "sync": (st.get("sync") or {}).get("status", "Unknown"),
         "revision": (st.get("sync") or {}).get("revision"),
         "health": (st.get("health") or {}).get("status", "Unknown"),
