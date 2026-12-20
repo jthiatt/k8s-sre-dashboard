@@ -243,6 +243,32 @@ def test_runbooks_from_several_dirs_later_wins(tmp_path, monkeypatch):
     assert runbooks.get("../x") is None and runbooks.get("nope") is None
 
 
+def test_live_views_are_capped_and_freed_when_closed(monkeypatch):
+    """Open streams each hold a server thread: cap them so a few tabs can't stop the dashboard (#113)."""
+    from dashboard import app as m
+    monkeypatch.setattr(m, "MAX_STREAMS_PER_USER", 2)
+    monkeypatch.setattr(m, "MAX_STREAMS", 3)
+    monkeypatch.setattr(m, "_streams", {})
+    c = m.app.test_client()
+    url = "/api/logs/prod-us-east-1/shop/Deployment/checkout"
+    open_ = [c.get(url, buffered=False) for _ in range(2)]
+    assert [r.status_code for r in open_] == [200, 200]
+    r = c.get(url, buffered=False)
+    assert r.status_code == 429 and "close one" in r.json["error"]
+    open_[0].close()  # the tab went away: its slot comes back
+    again = c.get(url, buffered=False)
+    assert again.status_code == 200
+    monkeypatch.setattr(m, "MAX_STREAMS_PER_USER", 10)
+    open_.append(c.get(url, buffered=False))  # 3 open: the whole dashboard's cap
+    r = c.get(url, buffered=False)
+    assert r.status_code == 429 and "try again" in r.json["error"]
+    for x in (*open_, again):
+        x.close()
+    assert m._streams == {}
+    done = c.get(url + "?follow=0")  # a stream read to its end gives its slot back too
+    assert done.status_code == 200 and done.get_data() and m._streams == {}
+
+
 def test_log_endpoints_take_only_kubernetes_names_and_a_bounded_tail(monkeypatch):
     """Names go into API paths; tail mustn't pull a whole log into memory (#114)."""
     from dashboard import app as appmod, kube

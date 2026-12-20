@@ -93,6 +93,7 @@ on localhost.
 | `TERMINAL_MAX_SESSIONS` | `10` | terminals open at once (each holds a server thread) |
 | `PROD_CONTEXT_PATTERN` | `prod` | regex; on matching clusters an action needs the object's name typed |
 | `MAX_REPLICAS` | `100` | the most a scale action may set |
+| `MAX_STREAMS`, `MAX_STREAMS_PER_USER` | `40`, `8` | live views open at once (log follows, traffic, terminals, chat, Explain), in all and per user; each holds one of the 64 server threads, so the rest stay free for everything else. Past either: 429 |
 | `ALLOWED_IMAGE_REGISTRIES` | any | comma-separated registry prefixes (`ghcr.io/acme,registry.internal:5000`) that Update image, fix pull requests, New workload and chat proposals may use; Docker Hub short names count as `docker.io/library/...`; images built from Git always pass (chart: `actions.allowedImageRegistries`) |
 | `ANTHROPIC_API_KEY` | – | turns on **Explain this** (see [Explain with Claude](#explain-with-claude)) |
 | `EXPLAIN_MODEL` / `EXPLAIN_LOG_LINES` | `claude-opus-5-5` / `120` | model, and log lines per container sent |

@@ -90,6 +90,49 @@ def need(permission, cluster=None, namespace=None):
         abort(Response(json.dumps({"error": f"You don't have the {permission} permission{where}."}), 403, mimetype="application/json"))
 
 
+# Long-lived streams (log follows, traffic, terminals, chat, Explain) each hold one of gunicorn's 64 threads while open.
+# Cap them, in all and per user, so a few busy tabs or a script can't take every thread and stop the dashboard (#113).
+MAX_STREAMS = int(os.environ.get("MAX_STREAMS", "40"))
+MAX_STREAMS_PER_USER = int(os.environ.get("MAX_STREAMS_PER_USER", "8"))
+_streams, _streams_lock = {}, threading.Lock()
+
+
+def stream_slot():
+    """Take a stream slot for this user -> release() (safe to call more than once), or abort with 429."""
+    who = (g.identity or {}).get("user") or request.remote_addr or "?"
+    with _streams_lock:
+        if sum(_streams.values()) >= MAX_STREAMS or _streams.get(who, 0) >= MAX_STREAMS_PER_USER:
+            mine = _streams.get(who, 0) >= MAX_STREAMS_PER_USER
+            abort(Response(json.dumps({"error": f"You have {MAX_STREAMS_PER_USER} live views open (logs, terminals, traffic, chat): close one."
+                                       if mine else "The dashboard is serving as many live views as it can: try again shortly."}),
+                           429, mimetype="application/json"))
+        _streams[who] = _streams.get(who, 0) + 1
+    held = [True]
+
+    def release():
+        with _streams_lock:
+            if held[0]:
+                held[0] = False
+                if _streams.get(who, 0) > 1:
+                    _streams[who] -= 1
+                else:
+                    _streams.pop(who, None)
+    return release
+
+
+def sse(gen, release, context=False):
+    """A text/event-stream response that gives its stream slot back when the stream ends or the client goes away."""
+    def run():
+        try:
+            yield from gen
+        finally:
+            release()
+    resp = Response(stream_with_context(run()) if context else run(), mimetype="text/event-stream",
+                    headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+    resp.call_on_close(release)
+    return resp
+
+
 def visible(rows, key=lambda r: (r["cluster"], r["namespace"])):
     """The rows in namespaces this user may view (all of them for most people)."""
     need("view")
@@ -130,8 +173,9 @@ def api_explain():
     snap = explain.snapshot(b["cluster"], b["namespace"], b["kind"], b["name"], b.get("pod") or None)
     if snap is None:
         abort(404)
+    release = stream_slot()
 
-    def sse():
+    def events():
         try:
             for kind, data in explain.stream(snap):
                 yield (f"data: {json.dumps({'text': data})}\n\n" if kind == "text"
@@ -139,7 +183,7 @@ def api_explain():
         except Exception as e:  # rate limit, auth, refusal: show it in the panel
             yield f"event: error\ndata: {json.dumps(f'{type(e).__name__}: {e}'[:400])}\n\n"
 
-    return Response(sse(), mimetype="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+    return sse(events(), release)
 
 
 def cross_site():
@@ -152,8 +196,14 @@ def _chat_sse(conv, can_act):
     """The caller holds conv["busy"]; it's released once, when the stream ends or the response closes (also when the
     tab went away before the stream started)."""
     held = [True]
+    try:
+        slot = stream_slot()
+    except BaseException:
+        conv["busy"].release()
+        raise
 
     def release():
+        slot()
         if held[0]:
             held[0] = False
             conv["busy"].release()
@@ -597,6 +647,7 @@ def api_traffic(cluster, namespace):
     if not hubble.enabled(cluster):
         return jsonify({"error": f"No Hubble Relay configured for {cluster} (HUBBLE_RELAY_URL)"}), 404
     ev = lambda kind, data: f"event: {kind}\ndata: {json.dumps(data)}\n\n"
+    release = stream_slot()
 
     def gen():
         yield ev("hello", {"cluster": cluster, "namespace": namespace, "workload": workload, "demo": kube.DEMO})
@@ -617,7 +668,7 @@ def api_traffic(cluster, namespace):
         except Exception as e:
             yield ev("error", f"{type(e).__name__}: {e}"[:400])
 
-    return Response(gen(), mimetype="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+    return sse(gen(), release)
 
 
 @app.post("/api/terminal")
@@ -629,8 +680,10 @@ def api_terminal():
     b = request.get_json(force=False, silent=True)
     if not isinstance(b, dict):
         return jsonify({"error": "send a JSON object with Content-Type: application/json"}), 415
+    release = stream_slot()
     s, err = terminal.open_session(g.identity, b)
     if err:
+        release()
         return jsonify(err[0]), err[1]
     out = terminal.output(s)
 
@@ -641,7 +694,7 @@ def api_terminal():
                 yield ": ping\n\n" if kind == "ping" else f"event: {kind}\ndata: {json.dumps(data)}\n\n"
         finally:
             out.close()
-    resp = Response(gen(), mimetype="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+    resp = sse(gen(), release)
     resp.call_on_close(lambda: terminal.close(s))  # the tab went away before the stream started
     return resp
 
@@ -687,6 +740,7 @@ def api_logs(cluster, namespace, pod):
     lines = kube.log_lines(cluster, namespace, pod, container=args.get("container") or None,
                            tail=tail, follow=args.get("follow") == "1",
                            previous=args.get("previous") == "1")
+    release = stream_slot()
 
     def stream():
         try:
@@ -696,7 +750,7 @@ def api_logs(cluster, namespace, pod):
             yield f"event: error\ndata: {json.dumps(str(e)[:500])}\n\n"
         yield "event: end\ndata: \"\"\n\n"
 
-    return Response(stream(), mimetype="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+    return sse(stream(), release)
 
 
 @app.get("/api/logs/<cluster>/<namespace>/<kind>/<name>")
@@ -708,6 +762,7 @@ def api_workload_logs(cluster, namespace, kind, name):
     need("view", cluster, namespace)
     events = logs.merged(cluster, namespace, kind, name, tail=tail,
                          follow=request.args.get("follow") != "0")
+    release = stream_slot()
 
     def stream():
         try:
@@ -724,7 +779,7 @@ def api_workload_logs(cluster, namespace, kind, name):
             events.close()
         yield "event: end\ndata: \"\"\n\n"
 
-    return Response(stream(), mimetype="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+    return sse(stream(), release)
 
 
 if __name__ == "__main__":  # pragma: no cover  (local dev; the container runs gunicorn)
