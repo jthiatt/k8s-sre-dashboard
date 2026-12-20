@@ -229,3 +229,18 @@ def test_set_image_is_audited_with_old_and_new(api, wl, capsys):
     api("set-image", kind="Deployment", name="legacy-web", image="nginx:1.27-alpine")
     line = json.loads([l for l in capsys.readouterr().out.splitlines() if '"set-image"' in l][-1])
     assert line["image"] == "nginx:1.27-alpine" and "from nginx:1.16.0" in line["message"] and line["result"] == "ok"
+
+
+def test_images_only_from_allowed_registries(monkeypatch):
+    """Update image, fix PRs, New workload and chat proposals all go through _image (#112)."""
+    from dashboard import builds
+    check = lambda img: actions._image(img) is None
+    assert check("evil.example/miner:1")  # unset: any
+    monkeypatch.setattr(actions, "ALLOWED_REGISTRIES", ["ghcr.io/acme", "registry.internal:5000", "docker.io/library"])
+    monkeypatch.setattr(builds, "PULL", "localhost:5000")
+    for ok in ("ghcr.io/acme/app:1.2", "registry.internal:5000/shop/web:3", "nginx:1.27", "docker.io/library/nginx:1.27",
+               "localhost:5000/ml/train:261219"):  # Docker Hub official images, and builds
+        assert check(ok), ok
+    for bad in ("ghcr.io/acme-evil/app:1", "ghcr.io/other/app:1", "evil.example/ghcr.io/acme/x:1", "bitnami/redis:7", "docker.io/attacker/nginx:1"):
+        with pytest.raises(actions.Refused, match="ALLOWED_IMAGE_REGISTRIES"):
+            actions._image(bad)

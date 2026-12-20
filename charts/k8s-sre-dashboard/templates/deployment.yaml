@@ -111,6 +111,9 @@ spec:
             {{- if .Values.actions.terminal }}
             - {name: TERMINAL_ENABLED, value: "true"}
             {{- end }}
+            {{- with .Values.actions.allowedImageRegistries }}
+            - {name: ALLOWED_IMAGE_REGISTRIES, value: {{ join "," . | quote }}}
+            {{- end }}
             {{- if .Values.actions.createWorkloads }}
             - {name: CREATE_WORKLOADS_ENABLED, value: "true"}
             - name: BUILD_SIGNING_KEY

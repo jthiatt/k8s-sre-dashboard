@@ -243,6 +243,11 @@ tests:
       existingSecret: s
     asserts:
       - contains: {path: "spec.template.spec.containers[0].env", content: {name: ARGOCD_TOKEN, valueFrom: {secretKeyRef: {name: s, key: argocd-token, optional: true}}}}
+  - it: passes the allowed image registries
+    set:
+      actions: {enabled: true, allowedImageRegistries: [ghcr.io/acme, "registry.internal:5000"]}
+    asserts:
+      - contains: {path: "spec.template.spec.containers[0].env", content: {name: ALLOWED_IMAGE_REGISTRIES, value: "ghcr.io/acme,registry.internal:5000"}}
   - it: passes the LDAP domains {local} is trusted for
     set:
       ldap: {enabled: true, url: ldaps://ldap.acme.io, userBase: "ou=people,dc=acme,dc=io", domains: [acme.io, acme.dev]}
