@@ -1,6 +1,6 @@
 [project]
 name = "k8s-sre-dashboard"
-version = "0.1.0"
+version = "0.2.0"
 requires-python = ">=3.12"
 dependencies = [
     "anthropic>=2.21.0",
