@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.2.1
+
+Upgrade with your values file (`helm upgrade ... -f my-values.yaml`).
+
+### Before you upgrade
+
+- **Sync windows** (#110, #138): an Argo CD sync or rollback the app's sync windows don't allow now is refused. With
+  `ARGOCD_URL` and `ARGOCD_TOKEN` set, Argo CD decides; without them, apps whose AppProject has any sync windows can't
+  be synced from the dashboard (sync them in Argo CD, or set the token; read-only is enough). The read role gains
+  `get` on `appprojects`; apply `deploy/rbac.yaml` again if you don't use the chart.
+
+### Fixes
+
+- **An API server outage could OOM-kill the dashboard** (#140, #141). Requests waiting on a hung API server each
+  fetched the whole cluster when it came back; now one request fetches and the rest share its result, and a failure
+  is shared for 5 seconds. Peak memory after a 40-second outage, in a test with a 7.6 MB pod list: 339–499 MB before,
+  153–168 MB after.
+- Argo CD sync and rollback honour AppProject sync windows (#110, #138).
+
+### New
+
+- **Recent changes** on the Access page, for admins (#117, #139): every change tried, allowed or not, newest first.
+  Shared across replicas through Redis when it's set.
+
 ## 0.2.0
 
 The first tagged release. Earlier installs came from `main` (the `edge` image, or the chart from Git, which always
