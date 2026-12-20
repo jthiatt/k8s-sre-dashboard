@@ -24,6 +24,9 @@ rules:
   - apiGroups: [argoproj.io]
     resources: [applications]
     verbs: [list]
+  - apiGroups: [argoproj.io]  # sync windows, before a sync or rollback
+    resources: [appprojects]
+    verbs: [get]
   - apiGroups: [autoscaling.k8s.io]
     resources: [verticalpodautoscalers]
     verbs: [list]

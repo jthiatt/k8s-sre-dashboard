@@ -5,7 +5,7 @@ import os
 import re
 from datetime import datetime, timezone
 
-from dashboard import auth, builds, gitops, gpu, kube, pipelines, resources, vulns, workloads
+from dashboard import argocd, auth, builds, gitops, gpu, kube, pipelines, resources, vulns, workloads
 
 ENABLED = os.environ.get("ACTIONS_ENABLED", "").lower() in ("1", "true", "yes")
 # Clusters whose actions need the object's name typed to confirm, not just a click
@@ -68,8 +68,37 @@ def _app(cluster, namespace, name):
     return app
 
 
+def _window(cluster, app):
+    """Refuse a sync or rollback that the app's sync windows forbid now (#110). Patching the Application directly
+    would get past them: Argo CD checks windows in its API, not on the operation field."""
+    if kube.DEMO:
+        return
+    name = app["name"]
+    if argocd.api_configured(cluster):  # Argo CD decides: allow and deny windows, manualSync, time zones
+        try:
+            w = argocd.sync_windows(cluster, app)
+        except Exception as e:
+            raise Refused(f"Couldn't ask Argo CD whether a sync window allows syncing {name}: {type(e).__name__}: {e}"[:300])
+        if w.get("canSync") is False:
+            active = "; ".join(f"{x.get('kind')} {x.get('schedule')} for {x.get('duration')}" for x in w.get("activeWindows") or [])
+            raise Refused(f"A sync window doesn't allow syncing {name} now" + (f" ({active})" if active else " (no allow window is open)") + ".")
+        return
+    project, proj = app.get("project") or "default", {}
+    for ns in dict.fromkeys((app["namespace"], "argocd")):  # projects live in Argo CD's namespace
+        try:
+            proj = kube.get(cluster, f"/apis/argoproj.io/v1alpha1/namespaces/{ns}/appprojects/{project}")
+        except kube.ApiError as e:
+            raise Refused(f"Couldn't read Argo CD project {project} to check its sync windows ({e.status}).")
+        if proj:
+            break
+    if (proj.get("spec") or {}).get("syncWindows"):
+        raise Refused(f"Project {project} has sync windows, which only Argo CD can evaluate: set ARGOCD_URL and ARGOCD_TOKEN "
+                      f"so the dashboard can ask it, or sync {name} in Argo CD.")
+
+
 def _operate(cluster, app, user, revision, prune=False):
     """Start a sync by setting the Application's operation field, as the Argo CD API does."""
+    _window(cluster, app)
     kube.write(cluster, "PATCH", f"/apis/argoproj.io/v1alpha1/namespaces/{app['namespace']}/applications/{app['name']}",
                {"operation": {"initiatedBy": {"username": user or "sre-dashboard"},
                               "sync": {"revision": revision, **({"prune": True} if prune else {})}}})

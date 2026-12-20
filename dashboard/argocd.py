@@ -21,8 +21,12 @@ NOISE = ("managedFields", "resourceVersion", "uid", "generation", "creationTimes
 LAST_APPLIED = "kubectl.kubernetes.io/last-applied-configuration"
 
 
+def api_configured(cluster):
+    return bool(urls("ARGOCD_URL", cluster) and urls("ARGOCD_TOKEN", cluster))
+
+
 def configured(cluster):
-    return DEMO or bool(urls("ARGOCD_URL", cluster) and urls("ARGOCD_TOKEN", cluster))
+    return DEMO or api_configured(cluster)
 
 
 def _clean(obj):
@@ -50,6 +54,11 @@ def _api(cluster, path, params):
     req = urllib.request.Request(f"{base}{path}?{urllib.parse.urlencode(params)}", headers={"Authorization": f"Bearer {token}"})
     with urllib.request.urlopen(req, timeout=15, context=ssl.create_default_context()) as r:
         return json.load(r)
+
+
+def sync_windows(cluster, app):
+    """Argo CD's own verdict on the app's sync windows right now: {"canSync": bool, "activeWindows": [...], ...}."""
+    return _api(cluster, f"/api/v1/applications/{urllib.parse.quote(app['name'])}/syncwindows", {"appNamespace": app["namespace"]})
 
 
 def diffs(cluster, app, allowed=lambda ns: True):

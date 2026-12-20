@@ -488,7 +488,15 @@ The chat can propose autoscale, e.g. a higher max for an HPA stuck at its limit.
 ### Argo CD without its UI
 
 Everyone works with Argo CD through the dashboard, with the roles above, so nobody needs an Argo CD account or Argo
-CD RBAC of their own: a developer sees and syncs the apps that deploy to their namespaces, a viewer only sees them.
+CD RBAC of their own: a developer sees the apps that deploy to their namespaces, and syncs, rolls back or refreshes
+one only if every object it manages is in their namespaces (an app with cluster-scoped objects, or deploying to
+another cluster, needs someone who may act everywhere); a viewer only sees them. Argo CD's own RBAC can't tell these
+people apart, since the dashboard talks to it as one account.
+
+**Sync windows** are honoured: with `ARGOCD_URL` and `ARGOCD_TOKEN` set, the dashboard asks Argo CD whether a window
+allows a sync now (allow and deny windows, `manualSync`, time zones) and refuses a sync or rollback it wouldn't
+allow. Without them it can't evaluate the windows, so it refuses to sync apps whose project has any: sync those in
+Argo CD, or set the token (read-only is enough).
 An app's page (Pipelines, then the app) shows:
 
 - **Resources:** every object the app manages, its sync status and health (with Argo CD's message), problems first.
