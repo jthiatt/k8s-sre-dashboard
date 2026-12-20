@@ -92,3 +92,14 @@ def test_an_ldap_group_gives_a_team_its_namespace(on, monkeypatch, tmp_path):
     assert r.json["roles"] == ["developer"] and r.json["ldap_groups"] == ["ENG_DEVS", "eng-all"]
     page = c.get("/api/access", headers={"X-Forwarded-Email": "root@acme.io", "X-Forwarded-Groups": "sre-admins"}).json
     assert page["ldap"]["enabled"] is True
+
+
+def test_local_part_only_for_trusted_domains(on):
+    """{local} ignores the domain: ana@anywhere mustn't get the directory's ana (#108)."""
+    assert ldap.lookup("ana@gmail.com") == []  # the default filter matches the whole sign-in only
+    on.setattr(ldap, "USER_FILTER", "(|(mail={user})(uid={local}))")  # an AD-style logon-name filter
+    on.setattr(ldap, "DOMAINS", set())
+    assert ldap.lookup("ana@evil.example") == [] and ldap.lookup("ana") == ["ENG_DEVS", "eng-all"]
+    on.setattr(ldap, "DOMAINS", {"acme.io", "acme.dev"})
+    assert ldap.lookup("ana@acme.dev") == ["ENG_DEVS", "eng-all"] and ldap.lookup("ana@ACME.io") == ["ENG_DEVS", "eng-all"]
+    assert ldap.lookup("ana@evil.example") == []

@@ -93,6 +93,10 @@ auth:
   redirectUrl: ""
   # -- Groups of every htpasswd user, for access bindings by group (users are their names).
   htpasswdGroups: []
+  # -- Who may sign in at all, by email domain (oauth2-proxy --email-domain). "*": anyone the provider vouches for,
+  # which for github, google and gitlab is anyone with an account, so the chart refuses "*" with those unless
+  # extraArgs restricts them (--github-org, --github-team, --github-user, --gitlab-group, --google-group).
+  emailDomains: ["*"]
   # -- More oauth2-proxy flags, e.g. --github-org=acme, --oidc-groups-claim=roles, --scope=openid email groups
   extraArgs: []
   image: quay.io/oauth2-proxy/oauth2-proxy:v7.15.6
@@ -110,8 +114,10 @@ ldap:
   # -- Secret with bind-password.
   existingSecret: ""
   userBase: ""           # ou=people,dc=acme,dc=io
-  # -- {user}: who signed in (email or name); {local}: before the @
-  userFilter: "(|(mail={user})(uid={user})(sAMAccountName={local}))"
+  # -- {user}: who signed in (email or name); {local}: before the @, only for sign-ins from domains (AD logons:
+  # add (sAMAccountName={local}) and list your domains, or someone@any-domain would get that account's groups)
+  userFilter: "(|(mail={user})(userPrincipalName={user})(uid={user}))"
+  domains: []            # LDAP_DOMAINS: sign-in domains {local} is trusted for, e.g. [acme.io]
   # -- Empty: the user's memberOf (AD; OpenLDAP's memberof overlay). Else search groups here with groupFilter.
   groupBase: ""
   groupFilter: "(|(member={dn})(uniqueMember={dn})(memberUid={uid}))"
@@ -126,7 +132,7 @@ ldap:
 # binding's teams or orgs add their namespaces (a lead, e.g. a staff engineer, is bound to a whole org). Bindings give a role to users (as the proxy names them: email, or
 # the htpasswd name) and groups; namespaces and/or clusters (patterns: prod-*) limit it to those (status and runbooks
 # are cluster-wide and stay whole). Signed-in
-# people without a role see "No access". Empty bindings: everyone signed in may view, WRITE_ALLOW may act.
+# people without a role see "No access". Empty bindings: everyone signed in may view; only actions.writeAllow may act.
 access:
   # -- Keep the policy in a ConfigMap that admins edit on the dashboard's Access page (with a Role to update just
   # that ConfigMap). The values below seed it on install; after that the page is the source of truth and upgrades
@@ -167,20 +173,33 @@ ingress:
 
 actions:
   # -- Restart, scale, delete pod, Argo CD sync/rollback, resize, autoscale (ACTIONS_ENABLED). With rbac.create, also
-  # creates the write ClusterRole. Put the rest (AUTH_PROXY, WRITE_ALLOW, PROD_CONTEXT_PATTERN, ...) in extraEnv.
+  # creates the write ClusterRole. Put the rest (PROD_CONTEXT_PATTERN, MAX_REPLICAS, ...) in extraEnv.
   enabled: false
+  # -- Without access.bindings: the emails and groups that may act and open terminals (WRITE_ALLOW). Nobody else may.
+  writeAllow: []
   # -- Also allow shells in running pods from a pod's Terminal button (TERMINAL_ENABLED), and add pods/exec to the
   # write ClusterRole. Needs enabled. A shell can read the pod's mounted secrets and reach what the pod can reach.
   terminal: false
   # -- Also let people create Deployments and Jobs from the GPUs page (CREATE_WORKLOADS_ENABLED), and add create on
   # deployments and jobs to the write ClusterRole. Needs enabled. Who may create where follows the actions permission.
   createWorkloads: false
+  # -- Registry prefixes images set or created from the dashboard may come from (ALLOWED_IMAGE_REGISTRIES), e.g.
+  # [ghcr.io/acme, registry.internal:5000]. Empty: any.
+  allowedImageRegistries: []
   # -- Building from a Git repo in New workload (needs createWorkloads). The repo's Dockerfile needs a `test` stage
-  # that runs its unit tests. Builds run as Jobs in the workload's namespace and push to registry.
+  # that runs its unit tests. Builds run as Jobs (in namespace, or else the workload's) and push to registry.
   build:
+    # -- BUILD_NAMESPACE: run every build here (create it, labelled pod-security.kubernetes.io/enforce: privileged).
+    # The repo's code then never shares a namespace with a team's Secrets or service accounts, and the chart adds a
+    # NetworkPolicy: nothing may connect in, and builds reach only public addresses (Git, registries), DNS and egressTo.
+    namespace: ""
+    # -- More NetworkPolicy peers builds may reach. An in-cluster registry is matched by its pods, not its Service IP:
+    # [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: registry}}, podSelector: {matchLabels: {app: registry}}}]
+    egressTo: []
+    runtimeClass: ""    # BUILD_RUNTIME_CLASS: e.g. gvisor or kata, to sandbox the unconfined build pods
     registry: ""        # BUILD_REGISTRY, e.g. ghcr.io/acme/builds; empty: image only
     pullRegistry: ""    # BUILD_PULL_REGISTRY, if nodes pull from a different address
-    pushSecret: ""      # BUILD_PUSH_SECRET: a dockerconfigjson Secret in each namespace builds run in
+    pushSecret: ""      # BUILD_PUSH_SECRET: a dockerconfigjson Secret in the namespace(s) builds run in
     insecure: false     # BUILD_INSECURE_REGISTRY: plain-HTTP registry
 
 # -- Cluster-wide read-only access (pods, logs, events, workloads, metrics, Trivy reports, Argo CD apps).

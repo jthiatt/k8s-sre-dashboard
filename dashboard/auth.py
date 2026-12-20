@@ -13,8 +13,8 @@ changes in actions.py) and terminal are about namespaced objects; status and run
     applies everywhere. Per environment, e.g. developer on staging-* and viewer on prod-*. teams name sets of
     namespaces and orgs name sets of teams, so a binding can say teams: [shop] or, for a lead (staff engineer,
     architect), orgs: [commerce]: every namespace of every team in the org.
-  - Without it: signed-in users may view, and act (and open terminals) when WRITE_ALLOW is unset or lists them or
-    one of their groups.
+  - Without it: signed-in users may view; those WRITE_ALLOW lists (or one of whose groups it lists) may also act and
+    open terminals. WRITE_ALLOW unset: nobody may (it used to mean everybody, #104).
   - AUTH_PROXY off, on a laptop: you, with your kubeconfig's permissions (audited as local:<os user>), are admin.
   - AUTH_PROXY off, in a pod: everyone may view and nobody may act, since every request would act anonymously.
 
@@ -38,8 +38,16 @@ from dashboard import ldap
 env_list = lambda name, default="": [x.strip() for x in os.environ.get(name, default).split(",") if x.strip()]
 
 AUTH_PROXY = os.environ.get("AUTH_PROXY", "").lower() in ("1", "true", "yes")
-USER_HEADERS = env_list("AUTH_USER_HEADERS", "X-Forwarded-Email,X-Auth-Request-Email,X-Forwarded-User,X-Auth-Request-User")  # email, else the name (htpasswd users have no email)
-GROUP_HEADERS = env_list("AUTH_GROUPS_HEADERS", "X-Forwarded-Groups,X-Auth-Request-Groups")
+# The two header families auth proxies use (oauth2-proxy upstream, nginx auth_request). With the defaults, the user and
+# groups must come from one family and a request carrying both is refused: a proxy sets one and may not strip the other,
+# so a second family is what a client adding its own looks like (#107). Set AUTH_USER_HEADERS (and AUTH_GROUPS_HEADERS)
+# to exactly what your proxy sets and strips.
+FAMILIES = (("X-Forwarded-Email", "X-Forwarded-User", "X-Forwarded-Groups"),
+            ("X-Auth-Request-Email", "X-Auth-Request-User", "X-Auth-Request-Groups"))
+DEFAULT_USER_HEADERS = ["X-Forwarded-Email", "X-Auth-Request-Email", "X-Forwarded-User", "X-Auth-Request-User"]
+DEFAULT_GROUP_HEADERS = ["X-Forwarded-Groups", "X-Auth-Request-Groups"]
+USER_HEADERS = env_list("AUTH_USER_HEADERS") or DEFAULT_USER_HEADERS  # email, else the name (htpasswd users have no email)
+GROUP_HEADERS = env_list("AUTH_GROUPS_HEADERS") or DEFAULT_GROUP_HEADERS
 SIGN_IN_URL = os.environ.get("AUTH_SIGN_IN_URL", "/oauth2/start")
 SIGN_OUT_URL = os.environ.get("AUTH_SIGN_OUT_URL", "/oauth2/sign_out")
 WRITE_ALLOW = {x.lower() for x in env_list("WRITE_ALLOW")}
@@ -125,10 +133,18 @@ def identity(headers):
     """{"user", "groups", "local"}, or None when the auth proxy is on and didn't say who this is."""
     if not AUTH_PROXY:
         return {"user": None if IN_CLUSTER else f"local:{getpass.getuser()}", "groups": [], "local": True}
-    user = next((headers[h].strip() for h in USER_HEADERS if headers.get(h, "").strip()), None)
+    users, group_headers = USER_HEADERS, GROUP_HEADERS
+    if USER_HEADERS == DEFAULT_USER_HEADERS and GROUP_HEADERS == DEFAULT_GROUP_HEADERS:
+        present = [f for f in FAMILIES if any(headers.get(h, "").strip() for h in f)]
+        if len(present) > 1:
+            return None  # both families: one of them came from the client
+        users, group_headers = (present[0][:2], present[0][2:]) if present else ([], [])
+    user = next((headers[h].strip() for h in users if headers.get(h, "").strip()), None)
     if not user:
         return None
-    groups = [g.strip() for h in GROUP_HEADERS for g in headers.get(h, "").split(",") if g.strip()]
+    # groups from the first group header present, never several merged: a header the proxy doesn't set may be the client's
+    raw = next((headers[h] for h in group_headers if headers.get(h, "").strip()), "")
+    groups = [g.strip() for g in raw.split(",") if g.strip()]
     from_ldap = ldap.groups(user)
     return {"user": user, "groups": [*groups, *(x for x in from_ldap if x not in groups)], "local": False, "ldap_groups": from_ldap}
 
@@ -159,8 +175,8 @@ def grants(ident, policy=None):
         return {}
     if ident["local"]:
         return {p: None for p in ("view", "status", "runbooks")} if IN_CLUSTER else dict.fromkeys(PERMISSIONS)
-    if not policy:  # nothing to administer without a policy, so never access
-        allowed = not WRITE_ALLOW or bool(WRITE_ALLOW & {ident["user"].lower(), *(g.lower() for g in ident["groups"])})
+    if not policy:  # nothing to administer without a policy, so never access; changes only for WRITE_ALLOW
+        allowed = bool(WRITE_ALLOW & {ident["user"].lower(), *(g.lower() for g in ident["groups"])})
         return dict.fromkeys(set(PERMISSIONS) - {"access"} if allowed else ("view", "status", "runbooks"))
     out = {}
     for b in _bound(ident, policy):

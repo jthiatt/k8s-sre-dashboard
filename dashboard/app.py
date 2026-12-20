@@ -54,6 +54,23 @@ def enriched(cluster):
     return rows
 
 
+# Script only from this app (no inline script: an injected <script> or onerror can't run), no framing (a page
+# elsewhere can't trick a click on Restart), images only from here (a model answer can't send data out in an image
+# URL). Inline style attributes stay: the UI and xterm set them. Fonts: Google Fonts, as index.html loads them.
+CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+       "font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self'; object-src 'none'; "
+       "base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
+SECURITY_HEADERS = {"Content-Security-Policy": CSP, "X-Frame-Options": "DENY", "X-Content-Type-Options": "nosniff",
+                    "Referrer-Policy": "same-origin"}
+
+
+@app.after_request
+def security_headers(resp):
+    for k, v in SECURITY_HEADERS.items():
+        resp.headers.setdefault(k, v)
+    return resp
+
+
 @app.before_request
 def who():
     access.refresh()
@@ -701,13 +718,27 @@ def api_terminal_input(sid):
     return "", 204
 
 
+MAX_TAIL = 5000
+
+
+def _log_target(cluster, *names, container=None):
+    """404 unless these are a known cluster and Kubernetes names (they go into API paths); -> tail, clamped (#114)."""
+    if cluster not in kube.clusters() or not all(kube.NAME.match(n) for n in names) or (container and not kube.NAME.match(container)):
+        abort(404)
+    try:
+        return max(1, min(int(request.args.get("tail", 500)), MAX_TAIL))
+    except ValueError:
+        abort(Response(json.dumps({"error": "tail is a number of lines"}), 400, mimetype="application/json"))
+
+
 @app.get("/api/logs/<cluster>/<namespace>/<pod>")
 def api_logs(cluster, namespace, pod):
     """Server-sent events, one log line per `data:` message. follow=1 keeps the stream open."""
-    need("view", cluster, namespace)
     args = request.args
+    tail = _log_target(cluster, namespace, pod, container=args.get("container"))
+    need("view", cluster, namespace)
     lines = kube.log_lines(cluster, namespace, pod, container=args.get("container") or None,
-                           tail=int(args.get("tail", 500)), follow=args.get("follow") == "1",
+                           tail=tail, follow=args.get("follow") == "1",
                            previous=args.get("previous") == "1")
     release = stream_slot()
 
@@ -725,8 +756,11 @@ def api_logs(cluster, namespace, pod):
 @app.get("/api/logs/<cluster>/<namespace>/<kind>/<name>")
 def api_workload_logs(cluster, namespace, kind, name):
     """Every pod of a workload in one SSE stream: data is {"pod", "container", "line"}; `event: sys` for joins/ends."""
+    if kind not in workloads.KINDS:
+        abort(404)
+    tail = _log_target(cluster, namespace, name)
     need("view", cluster, namespace)
-    events = logs.merged(cluster, namespace, kind, name, tail=int(request.args.get("tail", 500)),
+    events = logs.merged(cluster, namespace, kind, name, tail=tail,
                          follow=request.args.get("follow") != "0")
     release = stream_slot()
 
