@@ -1,0 +1,74 @@
+# The demo app (github.com/jthiatt/sre-dashboard-demo-app) sending traces to Splunk APM, with its team's SLO targets,
+# and a load generator that spends some of the error budget: about 1% of orders fail and 3% take 900 ms.
+#
+#   minikube image build -t sre-dashboard-demo-app:lab https://github.com/jthiatt/sre-dashboard-demo-app.git
+#   kubectl apply -f examples/slo-lab.yaml
+#
+# Needs the Splunk OTel Collector agent on each node with traces on (OTLP/HTTP on the node's port 4318).
+apiVersion: v1
+kind: Namespace
+metadata: {name: slo-lab}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: demo-app
+  namespace: slo-lab
+  annotations:  # the team's SLOs; the dashboard's defaults fill in the rest
+    slo.sre-dashboard/availability: "99.9"
+    slo.sre-dashboard/success-rate: "99.5"
+    slo.sre-dashboard/latency: "99"
+    slo.sre-dashboard/latency-threshold: "p99 500ms"
+spec:
+  replicas: 2
+  selector: {matchLabels: {app: demo-app}}
+  template:
+    metadata: {labels: {app: demo-app}}
+    spec:
+      securityContext: {runAsNonRoot: true, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: app
+          image: sre-dashboard-demo-app:lab
+          imagePullPolicy: Never
+          ports: [{containerPort: 8080}]
+          env:
+            - name: NODE_IP
+              valueFrom: {fieldRef: {fieldPath: status.hostIP}}
+            - {name: OTEL_EXPORTER_OTLP_ENDPOINT, value: "http://$(NODE_IP):4318"}
+            - {name: OTEL_SERVICE_NAME, value: demo-app}
+            - {name: OTEL_RESOURCE_ATTRIBUTES, value: deployment.environment=slo-lab}
+          readinessProbe: {httpGet: {path: /healthz, port: 8080}}
+          resources: {requests: {cpu: 50m, memory: 96Mi}, limits: {memory: 192Mi}}
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: demo-app, namespace: slo-lab}
+spec: {selector: {app: demo-app}, ports: [{port: 80, targetPort: 8080}]}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: loadgen, namespace: slo-lab}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: loadgen}}
+  template:
+    metadata: {labels: {app: loadgen}}
+    spec:
+      securityContext: {runAsNonRoot: true, runAsUser: 100, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: curl
+          image: curlimages/curl:8.17.0
+          command: [sh, -c]
+          args:
+            - |
+              i=0
+              while true; do
+                i=$((i + 1))
+                if [ $((i % 100)) -eq 0 ]; then q="fail=1"; elif [ $((i % 33)) -eq 0 ]; then q="ms=900"; else q="ms=$((i % 40))"; fi
+                curl -s -o /dev/null -m 5 "http://demo-app/order?$q"
+                curl -s -o /dev/null -m 5 "http://demo-app/?name=lab"
+                sleep 0.1
+              done
+          resources: {requests: {cpu: 20m, memory: 16Mi}, limits: {memory: 32Mi}}
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}

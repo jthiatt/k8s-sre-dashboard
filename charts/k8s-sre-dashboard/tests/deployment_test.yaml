@@ -282,3 +282,12 @@ tests:
       redis.existingSecret: my-redis
     asserts:
       - contains: {path: "spec.template.spec.containers[0].env", content: {name: REDIS_URL, valueFrom: {secretKeyRef: {name: my-redis, key: url}}}}
+  - it: passes the SLO defaults that teams' annotations override
+    set:
+      slo.availability: "99.95"
+      slo.latencyThreshold: "p90 300ms"
+    asserts:
+      - contains: {path: "spec.template.spec.containers[0].env", content: {name: SLO_AVAILABILITY, value: "99.95"}}
+      - contains: {path: "spec.template.spec.containers[0].env", content: {name: SLO_SUCCESS_RATE, value: "99.5"}}
+      - contains: {path: "spec.template.spec.containers[0].env", content: {name: SLO_LATENCY_THRESHOLD, value: "p90 300ms"}}
+      - contains: {path: "spec.template.spec.containers[0].env", content: {name: SLO_DOWN_ERROR_RATE, value: "0.05"}}

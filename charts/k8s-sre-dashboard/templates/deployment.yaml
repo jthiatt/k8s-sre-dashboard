@@ -152,6 +152,13 @@ spec:
             {{- if .Values.splunk.realm }}
             - {name: SPLUNK_REALM, value: {{ .Values.splunk.realm | quote }}}
             {{- end }}
+            {{- with .Values.slo }}
+            - {name: SLO_AVAILABILITY, value: {{ .availability | quote }}}
+            - {name: SLO_SUCCESS_RATE, value: {{ .successRate | quote }}}
+            - {name: SLO_LATENCY, value: {{ .latency | quote }}}
+            - {name: SLO_LATENCY_THRESHOLD, value: {{ .latencyThreshold | quote }}}
+            - {name: SLO_DOWN_ERROR_RATE, value: {{ .downErrorRate | quote }}}
+            {{- end }}
             {{- if $secret }}
             - name: GITHUB_TOKEN
               valueFrom: {secretKeyRef: {name: {{ $secret }}, key: {{ .Values.secretKeys.githubToken }}, optional: true}}

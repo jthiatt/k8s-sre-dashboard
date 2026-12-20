@@ -269,7 +269,7 @@ views.workload = async ([cluster, ns, kind, name], q) => {
   const vs = w.vuln_summary;
   const tabs = [...(w.batch?.runs ? [["runs", "Runs", w.batch.runs.length]] : []), ["pods", "Pods", w.pods.length], ["events", "Events", w.events.length], ...(w.resources ? [["resources", "Resources", w.resources.oom ? "!" : null]] : []), ["cost", "Cost"],
     ["security", "Security", vs.scanned || w.misconfig ? vs.counts.CRITICAL + vs.counts.HIGH + w.exposed_secrets.length + (w.misconfig?.counts.CRITICAL || 0) + (w.misconfig?.counts.HIGH || 0) : null], ["pipeline", "Pipeline"],
-    ["runbooks", "Runbooks", w.runbooks.length], ...(me?.traffic?.includes(cluster) ? [["traffic", "Traffic"]] : []), ["spec", "Spec"]];
+    ["runbooks", "Runbooks", w.runbooks.length], ...(w.apm ? [["slos", "SLOs"]] : []), ...(me?.traffic?.includes(cluster) ? [["traffic", "Traffic"]] : []), ["spec", "Spec"]];
   draw(view, html`
     <div class="crumbs"><a href="#/workloads?ctx=${enc(cluster)}">${cluster}</a> / ${ns} / ${kind}</div>
     <div class="head"><div><h1 class="name">${name}</h1><p>${st(w.health)} <span class="muted">· ${readyText(w)}${w.batch?.schedule ? html` · <code>${w.batch.schedule}</code> · last success ${w.batch.last_success ? `${since(w.batch.last_success)} ago` : "never"}` : ` · up ${dur(w.age)}`}${w.argo_app ? ` · Argo app ${w.argo_app}` : ""}</span></p></div>
@@ -330,6 +330,7 @@ views.workload = async ([cluster, ns, kind, name], q) => {
     security: () => draw(el, html`${secretsAlert(w.exposed_secrets, false)}${securityPanel(w.vuln_reports)}${misconfigPanel(w.misconfig)}`),
     pipeline: () => draw(el, w.pipeline ? pipelinePanel(w.pipeline) : html`<p class="empty">No Argo CD Application manages this workload.
       Argo is matched by its tracking annotation, or the <code>app.kubernetes.io/instance</code> label.</p>`),
+    slos: () => sloPanel(el, w).catch((e) => draw(el, html`<div class="banner err">${e.message}</div>`)),
     runbooks: () => draw(el, w.runbooks.length ? runbookList(w.runbooks) : html`<p class="empty">No runbook mentions ${name} or its pod states. <a href="#/runbooks">Browse runbooks</a>.</p>`),
     spec: () => draw(el, html`<dl class="kv">
       <dt>Images</dt><dd>${w.images.map((i) => html`<div class="mono">${i}</div>`)}</dd>
@@ -861,6 +862,96 @@ views.status = async () => {
       : html`<p class="muted">No incidents recently.</p>`}</section>`);
   return { refresh: views.status };
 };
+
+// ---------- SLOs (#143) ----------
+const SLO_KINDS = [["availability", "Availability"], ["success-rate", "Success rate"], ["latency", "Latency"]];
+const SLO_STATE = { ok: ["up", "OK"], "at-risk": ["degraded", "At risk"], breached: ["down", "Budget spent"], "no-data": ["stale", "No data"] };
+const sloState = (s) => st(...SLO_STATE[s || "no-data"]);
+const sli = (f) => f == null ? "–" : `${(f * 100).toFixed(f >= 0.999 ? 3 : 2)}%`;
+const sloUnits = (n, unit) => unit === "minutes" ? dur(Math.round(n * 60)) : `${Math.round(n).toLocaleString()} req`;
+const latencyRule = (t) => `${t.value[0]} ≤ ${t.value[1] >= 1000 ? `${t.value[1] / 1000}s` : `${t.value[1]}ms`}`;
+function budgetBar(b, label) {
+  if (!b || b.sli == null) return html`<span class="budget"><span class="lbl">${label}: no traffic</span></span>`;
+  const left = b.budget_left, cls = left < 0 ? "spent" : left < 0.25 ? "low" : "";
+  const text = left < 0 ? `${sloUnits(-b.left, b.unit)} over budget` : `${pct(left)} left · ${sloUnits(b.left, b.unit)}`;
+  return html`<span class="budget ${cls}" title="${label}: ${sli(b.sli)} · ${sloUnits(b.bad, b.unit)} bad of ${sloUnits(b.allowed, b.unit)} allowed">
+    <span class="bar"><i style="width:${Math.max(0, Math.min(left, 1)) * 100}%"></i></span><span class="lbl">${label}: ${text}</span></span>`;
+}
+const sloWorst = (r) => Math.min(...SLO_KINDS.flatMap(([k]) => ["7d", "28d"].map((w) => r.slo?.slos?.[k]?.[w]?.budget_left ?? 9)));
+function sloCell(r, kind) {
+  const s = r.slo, o = s?.slos?.[kind], t = s?.targets?.[kind];
+  if (!o) return html`<span class="muted">–</span>`;
+  return html`<div class="slo-cell"><span><strong>${sli(o["28d"].sli)}</strong> <span class="muted">/ ${t.value}%${t.default ? " default" : ""}</span></span>
+    ${budgetBar(o["7d"], "7d")}${budgetBar(o["28d"], "28d")}</div>`;
+}
+function sloHelp(defaults, downRate) {
+  return html`<details class="slo-help"><summary>How these are measured, and how to set your targets</summary>
+    <p><strong>Success rate</strong>: requests without an error ÷ all requests. <strong>Availability</strong>: minutes up ÷ minutes with traffic;
+    a minute is down when ${pct(downRate)} or more of its requests failed. <strong>Latency</strong>: minutes whose percentile stayed under the
+    threshold ÷ minutes with traffic. Minutes without traffic don't count. From Splunk APM's service metrics; current is the last hour,
+    budgets are rolling 7 and 28 days.</p>
+    <p>The team that owns a workload sets its targets with annotations in its manifest (defaults otherwise):</p>
+    <pre>metadata:
+  annotations:
+    slo.sre-dashboard/availability: "${defaults.availability}"
+    slo.sre-dashboard/success-rate: "${defaults["success-rate"]}"
+    slo.sre-dashboard/latency: "${defaults.latency}"
+    slo.sre-dashboard/latency-threshold: "${defaults["latency-threshold"]}"</pre>
+    <p>The APM service comes from <code>OTEL_SERVICE_NAME</code>, <code>service.name</code> in <code>OTEL_RESOURCE_ATTRIBUTES</code>, an OpenTelemetry
+    operator <code>instrumentation.opentelemetry.io/inject-*</code> annotation, or <code>slo.sre-dashboard/service</code> (and <code>slo.sre-dashboard/environment</code>).</p>
+  </details>`;
+}
+
+views.slos = async () => {
+  const d = await api(scoped("/api/slos"));
+  const rows = d.workloads.filter(inNs);
+  const n = (s) => rows.filter((r) => r.slo.state === s).length;
+  draw(view, html`<div class="head"><div><h1>SLOs</h1><p class="muted">Workloads instrumented with Splunk APM: the SLI over 28 days against its target,
+      and the error budget left over rolling 7 and 28 days. Refreshed from Splunk every 5 minutes.</p></div>
+      <div class="filters">${filterBox("slos", "Filter workloads")}</div></div>
+    ${errBanner(d.errors)}
+    ${!d.configured ? html`<div class="banner">SLOs read Splunk Observability APM. Set <code>SPLUNK_REALM</code> and <code>SPLUNK_API_TOKEN</code> (an API token with read scope) to turn them on.</div>` : ""}
+    <dl class="figures">
+      <div><dt>Instrumented workloads</dt><dd>${rows.length}</dd></div>
+      <div><dt>Budget spent</dt><dd class="${n("breached") ? "reason-bad" : ""}">${n("breached")}</dd></div>
+      <div><dt>At risk</dt><dd>${n("at-risk")}<small> under 25% left</small></dd></div>
+      <div><dt>OK</dt><dd>${n("ok")}</dd></div>
+      <div><dt>No data</dt><dd>${n("no-data")}</dd></div>
+    </dl>
+    <div id="slo-t"></div>
+    ${sloHelp(d.defaults, d.down_error_rate)}`);
+  const t = makeTable($("#slo-t"), [
+    { id: "name", label: "Workload", sort: (r) => r.name, cell: (r) => html`<span class="name">${r.name}</span>
+      <div class="sub">${r.namespace} · ${r.cluster} · APM <code>${r.slo.service.service}</code>${r.slo.service.environment ? ` (${r.slo.service.environment})` : ""}</div>
+      <div class="sub">${sloState(r.slo.state)}${r.slo.error ? html` <span class="reason-warn">${r.slo.error}</span>` : ""}${r.slo.errors.length ? html` <span class="reason-warn">${plural(r.slo.errors.length, "bad annotation")}</span>` : ""}</div>` },
+    ...SLO_KINDS.map(([k, label]) => ({ id: k, label, sort: (r) => Math.min(r.slo?.slos?.[k]?.["7d"]?.budget_left ?? 9, r.slo?.slos?.[k]?.["28d"]?.budget_left ?? 9), cell: (r) => sloCell(r, k) })),
+    { id: "worst", label: "Worst budget", cls: "num", sort: sloWorst, cell: (r) => { const x = sloWorst(r); return x === 9 ? "–" : x < 0 ? html`<span class="reason-bad">spent</span>` : pct(x); } },
+  ], { filterKey: "slos", match: (r) => `${r.name} ${r.namespace} ${r.cluster} ${r.slo.service.service}`, initialSort: { id: "worst", dir: "asc" },
+    empty: d.configured ? "No workloads in this scope are instrumented with APM." : "Not configured." });
+  view.addEventListener("refilter", t.render);
+  t.set(rows.map((r) => ({ ...r, href: wlHref(r, "slos") })));
+  return { refresh: views.slos, cleanup: () => view.removeEventListener("refilter", t.render) };
+};
+
+async function sloPanel(el, w) {
+  draw(el, html`<p class="loading">Reading Splunk APM…</p>`);
+  const { slo: s } = await api(`/api/slos/${enc(w.cluster)}/${enc(w.namespace)}/${w.kind}/${enc(w.name)}`);
+  draw(el, html`<p class="muted">APM service <code>${s.service.service}</code>${s.service.environment ? html` in <code>${s.service.environment}</code>` : ""}, from ${s.service.source}. ${sloState(s.state)}</p>
+    ${s.error ? html`<div class="banner err">${s.error}</div>` : ""}
+    ${s.errors.map((e) => html`<div class="banner err">Ignored, using the default: <span class="mono">${e}</span></div>`)}
+    ${s.slos ? html`<div class="slo-cards">${SLO_KINDS.map(([k, label]) => {
+      const o = s.slos[k], t = s.targets[k];
+      return html`<article class="slo-card"><h3>${label}</h3>
+        <p class="muted">Target ${t.value}%${t.default ? " (default)" : ""}${k === "latency" ? html` of minutes with ${latencyRule(s.targets["latency-threshold"])}${s.targets["latency-threshold"].default ? " (default)" : ""}` : ""}</p>
+        <dl class="figures">
+          <div><dt>Now (1h)</dt><dd>${sli(o["1h"].sli)}</dd></div>
+          <div><dt>7 days</dt><dd>${sli(o["7d"].sli)}</dd></div>
+          <div><dt>28 days</dt><dd>${sli(o["28d"].sli)}</dd></div>
+        </dl>
+        <p class="muted">Error budget</p>${budgetBar(o["7d"], "7 days")}${budgetBar(o["28d"], "28 days")}</article>`;
+    })}</div>` : ""}
+    ${sloHelp(Object.fromEntries(Object.entries(s.targets).map(([k, t]) => [k, k === "latency-threshold" ? `${t.value[0]} ${t.value[1]}ms` : t.value])), s.down_error_rate)}`);
+}
 
 const runbookList = (rbs) => html`<ul class="rb-list">${rbs.map((r) => html`<li><a href="#/runbooks/${r.slug}"><strong>${r.title}</strong></a>
   <span class="tags">${[...r.services, ...r.tags].slice(0, 6).map((t) => html`<span class="tag">${t}</span>`)}</span>${r.snippet ? html`<p>${r.snippet}</p>` : ""}</li>`)}</ul>`;
@@ -1471,7 +1562,7 @@ const routes = [
   [/^\/logs\/([^/]+)\/([^/]+)\/(Deployment|StatefulSet|DaemonSet|CronJob|Job)\/([^/]+)$/, "logs", "workloads"],
   [/^\/cost$/, "cost", "cost"], [/^\/security$/, "security", "security"],
   [/^\/pipelines$/, "pipelines", "pipelines"], [/^\/pipelines\/([^/]+)\/([^/]+)$/, "pipeline", "pipelines"],
-  [/^\/traffic$/, "traffic", "traffic"], [/^\/status$/, "status", "status"], [/^\/runbooks$/, "runbooks", "runbooks"], [/^\/runbooks\/([^/]+)$/, "runbook", "runbooks"],
+  [/^\/traffic$/, "traffic", "traffic"], [/^\/status$/, "status", "status"], [/^\/slos$/, "slos", "slos"], [/^\/runbooks$/, "runbooks", "runbooks"], [/^\/runbooks\/([^/]+)$/, "runbook", "runbooks"],
   [/^\/access$/, "access", "access"], [/^\/gpu$/, "gpu", "gpu"],
 ];
 let current = {}, timer = null, seq = 0;
@@ -1520,6 +1611,7 @@ const COMMANDS = [
   { name: "security", alias: ["sec", "vulns", "cve"], hint: "Vulnerabilities", run: () => go("#/security") },
   { name: "pipelines", alias: ["pipe", "argo", "ci", "deploys"], hint: "Argo CD and GitHub Actions", run: () => go("#/pipelines") },
   { name: "traffic", alias: ["tr", "net", "hubble", "flows"], hint: "Live traffic from Hubble (the rest: a workload)", run: (a) => go(`#/traffic${a ? `?workload=${enc(a)}` : ""}`) },
+  { name: "slos", alias: ["slo", "budget", "error-budget"], hint: "SLOs and error budgets for APM-instrumented workloads", run: () => go("#/slos") },
   { name: "status", alias: ["st", "health"], hint: "Service status and incidents", run: () => go("#/status") },
   { name: "runbook", alias: ["rb", "runbooks", "help-me"], hint: "Search runbooks", run: (a) => go(`#/runbooks${a ? `?q=${enc(a)}` : ""}`) },
   { name: "ctx", alias: ["context", "cluster"], hint: "Switch cluster (or all)", run: (a) => { setContext(!a || a === "all" ? "" : a); render(); } },
@@ -1620,7 +1712,7 @@ document.addEventListener("keydown", (e) => {
     state.sel = rows[i].dataset.href;
   };
   const sel = rows.find((r) => r.classList.contains("sel"));
-  const nav = { 0: "#/", 1: "#/workloads", 2: "#/cost", 3: "#/security", 4: "#/pipelines", 5: "#/status", 6: "#/runbooks", 7: "#/traffic", 8: "#/gpu", ...(me?.permissions?.includes("access") ? { 9: "#/access" } : {}) };
+  const nav = { 0: "#/", 1: "#/workloads", 2: "#/cost", 3: "#/security", 4: "#/pipelines", 5: "#/status", 6: "#/runbooks", 7: "#/traffic", 8: "#/gpu", o: "#/slos", ...(me?.permissions?.includes("access") ? { 9: "#/access" } : {}) };
   if (e.key === ":") { e.preventDefault(); input.focus(); }
   else if (e.key === "/") { const f = $(current.filterEl || ".filter", view); if (f) { e.preventDefault(); f.focus(); f.select(); } }
   else if (e.key === "?") $("#help").showModal();

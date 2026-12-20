@@ -48,6 +48,19 @@ GPU_NODES = {"prod-us-east-1": [("a100", "NVIDIA-A100-SXM4-80GB", 2, 4), ("t4", 
 GPU_MEM_MIB = {"a100": 81920, "t4": 15360}
 GPU_PRICES = "A100=2.93,T4=0.53"  # COST_GPU_HOURLY_BY_MODEL for the demo
 APP_NAMESPACES = {"shop", "data"}
+# APM-instrumented services (#143): how each is instrumented, the team's SLO annotations, and what the last 28 days
+# looked like: requests/min, error share, an incident (minutes down, days ago), and the share of slow minutes.
+APM = {
+    "web-frontend": {"env": True, "ann": {}, "rpm": 900, "err": 0.0008, "incident": None, "slow": 0.002},
+    "api-gateway": {"env": True, "ann": {"slo.sre-dashboard/availability": "99.95", "slo.sre-dashboard/latency-threshold": "p99 250ms"},
+                    "rpm": 2400, "err": 0.0004, "incident": None, "slow": 0.004},
+    "checkout": {"env": True, "ann": {"slo.sre-dashboard/availability": "99.9", "slo.sre-dashboard/success-rate": "99.5",
+                                      "slo.sre-dashboard/latency": "99", "slo.sre-dashboard/latency-threshold": "p99 800ms"},
+                 "rpm": 300, "err": 0.002, "incident": (42, 3), "slow": 0.003},
+    "payments": {"env": False, "ann": {"slo.sre-dashboard/success-rate": "99.9", "slo.sre-dashboard/latency-threshold": "p90 400ms"},
+                 "rpm": 120, "err": 0.0006, "incident": None, "slow": 0.0085},
+    "catalog": {"env": False, "ann": {"slo.sre-dashboard/latency": "nope"}, "rpm": 600, "err": 0.0001, "incident": None, "slow": 0.0005},
+}
 # workloads with a CPU limit, and how throttled they are: (now, peak) share of CFS periods, CPU-seconds lost per second
 THROTTLED = {"api-gateway": (0.22, 0.38, 0.41), "notifications": (0.04, 0.12, 0.03), "k8s-health-agent": (0.09, 0.27, 0.02),
              "auth": (0.003, 0.01, 0.002)}
@@ -154,9 +167,15 @@ def _world(cluster):
         if (cluster, name) == ("staging", "kafka"):
             replicas = 0
         ready = replicas - bad
-        obj = {"metadata": {"name": name, "namespace": ns, "labels": labels, "creationTimestamp": _ts(created)},
-               "spec": {"replicas": replicas, "template": {"spec": {"containers": [{
-                   "name": name, "image": image,
+        apm = APM.get(name) if ns == "shop" else None
+        otel = {"env": [{"name": "OTEL_SERVICE_NAME", "value": name},
+                        {"name": "OTEL_RESOURCE_ATTRIBUTES", "value": f"deployment.environment={cluster}"}]} if apm and apm["env"] else {}
+        obj = {"metadata": {"name": name, "namespace": ns, "labels": labels, "creationTimestamp": _ts(created),
+                            **({"annotations": apm["ann"]} if apm and apm["ann"] else {})},
+               "spec": {"replicas": replicas, "template": {
+                   **({"metadata": {"annotations": {"instrumentation.opentelemetry.io/inject-java": "true"}}} if apm and not apm["env"] else {}),
+                   "spec": {"containers": [{
+                   "name": name, "image": image, **otel,
                    "resources": {"requests": {"cpu": cpu, "memory": f"{mem}Mi"},
                                  "limits": {**({"memory": f"{mem}Mi"} if stack in ("java", "python", "go") else {}),
                                             **({"cpu": cpu} if name in THROTTLED else {}),
@@ -902,3 +921,21 @@ def argo_managed(cluster, app):
              "normalizedLiveState": j(sts("2Gi", "512MB")), "predictedLiveState": j(sts("4Gi", "1GB"))},
             {"kind": "ConfigMap", "namespace": ns, "name": "postgres-tuning-old", "modified": True, "normalizedLiveState": j(old), "predictedLiveState": "null"},
             {"kind": "Service", "namespace": ns, "name": "postgres", "modified": False, "liveState": j({"kind": "Service"}), "targetState": j({"kind": "Service"})}]
+
+
+def apm(service, environment, pct, ms):
+    """slo.counts() in demo mode: per window, requests, errors, and minutes with traffic, down and slow."""
+    a = APM.get(service)
+    if not a:
+        return {w: {"requests": 0, "errors": 0, "minutes": 0, "down": 0, "slow": 0, "resolution_ms": 60000} for w in ("1h", "7d", "28d")}
+    r = _rng("apm", service, environment)
+    out = {}
+    for w, secs in (("1h", 3600), ("7d", 7 * 86400), ("28d", 28 * 86400)):
+        minutes = int(secs / 60 * (1 if w == "1h" else r.uniform(0.97, 0.995)))
+        down_mins, days_ago = a["incident"] or (0, 99)
+        incident = down_mins if secs >= days_ago * 86400 else 0
+        requests = int(minutes * a["rpm"] * r.uniform(0.9, 1.1))
+        out[w] = {"requests": requests, "errors": int(requests * a["err"] * r.uniform(0.8, 1.2)) + incident * a["rpm"] // 2,
+                  "minutes": minutes, "down": incident + int(minutes * a["err"] * 0.2),
+                  "slow": int(minutes * a["slow"] * r.uniform(0.85, 1.15)) + incident // 2, "resolution_ms": 60000}
+    return out

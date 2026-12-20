@@ -21,10 +21,21 @@ github:
   token: ""
 
 splunk:
-  # -- Turns on the Status page (k8s-health). Realm, e.g. us1.
+  # -- Turns on the Status page (k8s-health) and SLOs (APM). Realm, e.g. us1.
   realm: ""
   # -- Splunk Observability API token (read). Prefer existingSecret.
   apiToken: ""
+
+# SLOs for workloads instrumented with Splunk APM. Teams set their own targets with slo.sre-dashboard/* annotations on
+# the workload; these are the defaults for workloads that don't. Targets are percentages, from 50 to under 100.
+slo:
+  availability: "99.9"
+  successRate: "99.5"
+  # -- % of minutes (with traffic) whose latency percentile is at or under latencyThreshold
+  latency: "99"
+  latencyThreshold: "p99 500ms"
+  # -- a minute is down for availability when at least this share of its requests failed
+  downErrorRate: "0.05"
 
 # -- Secret holding the tokens, instead of the inline values above. Either key may be absent.
 existingSecret: ""
