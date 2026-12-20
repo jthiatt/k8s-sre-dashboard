@@ -1,13 +1,26 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
+
+Upgrade with your values file (`helm upgrade ... -f my-values.yaml`). Nothing to change before you upgrade.
 
 ### New
 
-- **SLOs** for workloads instrumented with Splunk APM (#143): availability, latency and success rate against targets
-  the owning team sets with `slo.sre-dashboard/*` annotations, the SLI now and over 7 and 28 days, and the error
-  budget left in each window (for availability and latency, a share of the whole window, #147). A new SLOs page, worst budget first, and an SLOs tab on each instrumented workload.
-  Defaults in the chart's `slo.*` values.
+- **SLOs** for workloads instrumented with Splunk Observability APM (#143, #144): availability, latency and success
+  rate, with the SLI now and over rolling 7 and 28 days and the error budget left in each window. A new SLOs page
+  (key `o`), worst budget first, and an SLOs tab on each instrumented workload.
+  - Teams set their own targets with `slo.sre-dashboard/*` annotations on the workload; missing ones use the chart's
+    `slo.*` values (99.9% availability, 99.5% success rate, 99% of minutes with p99 at or under 500 ms).
+  - Workloads are found by `OTEL_SERVICE_NAME`, `service.name` in `OTEL_RESOURCE_ATTRIBUTES`, an OpenTelemetry
+    operator inject annotation, or `slo.sre-dashboard/service`.
+  - Needs `SPLUNK_REALM` and `SPLUNK_API_TOKEN` (already used by the Status page), and traces reaching APM: in the
+    Splunk OTel Collector chart, `splunkObservability.tracesEnabled: true`.
+  - Availability and latency budgets are a share of the whole window (99.9% of 28 days: about 40 minutes), so a new
+    or quiet service isn't breached by its first bad minute (#147, #148).
+  - Reads per-minute data from APM's `service.request` histogram and keeps hourly totals. The first read takes about
+    9 seconds per service, at most 4 at once, and adds about 5 MB of memory; refreshes read only the last hour or two
+    (#145, #146).
+  - `examples/slo-lab.yaml` runs the demo app with a load generator that spends its budgets slowly.
 
 ## 0.2.1
 
