@@ -70,8 +70,14 @@ def dev(monkeypatch, tmp_path):
     monkeypatch.setattr(kube, "DEMO", False)
     monkeypatch.setattr(argocd, "DEMO", False)
     monkeypatch.setattr(kube, "clusters", lambda: ["staging"])
-    apps = [pipelines.parse_app("staging", APP),
-            pipelines.parse_app("staging", {**APP, "metadata": {"name": "pg", "namespace": "argocd"}, "spec": {**APP["spec"], "destination": {"namespace": "data"}}})]
+    only_shop = {**APP["status"], "resources": [r for r in APP["status"]["resources"] if r.get("namespace") == "shop"]}
+    variant = lambda name, spec=None, resources=None: pipelines.parse_app("staging", {
+        **APP, "metadata": {"name": name, "namespace": "argocd"}, "spec": {**APP["spec"], **(spec or {})},
+        "status": {**only_shop, **({"resources": resources} if resources is not None else {})}})
+    apps = [variant("web"), variant("pg", {"destination": {"namespace": "data"}}),
+            variant("crds", resources=APP["status"]["resources"]),  # also a cluster-scoped object
+            variant("spill", resources=[*only_shop["resources"], {"kind": "Service", "namespace": "data", "name": "db"}]),
+            variant("remote", {"destination": {"namespace": "shop", "server": "https://prod.example:6443"}})]
     monkeypatch.setattr(pipelines, "apps", lambda c: apps)
     writes = []
     monkeypatch.setattr(kube, "write", lambda c, m, path, body=None, patch="merge": writes.append((path, body)) or {})
@@ -97,9 +103,16 @@ def test_a_developer_syncs_and_refreshes_their_own_app_but_no_one_elses(dev):
     for action in ("argo-sync", "argo-refresh"):
         r = c.post(f"/api/actions/{action}", json={**body, "name": "pg"}, headers=who)
         assert r.status_code == 403 and "staging/data" in r.json["message"]
+    # destination shop, but a sync changes more than shop (#110)
+    for name, why in (("crds", "cluster-scoped"), ("spill", "staging/data"), ("remote", "another cluster")):
+        r = c.post("/api/actions/argo-sync", json={**body, "name": name}, headers=who)
+        assert r.status_code == 403 and why in r.json["message"], name
+    admin = {"X-Forwarded-Email": "ana@acme.io", "X-Forwarded-Groups": "sre"}
+    for name in ("crds", "spill", "remote", "pg"):
+        assert c.post("/api/actions/argo-refresh", json={**body, "name": name}, headers=admin).status_code == 200, name
     r = c.post("/api/actions/argo-refresh", json={**body, "name": "ghost"}, headers=who)
     assert r.status_code == 403  # an unknown app is decided in argocd's namespace: not theirs
-    assert len(writes) == n
+    assert len(writes) == n + 4  # only the admin's refreshes
 
 
 def test_app_page_live_events_and_diffs(dev, monkeypatch):

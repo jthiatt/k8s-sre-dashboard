@@ -40,6 +40,7 @@ roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: {{ inclu
 subjects:
   - {kind: ServiceAccount, name: {{ include "sre.serviceAccountName" . }}, namespace: {{ .Release.Namespace }}}
 {{- if .Values.actions.enabled }}
+{{- $scoped := .Values.actions.namespaces }}
 ---
 # Write access for the actions; keep in step with deploy/rbac-actions.yaml (and rbac-terminal.yaml, rbac-create.yaml).
 # No Secrets; exec only with actions.terminal; create on workloads only with actions.createWorkloads.
@@ -64,9 +65,11 @@ rules:
   - apiGroups: [autoscaling.k8s.io]
     resources: [verticalpodautoscalers]
     verbs: [create, patch, delete]
+  {{- if not $scoped }}
   - apiGroups: [argoproj.io]
     resources: [applications]
     verbs: [patch]
+  {{- end }}
   {{- if .Values.actions.terminal }}
   - apiGroups: [""]  # the Terminal: create for the websocket upgrade (1.31+), get for older API servers
     resources: [pods/exec]
@@ -80,6 +83,45 @@ rules:
     resources: [jobs]
     verbs: [create]
   {{- end }}
+{{- if $scoped }}
+{{- range $scoped }}
+---
+# Write access in {{ . }} only (actions.namespaces)
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "sre.fullname" $ }}-actions
+  namespace: {{ . }}
+  labels: {{- include "sre.labels" $ | nindent 4 }}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: {{ include "sre.fullname" $ }}-actions}
+subjects:
+  - {kind: ServiceAccount, name: {{ include "sre.serviceAccountName" $ }}, namespace: {{ $.Release.Namespace }}}
+{{- end }}
+{{- with .Values.actions.argocdNamespace }}
+---
+# Argo CD sync, rollback and refresh patch Applications, which live in Argo CD's namespace
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "sre.fullname" $ }}-argocd
+  namespace: {{ . }}
+  labels: {{- include "sre.labels" $ | nindent 4 }}
+rules:
+  - apiGroups: [argoproj.io]
+    resources: [applications]
+    verbs: [patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "sre.fullname" $ }}-argocd
+  namespace: {{ . }}
+  labels: {{- include "sre.labels" $ | nindent 4 }}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ include "sre.fullname" $ }}-argocd}
+subjects:
+  - {kind: ServiceAccount, name: {{ include "sre.serviceAccountName" $ }}, namespace: {{ $.Release.Namespace }}}
+{{- end }}
+{{- else }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -89,5 +131,6 @@ metadata:
 roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: {{ include "sre.fullname" . }}-actions}
 subjects:
   - {kind: ServiceAccount, name: {{ include "sre.serviceAccountName" . }}, namespace: {{ .Release.Namespace }}}
+{{- end }}
 {{- end }}
 {{- end }}

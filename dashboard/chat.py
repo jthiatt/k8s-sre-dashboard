@@ -131,6 +131,8 @@ def describe_workload(cluster, namespace, kind, name):
 
 
 def pod_logs(cluster, namespace, pod, previous=False, tail=150, contains=None):
+    if cluster not in kube.clusters() or not (kube.NAME.match(namespace) and kube.NAME.match(pod)):
+        return {"error": f"no pod {namespace}/{pod} in {cluster}"}
     tail = max(1, min(int(tail or 150), 300))
     try:
         lines = [explain.mask(l) for l in kube.log_lines(cluster, namespace, pod, tail=tail if not contains else 2000, previous=bool(previous))]
