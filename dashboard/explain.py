@@ -18,7 +18,9 @@ ENABLED = bool(os.environ.get("ANTHROPIC_API_KEY"))
 MODEL = os.environ.get("EXPLAIN_MODEL", "claude-opus-5-5")
 LOG_LINES = int(os.environ.get("EXPLAIN_LOG_LINES", "120"))
 MAX_LINE = 400  # characters kept per log line: stack traces stay readable, a minified blob doesn't eat the budget
-render_md = MarkdownIt("commonmark", {"html": False}).render  # model output: no raw HTML
+# model output: no raw HTML, and no images: logs and events the model reads can carry instructions, and an image is
+# fetched without a click, with whatever was put in its URL (#106). An image comes out as a plain link.
+render_md = MarkdownIt("commonmark", {"html": False}).disable("image").render
 
 SYSTEM = """You are an experienced Kubernetes site reliability engineer helping an on-call engineer who is looking \
 at a failing workload in an SRE dashboard. You get a JSON snapshot: the workload and its status, its pods' container \

@@ -54,6 +54,23 @@ def enriched(cluster):
     return rows
 
 
+# Script only from this app (no inline script: an injected <script> or onerror can't run), no framing (a page
+# elsewhere can't trick a click on Restart), images only from here (a model answer can't send data out in an image
+# URL). Inline style attributes stay: the UI and xterm set them. Fonts: Google Fonts, as index.html loads them.
+CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+       "font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self'; object-src 'none'; "
+       "base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
+SECURITY_HEADERS = {"Content-Security-Policy": CSP, "X-Frame-Options": "DENY", "X-Content-Type-Options": "nosniff",
+                    "Referrer-Policy": "same-origin"}
+
+
+@app.after_request
+def security_headers(resp):
+    for k, v in SECURITY_HEADERS.items():
+        resp.headers.setdefault(k, v)
+    return resp
+
+
 @app.before_request
 def who():
     access.refresh()
@@ -71,6 +88,49 @@ def need(permission, cluster=None, namespace=None):
     if not auth.can(g.identity, permission, cluster, namespace):
         where = f" in {cluster}/{namespace}" if namespace else ""
         abort(Response(json.dumps({"error": f"You don't have the {permission} permission{where}."}), 403, mimetype="application/json"))
+
+
+# Long-lived streams (log follows, traffic, terminals, chat, Explain) each hold one of gunicorn's 64 threads while open.
+# Cap them, in all and per user, so a few busy tabs or a script can't take every thread and stop the dashboard (#113).
+MAX_STREAMS = int(os.environ.get("MAX_STREAMS", "40"))
+MAX_STREAMS_PER_USER = int(os.environ.get("MAX_STREAMS_PER_USER", "8"))
+_streams, _streams_lock = {}, threading.Lock()
+
+
+def stream_slot():
+    """Take a stream slot for this user -> release() (safe to call more than once), or abort with 429."""
+    who = (g.identity or {}).get("user") or request.remote_addr or "?"
+    with _streams_lock:
+        if sum(_streams.values()) >= MAX_STREAMS or _streams.get(who, 0) >= MAX_STREAMS_PER_USER:
+            mine = _streams.get(who, 0) >= MAX_STREAMS_PER_USER
+            abort(Response(json.dumps({"error": f"You have {MAX_STREAMS_PER_USER} live views open (logs, terminals, traffic, chat): close one."
+                                       if mine else "The dashboard is serving as many live views as it can: try again shortly."}),
+                           429, mimetype="application/json"))
+        _streams[who] = _streams.get(who, 0) + 1
+    held = [True]
+
+    def release():
+        with _streams_lock:
+            if held[0]:
+                held[0] = False
+                if _streams.get(who, 0) > 1:
+                    _streams[who] -= 1
+                else:
+                    _streams.pop(who, None)
+    return release
+
+
+def sse(gen, release, context=False):
+    """A text/event-stream response that gives its stream slot back when the stream ends or the client goes away."""
+    def run():
+        try:
+            yield from gen
+        finally:
+            release()
+    resp = Response(stream_with_context(run()) if context else run(), mimetype="text/event-stream",
+                    headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+    resp.call_on_close(release)
+    return resp
 
 
 def visible(rows, key=lambda r: (r["cluster"], r["namespace"])):
@@ -113,8 +173,9 @@ def api_explain():
     snap = explain.snapshot(b["cluster"], b["namespace"], b["kind"], b["name"], b.get("pod") or None)
     if snap is None:
         abort(404)
+    release = stream_slot()
 
-    def sse():
+    def events():
         try:
             for kind, data in explain.stream(snap):
                 yield (f"data: {json.dumps({'text': data})}\n\n" if kind == "text"
@@ -122,7 +183,7 @@ def api_explain():
         except Exception as e:  # rate limit, auth, refusal: show it in the panel
             yield f"event: error\ndata: {json.dumps(f'{type(e).__name__}: {e}'[:400])}\n\n"
 
-    return Response(sse(), mimetype="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+    return sse(events(), release)
 
 
 def cross_site():
@@ -135,8 +196,14 @@ def _chat_sse(conv, can_act):
     """The caller holds conv["busy"]; it's released once, when the stream ends or the response closes (also when the
     tab went away before the stream started)."""
     held = [True]
+    try:
+        slot = stream_slot()
+    except BaseException:
+        conv["busy"].release()
+        raise
 
     def release():
+        slot()
         if held[0]:
             held[0] = False
             try:
@@ -580,6 +647,7 @@ def api_traffic(cluster, namespace):
     if not hubble.enabled(cluster):
         return jsonify({"error": f"No Hubble Relay configured for {cluster} (HUBBLE_RELAY_URL)"}), 404
     ev = lambda kind, data: f"event: {kind}\ndata: {json.dumps(data)}\n\n"
+    release = stream_slot()
 
     def gen():
         yield ev("hello", {"cluster": cluster, "namespace": namespace, "workload": workload, "demo": kube.DEMO})
@@ -600,7 +668,7 @@ def api_traffic(cluster, namespace):
         except Exception as e:
             yield ev("error", f"{type(e).__name__}: {e}"[:400])
 
-    return Response(gen(), mimetype="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+    return sse(gen(), release)
 
 
 @app.post("/api/terminal")
@@ -612,8 +680,10 @@ def api_terminal():
     b = request.get_json(force=False, silent=True)
     if not isinstance(b, dict):
         return jsonify({"error": "send a JSON object with Content-Type: application/json"}), 415
+    release = stream_slot()
     s, err = terminal.open_session(g.identity, b)
     if err:
+        release()
         return jsonify(err[0]), err[1]
     out = terminal.output(s)
 
@@ -624,7 +694,7 @@ def api_terminal():
                 yield ": ping\n\n" if kind == "ping" else f"event: {kind}\ndata: {json.dumps(data)}\n\n"
         finally:
             out.close()
-    resp = Response(gen(), mimetype="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+    resp = sse(gen(), release)
     resp.call_on_close(lambda: terminal.close(s))  # the tab went away before the stream started
     return resp
 
@@ -648,14 +718,29 @@ def api_terminal_input(sid):
     return "", 204
 
 
+MAX_TAIL = 5000
+
+
+def _log_target(cluster, *names, container=None):
+    """404 unless these are a known cluster and Kubernetes names (they go into API paths); -> tail, clamped (#114)."""
+    if cluster not in kube.clusters() or not all(kube.NAME.match(n) for n in names) or (container and not kube.NAME.match(container)):
+        abort(404)
+    try:
+        return max(1, min(int(request.args.get("tail", 500)), MAX_TAIL))
+    except ValueError:
+        abort(Response(json.dumps({"error": "tail is a number of lines"}), 400, mimetype="application/json"))
+
+
 @app.get("/api/logs/<cluster>/<namespace>/<pod>")
 def api_logs(cluster, namespace, pod):
     """Server-sent events, one log line per `data:` message. follow=1 keeps the stream open."""
-    need("view", cluster, namespace)
     args = request.args
+    tail = _log_target(cluster, namespace, pod, container=args.get("container"))
+    need("view", cluster, namespace)
     lines = kube.log_lines(cluster, namespace, pod, container=args.get("container") or None,
-                           tail=int(args.get("tail", 500)), follow=args.get("follow") == "1",
+                           tail=tail, follow=args.get("follow") == "1",
                            previous=args.get("previous") == "1")
+    release = stream_slot()
 
     def stream():
         try:
@@ -665,15 +750,19 @@ def api_logs(cluster, namespace, pod):
             yield f"event: error\ndata: {json.dumps(str(e)[:500])}\n\n"
         yield "event: end\ndata: \"\"\n\n"
 
-    return Response(stream(), mimetype="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+    return sse(stream(), release)
 
 
 @app.get("/api/logs/<cluster>/<namespace>/<kind>/<name>")
 def api_workload_logs(cluster, namespace, kind, name):
     """Every pod of a workload in one SSE stream: data is {"pod", "container", "line"}; `event: sys` for joins/ends."""
+    if kind not in workloads.KINDS:
+        abort(404)
+    tail = _log_target(cluster, namespace, name)
     need("view", cluster, namespace)
-    events = logs.merged(cluster, namespace, kind, name, tail=int(request.args.get("tail", 500)),
+    events = logs.merged(cluster, namespace, kind, name, tail=tail,
                          follow=request.args.get("follow") != "0")
+    release = stream_slot()
 
     def stream():
         try:
@@ -690,7 +779,7 @@ def api_workload_logs(cluster, namespace, kind, name):
             events.close()
         yield "event: end\ndata: \"\"\n\n"
 
-    return Response(stream(), mimetype="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+    return sse(stream(), release)
 
 
 if __name__ == "__main__":  # pragma: no cover  (local dev; the container runs gunicorn)
