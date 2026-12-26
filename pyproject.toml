@@ -16,7 +16,7 @@ dependencies = [
 
 [dependency-groups]
 dev = [
-    "fakeredis>=2.41.0",
+    "fakeredis>=2.42.0",
     "pytest>=9.2.0",
     "pytest-cov>=7.1.0",
     "pytest-playwright>=0.10.0",
