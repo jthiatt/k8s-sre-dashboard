@@ -4,7 +4,7 @@
 
 One place to run Kubernetes on a bad day, keyboard-first like k9s, in a browser. It shows every cluster's workloads,
 what they cost (GPUs included), what they're vulnerable to, how they were built and deployed, their logs, live traffic,
-service status and the runbook for what's broken. It can also fix things: restart, scale, resize, roll back, sync
+service status, SLOs and error budgets, and the runbook for what's broken. It can also fix things: restart, scale, resize, roll back, sync
 Argo CD, open a fix pull request, open a shell, or deploy a new workload from a Git repo with tests. Sign-in with
 roles, teams and LDAP groups decides who sees and changes what, and every change is audited.
 
@@ -23,6 +23,7 @@ roles, teams and LDAP groups decides who sees and changes what, and every change
 | **Pipelines** | Argo CD apps joined to the GitHub Actions runs that built them; an app page that replaces Argo CD's UI (resources, diff from Git, errors, refresh, sync, rollback) |
 | **Traffic** | Live Hubble flows and a service map: rates, errors, latency, policy drops |
 | **Status** | The [k8s-health](https://github.com/jthiatt/k8s-health) status page: service state, 30-day uptime, incidents |
+| **SLOs** | Availability, success rate and latency for workloads instrumented with Splunk APM: the SLI now and over 7 and 28 days, and the error budget left. Teams set their own targets with annotations |
 | **Runbooks** | Markdown runbooks, linked from failing pods and status services |
 | **Explain and chat** | Claude reads a failing workload's logs, events and last deploy and says what's wrong; a chat investigates with read-only tools and proposes fixes you approve |
 | **Actions** | Restart, scale, delete pod, update image, resize, autoscale, Argo CD sync and rollback, fix pull requests. Confirmed, name typed on production, audited |
@@ -73,13 +74,19 @@ roles, teams and LDAP groups decides who sees and changes what, and every change
 **Status**: services per cluster with 30-day uptime.
 ![Status](docs/img/status.png)
 
+**SLOs**: every APM-instrumented workload, worst error budget first.
+![SLOs](docs/img/slos.png)
+
+**A workload's SLOs**: the SLI now, over 7 and 28 days, and the budget left, against the targets its team set.
+![A workload's SLOs tab](docs/img/workload-slos.png)
+
 **Runbooks**: the OOMKilled runbook.
 ![Runbooks](docs/img/runbook.png)
 
 **Access**: bindings, teams, orgs and roles, with a check of what any user gets.
 ![Access](docs/img/access.png)
 
-Overview, GPUs, New workload, Pipelines, the Argo CD app and Status use the `DEMO=1` data; the rest come from a local
+Overview, GPUs, New workload, Pipelines, the Argo CD app, Status and SLOs use the `DEMO=1` data; the rest come from a local
 Cilium cluster running the labs in `examples/`. Explain and chat need a Claude API key and aren't shown.
 
 ## Try it
@@ -118,6 +125,7 @@ The [guide](docs/GUIDE.md) covers setup and each feature:
 [resizing](docs/GUIDE.md#resizing) ·
 [CPU throttling](docs/GUIDE.md#cpu-throttling) ·
 [GPUs](docs/GUIDE.md#gpus) ·
+[SLOs](docs/GUIDE.md#slos) ·
 [autoscaling](docs/GUIDE.md#autoscaling) ·
 [Argo CD without its UI](docs/GUIDE.md#argo-cd-without-its-ui) ·
 [fix pull requests](docs/GUIDE.md#fix-pull-requests) ·

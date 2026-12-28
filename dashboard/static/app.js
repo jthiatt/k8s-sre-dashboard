@@ -907,7 +907,7 @@ views.slos = async () => {
   const rows = d.workloads.filter(inNs);
   const n = (s) => rows.filter((r) => r.slo.state === s).length;
   draw(view, html`<div class="head"><div><h1>SLOs</h1><p class="muted">Workloads instrumented with Splunk APM: the SLI over 28 days against its target,
-      and the error budget left over rolling 7 and 28 days. Refreshed from Splunk every 5 minutes.</p></div>
+      and the error budget left over rolling 7 and 28 days. Refreshed from Splunk every 2 minutes.</p></div>
       <div class="filters">${filterBox("slos", "Filter workloads")}</div></div>
     ${errBanner(d.errors)}
     ${!d.configured ? html`<div class="banner">SLOs read Splunk Observability APM. Set <code>SPLUNK_REALM</code> and <code>SPLUNK_API_TOKEN</code> (an API token with read scope) to turn them on.</div>` : ""}
