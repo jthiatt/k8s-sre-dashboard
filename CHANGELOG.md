@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.3.1
+
+Upgrade with your values file (`helm upgrade ... -f my-values.yaml`). Nothing to change before you upgrade.
+
+### Fixes
+
+- The SLOs page said it refreshes from Splunk every 5 minutes; it's every 2 (#154, #155).
+
+### Dependencies
+
+- anthropic 2.25.0, markdown-it-py 4.4.0, protobuf 7.37.1; fakeredis 2.42.0 for the tests (#156).
+
 ## 0.3.0
 
 Upgrade with your values file (`helm upgrade ... -f my-values.yaml`). Nothing to change before you upgrade.
